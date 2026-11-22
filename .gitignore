@@ -39,6 +39,7 @@ backend/appsettings.json
 .env
 
 # Backups
+backups/
 Test/backup/backups/
 *.sql
 !backend.Tests/Fixtures/*.sql

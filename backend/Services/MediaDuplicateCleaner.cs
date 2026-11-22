@@ -53,16 +53,23 @@ public record DedupeApplyResult(
 );
 
 /// <summary>
-/// Five-stage duplicate cleaner.
-/// Stage 1 (byte-hash): identical FileHash — byte-identical files. Apply performs a
-/// PHYSICAL deletion (database row + physical file via SMB) — no soft delete.
+/// Five-stage duplicate cleaner (RFC v2 ON DELETE RESTRICT / MediaItemId safe).
+/// All stages preserve logical MediaItems, user assets, and external signals:
+/// before marking a duplicate physical file as <c>FileStatus = "Deleted"</c>
+/// (with <c>IsDeleted = true</c>), any references on the loser are verified and
+/// rebound to the kept <see cref="MediaFile"/> / <see cref="MediaItem"/> rather
+/// than hard-deleting rows or cascade-deleting business data.
+/// Stage 1 (byte-hash): identical ContentHash/FileHash — byte-identical files.
+/// After DB commit, deletes the duplicate physical file via SMB when the winner's
+/// physical file is confirmed present, while keeping the loser MediaFile row
+/// status-tracked as <c>FileStatus = "Deleted"</c>.
 /// Stage 2 (exact-metadata): identical Title+Artist+Album with duration cluster <= 3s.
 /// Stage 3 (mbid): identical MusicBrainz RecordingId, conservative album constraint.
 /// Stage 4 (fuzzy): normalized Title+Artist with 5s duration bucket — report only.
 /// Stage 5 (low-quality-fuzzy): normalized Title with 5s duration bucket, drops only
 /// sub-threshold KeepScore losers (default < 60). Designed to catch metadata-less
 /// duplicates that the LLM semantic pipeline intentionally leaves untouched
-/// (e.g. Artist=Unknown Artist / Album=Unknown Album). Soft-delete only.
+/// (e.g. Artist=Unknown Artist / Album=Unknown Album). Status-delete only.
 /// </summary>
 public static class MediaDuplicateCleaner
 {
@@ -89,11 +96,11 @@ public static class MediaDuplicateCleaner
                 await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY;", cancellationToken);
             }
 
-            // Soft-deleted files are invisible in the library and must never win a
-            // cluster (winning would remove the visible copy and hide the song).
+            // Soft-deleted or status-Deleted files are invisible in the library and must
+            // never win a cluster (winning would remove the visible copy and hide the song).
             var files = await db.MediaFiles
                 .AsNoTracking()
-                .Where(m => !m.IsDeleted)
+                .Where(m => !m.IsDeleted && m.FileStatus != "Deleted")
                 .Select(m => new
                 {
                     m.Id,
@@ -107,6 +114,7 @@ public static class MediaDuplicateCleaner
                     m.SizeBytes,
                     m.CoverArt,
                     m.FileHash,
+                    m.ContentHash,
                     m.AddedAt,
                     PlaylistCount = m.PlaylistSongs.Count,
                     FavoriteCount = m.Favorites.Count,
@@ -127,7 +135,7 @@ public static class MediaDuplicateCleaner
                     f.Duration,
                     f.SizeBytes,
                     f.CoverArt,
-                    f.FileHash ?? string.Empty,
+                    !string.IsNullOrWhiteSpace(f.ContentHash) ? f.ContentHash : (f.FileHash ?? string.Empty),
                     f.AddedAt,
                     f.PlaylistCount + f.FavoriteCount > 0 || f.PlayCount > 0,
                     f.PlayCount,
@@ -285,9 +293,10 @@ public static class MediaDuplicateCleaner
             throw new InvalidOperationException($"Cannot apply: remove candidates gained references since dry run: {string.Join(", ", nowReferenced.Distinct().Take(10))}...");
         }
 
-        // Include ScanSource (+StorageCredential) so the byte-hash stage can physically
-        // delete the duplicate files over SMB after the database transaction commits.
+        // Include ScanSource (+StorageCredential) and StorageEndpoint so the byte-hash stage
+        // can verify and delete duplicate physical files over SMB after DB commit.
         var mediaList = await db.MediaFiles
+            .Include(m => m.StorageEndpoint)
             .Include(m => m.ScanSource!)
             .ThenInclude(s => s.StorageCredential)
             .Where(m => removeIds.Contains(m.Id))
@@ -298,10 +307,12 @@ public static class MediaDuplicateCleaner
         }
         var mediaById = mediaList.ToDictionary(m => m.Id);
 
-        // Winners (kept files) are loaded for the byte-hash physical-deletion guard:
-        // loser files are only deleted when the winner's physical file is reachable.
+        // Winners (kept files) are loaded for MediaItemId verification/rebinding and
+        // for the byte-hash physical-deletion guard (loser files are only deleted
+        // when the winner's physical file is reachable).
         var keptIds = report.Groups.Select(g => g.KeptId).Distinct().ToList();
         var winnerFiles = await db.MediaFiles
+            .Include(m => m.StorageEndpoint)
             .Include(m => m.ScanSource!)
             .ThenInclude(s => s.StorageCredential)
             .Where(m => keptIds.Contains(m.Id))
@@ -309,42 +320,233 @@ public static class MediaDuplicateCleaner
         var winnerById = winnerFiles.ToDictionary(m => m.Id);
         var rollbackEntries = new List<object>();
 
-        // Delete dependants in FK-safe order, then the MediaFile row itself.
-        var tags = await db.MediaTags.Where(t => removeIds.Contains(t.MediaFileId)).ToListAsync(cancellationToken);
-        db.MediaTags.RemoveRange(tags);
+        var keptIdByRemoveId = report.Groups
+            .SelectMany(g => g.Members
+                .Where(m => m.Reason.StartsWith("REMOVE", StringComparison.OrdinalIgnoreCase))
+                .Select(m => (m.MediaFileId, g.KeptId)))
+            .ToDictionary(x => x.MediaFileId, x => x.KeptId);
 
-        var references = await db.MediaExternalReferences.Where(r => removeIds.Contains(r.MediaFileId)).ToListAsync(cancellationToken);
-        db.MediaExternalReferences.RemoveRange(references);
+        // Ensure every loser/winner pair shares the kept MediaItemId when available.
+        foreach (var loser in mediaList)
+        {
+            if (!keptIdByRemoveId.TryGetValue(loser.Id, out var keptId) ||
+                !winnerById.TryGetValue(keptId, out var winner))
+            {
+                throw new InvalidOperationException($"Kept MediaFile {keptId} not found for removal candidate {loser.Id}.");
+            }
 
-        var identities = await db.MediaIdentities.Where(i => removeIds.Contains(i.MediaFileId)).ToListAsync(cancellationToken);
-        db.MediaIdentities.RemoveRange(identities);
+            var keptMediaItemId = winner.MediaItemId ?? loser.MediaItemId;
+            if (keptMediaItemId.HasValue)
+            {
+                winner.MediaItemId ??= keptMediaItemId;
+                loser.MediaItemId ??= keptMediaItemId;
+            }
+        }
 
-        var scanStates = await db.MediaIdentityScanStates.Where(s => removeIds.Contains(s.MediaFileId)).ToListAsync(cancellationToken);
-        db.MediaIdentityScanStates.RemoveRange(scanStates);
+        // Under the RFC v2 ON DELETE RESTRICT / MediaItemId architecture, we NEVER
+        // hard-delete MediaFiles or cascade-delete user/external assets. Instead:
+        //   1. Rebind all dependant assets (MediaTags, MediaExternalReferences,
+        //      MediaIdentities, Lyrics, user assets, scan states) from loser -> winner
+        //      and ensure their MediaItemId points to the kept MediaItemId.
+        //   2. Mark each loser MediaFile as status-tracked Deleted (FileStatus = "Deleted",
+        //      IsDeleted = true, DeletedAt = UtcNow).
+        var allParticipantIds = removeIds.Concat(keptIds).Distinct().ToList();
 
-        var lyrics = await db.Lyrics.Where(l => removeIds.Contains(l.MediaFileId)).ToListAsync(cancellationToken);
-        db.Lyrics.RemoveRange(lyrics);
+        // 1. MediaTags (unique key: MediaFileId, Namespace, Key)
+        var allTags = await db.MediaTags
+            .Where(t => allParticipantIds.Contains(t.MediaFileId))
+            .ToListAsync(cancellationToken);
+        var winnerTagKeys = new HashSet<(int MediaFileId, string Namespace, string Key)>(
+            allTags.Where(t => winnerById.ContainsKey(t.MediaFileId))
+                   .Select(t => (t.MediaFileId, t.Namespace, t.Key)));
+        foreach (var tag in allTags)
+        {
+            if (winnerById.TryGetValue(tag.MediaFileId, out var ownWinner))
+            {
+                if (ownWinner.MediaItemId.HasValue && tag.MediaItemId == null)
+                {
+                    tag.MediaItemId = ownWinner.MediaItemId;
+                }
+                continue;
+            }
 
-        var enrichments = await db.MusicEnrichments.Where(e => removeIds.Contains(e.MediaFileId)).ToListAsync(cancellationToken);
-        db.MusicEnrichments.RemoveRange(enrichments);
+            if (keptIdByRemoveId.TryGetValue(tag.MediaFileId, out var keptId) &&
+                winnerById.TryGetValue(keptId, out var winner))
+            {
+                var keptItemId = winner.MediaItemId ?? mediaById[tag.MediaFileId].MediaItemId ?? tag.MediaItemId;
+                if (keptItemId.HasValue)
+                {
+                    tag.MediaItemId = keptItemId;
+                }
 
-        var favorites = await db.Favorites.Where(f => removeIds.Contains(f.MediaFileId)).ToListAsync(cancellationToken);
-        db.Favorites.RemoveRange(favorites);
+                if (winnerTagKeys.Add((winner.Id, tag.Namespace, tag.Key)))
+                {
+                    tag.MediaFileId = winner.Id;
+                }
+            }
+        }
 
-        var playlistSongs = await db.PlaylistSongs.Where(s => removeIds.Contains(s.MediaFileId)).ToListAsync(cancellationToken);
-        db.PlaylistSongs.RemoveRange(playlistSongs);
+        // 2. MediaExternalReferences + owned MediaExternalSignals (unique key: MediaFileId, Provider, SubjectType)
+        var allReferences = await db.MediaExternalReferences
+            .Where(r => allParticipantIds.Contains(r.MediaFileId))
+            .ToListAsync(cancellationToken);
+        var winnerRefKeys = new HashSet<(int MediaFileId, string Provider, string SubjectType)>(
+            allReferences.Where(r => winnerById.ContainsKey(r.MediaFileId))
+                         .Select(r => (r.MediaFileId, r.Provider, r.SubjectType)));
+        foreach (var extRef in allReferences)
+        {
+            if (winnerById.TryGetValue(extRef.MediaFileId, out var ownWinner))
+            {
+                if (ownWinner.MediaItemId.HasValue && extRef.MediaItemId == null)
+                {
+                    extRef.MediaItemId = ownWinner.MediaItemId;
+                }
+                continue;
+            }
 
-        var playHistories = await db.PlayHistories.Where(h => removeIds.Contains(h.MediaFileId)).ToListAsync(cancellationToken);
-        db.PlayHistories.RemoveRange(playHistories);
+            if (keptIdByRemoveId.TryGetValue(extRef.MediaFileId, out var keptId) &&
+                winnerById.TryGetValue(keptId, out var winner))
+            {
+                var keptItemId = winner.MediaItemId ?? mediaById[extRef.MediaFileId].MediaItemId ?? extRef.MediaItemId;
+                if (keptItemId.HasValue)
+                {
+                    extRef.MediaItemId = keptItemId;
+                }
 
-        db.MediaFiles.RemoveRange(mediaList);
+                if (winnerRefKeys.Add((winner.Id, extRef.Provider, extRef.SubjectType)))
+                {
+                    extRef.MediaFileId = winner.Id;
+                }
+            }
+        }
+
+        // 3. MediaIdentities (unique key: MediaFileId, Provider)
+        var allIdentities = await db.MediaIdentities
+            .Where(i => allParticipantIds.Contains(i.MediaFileId))
+            .ToListAsync(cancellationToken);
+        var winnerIdentityKeys = new HashSet<(int MediaFileId, string Provider)>(
+            allIdentities.Where(i => winnerById.ContainsKey(i.MediaFileId))
+                         .Select(i => (i.MediaFileId, i.Provider)));
+        foreach (var identity in allIdentities)
+        {
+            if (winnerById.TryGetValue(identity.MediaFileId, out var ownWinner))
+            {
+                if (ownWinner.MediaItemId.HasValue && identity.MediaItemId == null)
+                {
+                    identity.MediaItemId = ownWinner.MediaItemId;
+                }
+                continue;
+            }
+
+            if (keptIdByRemoveId.TryGetValue(identity.MediaFileId, out var keptId) &&
+                winnerById.TryGetValue(keptId, out var winner))
+            {
+                var keptItemId = winner.MediaItemId ?? mediaById[identity.MediaFileId].MediaItemId ?? identity.MediaItemId;
+                if (keptItemId.HasValue)
+                {
+                    identity.MediaItemId = keptItemId;
+                }
+
+                if (winnerIdentityKeys.Add((winner.Id, identity.Provider)))
+                {
+                    identity.MediaFileId = winner.Id;
+                }
+            }
+        }
+
+        // 4. MediaIdentityScanStates (unique key: MediaFileId)
+        var allScanStates = await db.MediaIdentityScanStates
+            .Where(s => allParticipantIds.Contains(s.MediaFileId))
+            .ToListAsync(cancellationToken);
+        var winnerScanStateFileIds = new HashSet<int>(
+            allScanStates.Where(s => winnerById.ContainsKey(s.MediaFileId))
+                         .Select(s => s.MediaFileId));
+        foreach (var scanState in allScanStates)
+        {
+            if (winnerById.ContainsKey(scanState.MediaFileId)) continue;
+
+            if (keptIdByRemoveId.TryGetValue(scanState.MediaFileId, out var keptId) &&
+                winnerById.TryGetValue(keptId, out var winner) &&
+                winnerScanStateFileIds.Add(winner.Id))
+            {
+                scanState.MediaFileId = winner.Id;
+            }
+        }
+
+        // 5. Lyrics
+        var allLyrics = await db.Lyrics
+            .Where(l => allParticipantIds.Contains(l.MediaFileId))
+            .ToListAsync(cancellationToken);
+        foreach (var lyric in allLyrics)
+        {
+            if (winnerById.TryGetValue(lyric.MediaFileId, out var ownWinner))
+            {
+                if (ownWinner.MediaItemId.HasValue && lyric.MediaItemId == null)
+                {
+                    lyric.MediaItemId = ownWinner.MediaItemId;
+                }
+                continue;
+            }
+
+            if (keptIdByRemoveId.TryGetValue(lyric.MediaFileId, out var keptId) &&
+                winnerById.TryGetValue(keptId, out var winner))
+            {
+                var keptItemId = winner.MediaItemId ?? mediaById[lyric.MediaFileId].MediaItemId ?? lyric.MediaItemId;
+                lyric.MediaFileId = winner.Id;
+                if (keptItemId.HasValue)
+                {
+                    lyric.MediaItemId = keptItemId;
+                }
+            }
+        }
+
+        // 6. User assets on winners: ensure MediaItemId is populated when available.
+        // (Losers were verified above to have no newly gained Favorites/PlaylistSongs/PlayHistories.)
+        var winnerFavorites = await db.Favorites.Where(f => keptIds.Contains(f.MediaFileId)).ToListAsync(cancellationToken);
+        foreach (var fav in winnerFavorites)
+        {
+            if (winnerById.TryGetValue(fav.MediaFileId, out var ownWinner) && ownWinner.MediaItemId.HasValue && fav.MediaItemId == null)
+            {
+                fav.MediaItemId = ownWinner.MediaItemId;
+            }
+        }
+
+        var winnerPlaylistSongs = await db.PlaylistSongs.Where(ps => keptIds.Contains(ps.MediaFileId)).ToListAsync(cancellationToken);
+        foreach (var ps in winnerPlaylistSongs)
+        {
+            if (winnerById.TryGetValue(ps.MediaFileId, out var ownWinner) && ownWinner.MediaItemId.HasValue && ps.MediaItemId == null)
+            {
+                ps.MediaItemId = ownWinner.MediaItemId;
+            }
+        }
+
+        var winnerPlayHistories = await db.PlayHistories.Where(ph => keptIds.Contains(ph.MediaFileId)).ToListAsync(cancellationToken);
+        foreach (var ph in winnerPlayHistories)
+        {
+            if (winnerById.TryGetValue(ph.MediaFileId, out var ownWinner) && ownWinner.MediaItemId.HasValue && ph.MediaItemId == null)
+            {
+                ph.MediaItemId = ownWinner.MediaItemId;
+            }
+        }
+
+        // 7. Mark loser MediaFiles as status-tracked Deleted (NO hard delete / NO CASCADE).
+        var deletedAtUtc = DateTime.UtcNow;
+        foreach (var loser in mediaList)
+        {
+            loser.FileStatus = "Deleted";
+            loser.IsDeleted = true;
+            loser.DeletedAt = deletedAtUtc;
+        }
 
         foreach (var item in removeItems)
         {
             var media = mediaById[item.MediaFileId];
+            var keptId = keptIdByRemoveId[item.MediaFileId];
+            var winner = winnerById.GetValueOrDefault(keptId);
             rollbackEntries.Add(new
             {
                 MediaFileId = item.MediaFileId,
+                MediaItemId = media.MediaItemId,
                 FilePath = item.FilePath,
                 Title = item.Title,
                 Artist = item.Artist,
@@ -352,10 +554,13 @@ public static class MediaDuplicateCleaner
                 DurationSeconds = item.DurationSeconds,
                 SizeBytes = item.SizeBytes,
                 FileHash = media.FileHash,
+                ContentHash = media.ContentHash,
+                FileStatus = media.FileStatus,
                 Year = media.Year,
                 Genre = media.Genre,
                 AddedAt = media.AddedAt,
-                KeptId = report.Groups.First(g => g.Members.Any(m => m.MediaFileId == item.MediaFileId)).KeptId,
+                KeptId = keptId,
+                KeptMediaItemId = winner?.MediaItemId,
                 Stage = report.Stage
             });
         }
@@ -368,11 +573,9 @@ public static class MediaDuplicateCleaner
 
         await tx.CommitAsync(cancellationToken);
 
-        // Stage byte-hash performs a PHYSICAL deletion (no soft delete): after the
-        // database transaction commits, the duplicate files themselves are removed
-        // over SMB. Deletion ordering is deliberately commit-first: a failed physical
-        // delete leaves a harmless orphan file that the next scan re-imports and a
-        // later dedupe run can clean again — the database never keeps ghost rows.
+        // Stage byte-hash deletes the duplicate physical file over SMB after the database
+        // transaction commits (while keeping the loser MediaFile row status-tracked as
+        // FileStatus = "Deleted" so RESTRICT FKs and business assets remain intact).
         var physicalDeleted = 0;
         var physicalFailed = 0;
         var physicalFailedPaths = new List<string>();
@@ -381,12 +584,6 @@ public static class MediaDuplicateCleaner
         var isByteHash = string.Equals(report.Stage, "byte-hash", StringComparison.OrdinalIgnoreCase);
         if (isByteHash && physicalFileDeleter != null)
         {
-            var keptIdByRemoveId = report.Groups
-                .SelectMany(g => g.Members
-                    .Where(m => m.Reason.StartsWith("REMOVE", StringComparison.OrdinalIgnoreCase))
-                    .Select(m => (m.MediaFileId, g.KeptId)))
-                .ToDictionary(x => x.MediaFileId, x => x.KeptId);
-
             foreach (var winnerGroup in removeItems.GroupBy(item => keptIdByRemoveId[item.MediaFileId]))
             {
                 var winner = winnerById.GetValueOrDefault(winnerGroup.Key);

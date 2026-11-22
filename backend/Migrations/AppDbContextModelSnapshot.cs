@@ -22,6 +22,100 @@ namespace WebMusic.Backend.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("WebMusic.Backend.Models.AutoTagRule", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("IsEnabled")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsRegex")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("Pattern")
+                        .IsRequired()
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<int>("Priority")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("TargetId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("TargetType")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("UserId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId", "Priority");
+
+                    b.ToTable("AutoTagRules");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.Collection", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("CollectionType")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("CoverAssetId")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("NormalizedTitle")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<int?>("ReleaseYear")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CollectionType", "NormalizedTitle");
+
+                    b.ToTable("Collections");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.EnrichmentAttempt", b =>
                 {
                     b.Property<int>("Id")
@@ -213,6 +307,9 @@ namespace WebMusic.Backend.Migrations
                     b.Property<int>("MediaFileId")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("MediaItemId")
+                        .HasColumnType("integer");
+
                     b.Property<int>("UserId")
                         .HasColumnType("integer");
 
@@ -220,7 +317,9 @@ namespace WebMusic.Backend.Migrations
 
                     b.HasIndex("MediaFileId");
 
-                    b.HasIndex("UserId");
+                    b.HasIndex("MediaItemId");
+
+                    b.HasIndex("UserId", "MediaItemId");
 
                     b.ToTable("Favorites");
                 });
@@ -414,6 +513,9 @@ namespace WebMusic.Backend.Migrations
                     b.Property<int>("MediaFileId")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("MediaItemId")
+                        .HasColumnType("integer");
+
                     b.Property<string>("Source")
                         .IsRequired()
                         .HasColumnType("text");
@@ -425,6 +527,8 @@ namespace WebMusic.Backend.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("MediaFileId");
+
+                    b.HasIndex("MediaItemId");
 
                     b.ToTable("Lyrics");
                 });
@@ -455,6 +559,9 @@ namespace WebMusic.Backend.Migrations
                         .HasColumnType("character varying(64)");
 
                     b.Property<int>("MediaFileId")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MediaItemId")
                         .HasColumnType("integer");
 
                     b.Property<string>("MetadataFingerprint")
@@ -488,6 +595,8 @@ namespace WebMusic.Backend.Migrations
 
                     b.HasIndex("MediaFileId", "Provider", "SubjectType")
                         .IsUnique();
+
+                    b.HasIndex("MediaItemId", "Provider", "SubjectType");
 
                     b.ToTable("MediaExternalReferences");
                 });
@@ -575,8 +684,35 @@ namespace WebMusic.Backend.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("AudioCodec")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("AudioFingerprint")
+                        .HasColumnType("text");
+
+                    b.Property<int?>("BitDepth")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("BitrateKbps")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("Channels")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Container")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ContentHash")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
                     b.Property<string>("CoverArt")
                         .HasColumnType("text");
+
+                    b.Property<DateTime?>("DeletedAt")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<TimeSpan>("Duration")
                         .HasColumnType("interval");
@@ -589,13 +725,45 @@ namespace WebMusic.Backend.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("FileStatus")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<double?>("Fps")
+                        .HasColumnType("double precision");
+
                     b.Property<string>("Genre")
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<int?>("Height")
+                        .HasColumnType("integer");
+
+                    b.Property<bool>("IsDeleted")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime?>("LastSeenAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("MediaItemId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("MediaType")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
                     b.Property<string>("ParentPath")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<string>("RelativePath")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<int?>("SampleRateHz")
+                        .HasColumnType("integer");
 
                     b.Property<int>("ScanSourceId")
                         .HasColumnType("integer");
@@ -603,9 +771,19 @@ namespace WebMusic.Backend.Migrations
                     b.Property<long>("SizeBytes")
                         .HasColumnType("bigint");
 
+                    b.Property<int?>("StorageEndpointId")
+                        .HasColumnType("integer");
+
                     b.Property<string>("Title")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<string>("VideoCodec")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<int?>("Width")
+                        .HasColumnType("integer");
 
                     b.Property<int>("Year")
                         .HasColumnType("integer");
@@ -619,7 +797,19 @@ namespace WebMusic.Backend.Migrations
                     b.HasIndex("FilePath")
                         .IsUnique();
 
+                    b.HasIndex("FileStatus");
+
+                    b.HasIndex("MediaItemId");
+
                     b.HasIndex("ScanSourceId");
+
+                    b.HasIndex("StorageEndpointId");
+
+                    b.HasIndex("ContentHash", "SizeBytes");
+
+                    b.HasIndex("StorageEndpointId", "RelativePath")
+                        .IsUnique()
+                        .HasFilter("\"StorageEndpointId\" IS NOT NULL AND \"RelativePath\" IS NOT NULL");
 
                     b.ToTable("MediaFiles");
                 });
@@ -665,6 +855,9 @@ namespace WebMusic.Backend.Migrations
                     b.Property<int>("MediaFileId")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("MediaItemId")
+                        .HasColumnType("integer");
+
                     b.Property<string>("Provider")
                         .IsRequired()
                         .HasColumnType("text");
@@ -683,6 +876,8 @@ namespace WebMusic.Backend.Migrations
 
                     b.HasIndex("MediaFileId", "Provider")
                         .IsUnique();
+
+                    b.HasIndex("MediaItemId", "Provider");
 
                     b.HasIndex("Provider", "RecordingId");
 
@@ -753,6 +948,181 @@ namespace WebMusic.Backend.Migrations
                     b.ToTable("MediaIdentityScanStates");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaItem", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("CanonicalTitle")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<int?>("CollectionId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ContentKind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("DiscNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<long?>("DurationMs")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("MediaType")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("NormalizedTitle")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("PrimaryLanguage")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("PrimaryRegion")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime?>("ReleaseDate")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("ReleaseYear")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("SortTitle")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<int?>("TrackOrEpisodeNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CollectionId");
+
+                    b.HasIndex("NormalizedTitle");
+
+                    b.HasIndex("MediaType", "ContentKind");
+
+                    b.ToTable("MediaItems");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaItemPerson", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<int>("MediaItemId")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("OrderIndex")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("PersonId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Role")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PersonId");
+
+                    b.HasIndex("MediaItemId", "PersonId", "Role")
+                        .IsUnique();
+
+                    b.ToTable("MediaItemPeople");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaItemRelation", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RelationType")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<int>("SourceItemId")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("TargetItemId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TargetItemId");
+
+                    b.HasIndex("SourceItemId", "TargetItemId", "RelationType")
+                        .IsUnique();
+
+                    b.ToTable("MediaItemRelations");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaItemTaxonomy", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<double>("Confidence")
+                        .HasColumnType("double precision");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("MediaItemId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Source")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int>("TaxonomyNodeId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TaxonomyNodeId");
+
+                    b.HasIndex("MediaItemId", "TaxonomyNodeId")
+                        .IsUnique();
+
+                    b.ToTable("MediaItemTaxonomies");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.MediaTag", b =>
                 {
                     b.Property<int>("Id")
@@ -772,6 +1142,9 @@ namespace WebMusic.Backend.Migrations
                         .HasColumnType("text");
 
                     b.Property<int>("MediaFileId")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MediaItemId")
                         .HasColumnType("integer");
 
                     b.Property<string>("Namespace")
@@ -794,8 +1167,14 @@ namespace WebMusic.Backend.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("MediaItemId");
+
                     b.HasIndex("MediaFileId", "Namespace", "Key")
                         .IsUnique();
+
+                    b.HasIndex("Namespace", "Key", "NumericValue", "MediaItemId");
+
+                    b.HasIndex("Namespace", "Key", "Value", "MediaItemId");
 
                     b.ToTable("MediaTags");
                 });
@@ -839,6 +1218,51 @@ namespace WebMusic.Backend.Migrations
                     b.ToTable("MusicEnrichments");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.Person", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("AliasesJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ExternalPersonId")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("NormalizedName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("Region")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExternalPersonId");
+
+                    b.HasIndex("NormalizedName");
+
+                    b.ToTable("People");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.PlayHistory", b =>
                 {
                     b.Property<int>("Id")
@@ -848,6 +1272,9 @@ namespace WebMusic.Backend.Migrations
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
 
                     b.Property<int>("MediaFileId")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("MediaItemId")
                         .HasColumnType("integer");
 
                     b.Property<DateTime>("PlayedAt")
@@ -860,7 +1287,9 @@ namespace WebMusic.Backend.Migrations
 
                     b.HasIndex("MediaFileId");
 
-                    b.HasIndex("UserId");
+                    b.HasIndex("MediaItemId");
+
+                    b.HasIndex("UserId", "MediaItemId", "PlayedAt");
 
                     b.ToTable("PlayHistories");
                 });
@@ -918,6 +1347,9 @@ namespace WebMusic.Backend.Migrations
                     b.Property<int>("MediaFileId")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("MediaItemId")
+                        .HasColumnType("integer");
+
                     b.Property<int>("PlaylistId")
                         .HasColumnType("integer");
 
@@ -925,7 +1357,9 @@ namespace WebMusic.Backend.Migrations
 
                     b.HasIndex("MediaFileId");
 
-                    b.HasIndex("PlaylistId");
+                    b.HasIndex("MediaItemId");
+
+                    b.HasIndex("PlaylistId", "MediaItemId");
 
                     b.ToTable("PlaylistSongs");
                 });
@@ -1063,6 +1497,74 @@ namespace WebMusic.Backend.Migrations
                     b.ToTable("StorageCredentials");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.StorageEndpoint", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("AuthData")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("BasePath")
+                        .IsRequired()
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Host")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<bool>("IsOnline")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsReadOnly")
+                        .HasColumnType("boolean");
+
+                    b.Property<int?>("LegacyScanSourceId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int>("Priority")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Protocol")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ShareName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("UserId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("LegacyScanSourceId")
+                        .IsUnique();
+
+                    b.HasIndex("UserId", "Priority");
+
+                    b.ToTable("StorageEndpoints");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.TagEvidence", b =>
                 {
                     b.Property<int>("Id")
@@ -1103,6 +1605,66 @@ namespace WebMusic.Backend.Migrations
                     b.ToTable("TagEvidences");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.TaxonomyNode", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("AliasesJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Dimension")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<bool>("IsSystem")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("NormalizedName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<int?>("ParentId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Path")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("UserId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ParentId");
+
+                    b.HasIndex("Path");
+
+                    b.HasIndex("UserId");
+
+                    b.HasIndex("Dimension", "NormalizedName");
+
+                    b.ToTable("TaxonomyNodes");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.User", b =>
                 {
                     b.Property<int>("Id")
@@ -1131,6 +1693,51 @@ namespace WebMusic.Backend.Migrations
                         .IsUnique();
 
                     b.ToTable("Users");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VirtualCollection", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Description")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<string>("ExcludedItemIdsJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("FilterRuleJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("PinnedItemIdsJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("VirtualCollections");
                 });
 
             modelBuilder.Entity("WebMusic.Backend.Models.WorkerSubmission", b =>
@@ -1163,6 +1770,16 @@ namespace WebMusic.Backend.Migrations
                     b.ToTable("WorkerSubmissions");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.AutoTagRule", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("User");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.EnrichmentAttempt", b =>
                 {
                     b.HasOne("WebMusic.Backend.Models.MediaFile", "MediaFile")
@@ -1190,8 +1807,13 @@ namespace WebMusic.Backend.Migrations
                     b.HasOne("WebMusic.Backend.Models.MediaFile", "MediaFile")
                         .WithMany("Favorites")
                         .HasForeignKey("MediaFileId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("Favorites")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("WebMusic.Backend.Models.User", "User")
                         .WithMany()
@@ -1200,6 +1822,8 @@ namespace WebMusic.Backend.Migrations
                         .IsRequired();
 
                     b.Navigation("MediaFile");
+
+                    b.Navigation("MediaItem");
 
                     b.Navigation("User");
                 });
@@ -1220,10 +1844,17 @@ namespace WebMusic.Backend.Migrations
                     b.HasOne("WebMusic.Backend.Models.MediaFile", "MediaFile")
                         .WithMany()
                         .HasForeignKey("MediaFileId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("Lyrics")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.Navigation("MediaFile");
+
+                    b.Navigation("MediaItem");
                 });
 
             modelBuilder.Entity("WebMusic.Backend.Models.MediaExternalReference", b =>
@@ -1231,10 +1862,17 @@ namespace WebMusic.Backend.Migrations
                     b.HasOne("WebMusic.Backend.Models.MediaFile", "MediaFile")
                         .WithMany()
                         .HasForeignKey("MediaFileId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("ExternalReferences")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.Navigation("MediaFile");
+
+                    b.Navigation("MediaItem");
                 });
 
             modelBuilder.Entity("WebMusic.Backend.Models.MediaExternalSignal", b =>
@@ -1250,13 +1888,27 @@ namespace WebMusic.Backend.Migrations
 
             modelBuilder.Entity("WebMusic.Backend.Models.MediaFile", b =>
                 {
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("MediaFiles")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("WebMusic.Backend.Models.ScanSource", "ScanSource")
                         .WithMany()
                         .HasForeignKey("ScanSourceId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
 
+                    b.HasOne("WebMusic.Backend.Models.StorageEndpoint", "StorageEndpoint")
+                        .WithMany("MediaFiles")
+                        .HasForeignKey("StorageEndpointId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.Navigation("MediaItem");
+
                     b.Navigation("ScanSource");
+
+                    b.Navigation("StorageEndpoint");
                 });
 
             modelBuilder.Entity("WebMusic.Backend.Models.MediaIdentity", b =>
@@ -1264,10 +1916,17 @@ namespace WebMusic.Backend.Migrations
                     b.HasOne("WebMusic.Backend.Models.MediaFile", "MediaFile")
                         .WithMany()
                         .HasForeignKey("MediaFileId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("Identities")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.Navigation("MediaFile");
+
+                    b.Navigation("MediaItem");
                 });
 
             modelBuilder.Entity("WebMusic.Backend.Models.MediaIdentityScanState", b =>
@@ -1281,15 +1940,89 @@ namespace WebMusic.Backend.Migrations
                     b.Navigation("MediaFile");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaItem", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.Collection", "Collection")
+                        .WithMany("MediaItems")
+                        .HasForeignKey("CollectionId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("Collection");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaItemPerson", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("People")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("WebMusic.Backend.Models.Person", "Person")
+                        .WithMany("MediaItems")
+                        .HasForeignKey("PersonId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("MediaItem");
+
+                    b.Navigation("Person");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaItemRelation", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "SourceItem")
+                        .WithMany("OutgoingRelations")
+                        .HasForeignKey("SourceItemId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "TargetItem")
+                        .WithMany("IncomingRelations")
+                        .HasForeignKey("TargetItemId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("SourceItem");
+
+                    b.Navigation("TargetItem");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaItemTaxonomy", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("Taxonomies")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("WebMusic.Backend.Models.TaxonomyNode", "TaxonomyNode")
+                        .WithMany("MediaItems")
+                        .HasForeignKey("TaxonomyNodeId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("MediaItem");
+
+                    b.Navigation("TaxonomyNode");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.MediaTag", b =>
                 {
                     b.HasOne("WebMusic.Backend.Models.MediaFile", "MediaFile")
                         .WithMany()
                         .HasForeignKey("MediaFileId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("Tags")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.Navigation("MediaFile");
+
+                    b.Navigation("MediaItem");
                 });
 
             modelBuilder.Entity("WebMusic.Backend.Models.MusicEnrichment", b =>
@@ -1308,8 +2041,13 @@ namespace WebMusic.Backend.Migrations
                     b.HasOne("WebMusic.Backend.Models.MediaFile", "MediaFile")
                         .WithMany()
                         .HasForeignKey("MediaFileId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("PlayHistories")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("WebMusic.Backend.Models.User", "User")
                         .WithMany()
@@ -1319,6 +2057,8 @@ namespace WebMusic.Backend.Migrations
 
                     b.Navigation("MediaFile");
 
+                    b.Navigation("MediaItem");
+
                     b.Navigation("User");
                 });
 
@@ -1327,8 +2067,13 @@ namespace WebMusic.Backend.Migrations
                     b.HasOne("WebMusic.Backend.Models.MediaFile", "MediaFile")
                         .WithMany("PlaylistSongs")
                         .HasForeignKey("MediaFileId")
-                        .OnDelete(DeleteBehavior.Cascade)
+                        .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+
+                    b.HasOne("WebMusic.Backend.Models.MediaItem", "MediaItem")
+                        .WithMany("PlaylistSongs")
+                        .HasForeignKey("MediaItemId")
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("WebMusic.Backend.Models.Playlist", "Playlist")
                         .WithMany("PlaylistSongs")
@@ -1337,6 +2082,8 @@ namespace WebMusic.Backend.Migrations
                         .IsRequired();
 
                     b.Navigation("MediaFile");
+
+                    b.Navigation("MediaItem");
 
                     b.Navigation("Playlist");
                 });
@@ -1365,6 +2112,16 @@ namespace WebMusic.Backend.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.StorageEndpoint", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("User");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.TagEvidence", b =>
                 {
                     b.HasOne("WebMusic.Backend.Models.MediaTag", "MediaTag")
@@ -1376,6 +2133,34 @@ namespace WebMusic.Backend.Migrations
                     b.Navigation("MediaTag");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.TaxonomyNode", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.TaxonomyNode", "Parent")
+                        .WithMany("Children")
+                        .HasForeignKey("ParentId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("WebMusic.Backend.Models.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.Navigation("Parent");
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VirtualCollection", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.WorkerSubmission", b =>
                 {
                     b.HasOne("WebMusic.Backend.Models.EnrichmentJobItem", "Item")
@@ -1385,6 +2170,11 @@ namespace WebMusic.Backend.Migrations
                         .IsRequired();
 
                     b.Navigation("Item");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.Collection", b =>
+                {
+                    b.Navigation("MediaItems");
                 });
 
             modelBuilder.Entity("WebMusic.Backend.Models.IdentityImportBatch", b =>
@@ -1404,14 +2194,58 @@ namespace WebMusic.Backend.Migrations
                     b.Navigation("PlaylistSongs");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaItem", b =>
+                {
+                    b.Navigation("ExternalReferences");
+
+                    b.Navigation("Favorites");
+
+                    b.Navigation("Identities");
+
+                    b.Navigation("IncomingRelations");
+
+                    b.Navigation("Lyrics");
+
+                    b.Navigation("MediaFiles");
+
+                    b.Navigation("OutgoingRelations");
+
+                    b.Navigation("People");
+
+                    b.Navigation("PlayHistories");
+
+                    b.Navigation("PlaylistSongs");
+
+                    b.Navigation("Tags");
+
+                    b.Navigation("Taxonomies");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.MediaTag", b =>
                 {
                     b.Navigation("Evidences");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.Person", b =>
+                {
+                    b.Navigation("MediaItems");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.Playlist", b =>
                 {
                     b.Navigation("PlaylistSongs");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.StorageEndpoint", b =>
+                {
+                    b.Navigation("MediaFiles");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.TaxonomyNode", b =>
+                {
+                    b.Navigation("Children");
+
+                    b.Navigation("MediaItems");
                 });
 #pragma warning restore 612, 618
         }

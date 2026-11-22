@@ -69,8 +69,55 @@ public class MediaFile
     public int ScanSourceId { get; set; }
     public ScanSource? ScanSource { get; set; }
 
-    [NotMapped]
-    public string MediaType => MediaFileFilter.GetMediaType(FilePath);
+    // Layer 1 <-> Layer 2 decoupling fields (nullable during transition; ON DELETE RESTRICT)
+    public int? MediaItemId { get; set; }
+    [JsonIgnore]
+    public MediaItem? MediaItem { get; set; }
+
+    public int? StorageEndpointId { get; set; }
+    [JsonIgnore]
+    public StorageEndpoint? StorageEndpoint { get; set; }
+
+    [MaxLength(1024)]
+    public string? RelativePath { get; set; }
+
+    [MaxLength(128)]
+    public string? ContentHash { get; set; }
+
+    public string? AudioFingerprint { get; set; }
+
+    private string _mediaType = string.Empty;
+
+    [MaxLength(16)]
+    public string MediaType
+    {
+        get => string.IsNullOrEmpty(_mediaType) ? MediaFileFilter.GetMediaType(FilePath) : _mediaType;
+        set => _mediaType = value ?? string.Empty;
+    }
+
+    [MaxLength(32)]
+    public string? Container { get; set; }
+
+    [MaxLength(32)]
+    public string? AudioCodec { get; set; }
+
+    public int? BitrateKbps { get; set; }
+    public int? SampleRateHz { get; set; }
+    public int? BitDepth { get; set; }
+    public int? Channels { get; set; }
+
+    [MaxLength(32)]
+    public string? VideoCodec { get; set; }
+
+    public int? Width { get; set; }
+    public int? Height { get; set; }
+    public double? Fps { get; set; }
+
+    [Required]
+    [MaxLength(16)]
+    public string FileStatus { get; set; } = "Online"; // Online, Offline, Missing, Deleted
+
+    public DateTime? LastSeenAt { get; set; }
 
     [JsonIgnore]
     public List<Favorite> Favorites { get; set; } = new();
@@ -87,6 +134,9 @@ public class PlayHistory
     public User? User { get; set; }
     public int MediaFileId { get; set; }
     public MediaFile? MediaFile { get; set; }
+    public int? MediaItemId { get; set; }
+    [JsonIgnore]
+    public MediaItem? MediaItem { get; set; }
     public DateTime PlayedAt { get; set; } = DateTime.UtcNow;
 }
 
@@ -99,6 +149,9 @@ public class Favorite
     public User? User { get; set; }
     public int MediaFileId { get; set; }
     public MediaFile? MediaFile { get; set; }
+    public int? MediaItemId { get; set; }
+    [JsonIgnore]
+    public MediaItem? MediaItem { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }
 
@@ -145,6 +198,10 @@ public class PlaylistSong
     
     public int MediaFileId { get; set; }
     public MediaFile? MediaFile { get; set; }
+
+    public int? MediaItemId { get; set; }
+    [JsonIgnore]
+    public MediaItem? MediaItem { get; set; }
     
     public DateTime AddedAt { get; set; } = DateTime.UtcNow;
 }
@@ -158,6 +215,10 @@ public class Lyric
     public int MediaFileId { get; set; }
     [JsonIgnore]
     public MediaFile? MediaFile { get; set; }
+
+    public int? MediaItemId { get; set; }
+    [JsonIgnore]
+    public MediaItem? MediaItem { get; set; }
 
     public string Content { get; set; } = string.Empty; // LRC format preferred
     public string Language { get; set; } = "unknown";
@@ -255,6 +316,9 @@ public class MediaIdentity
     public int MediaFileId { get; set; }
     [JsonIgnore]
     public MediaFile? MediaFile { get; set; }
+    public int? MediaItemId { get; set; }
+    [JsonIgnore]
+    public MediaItem? MediaItem { get; set; }
     public string Provider { get; set; } = "MusicBrainz";
     public string? RecordingId { get; set; }
     public string? ReleaseId { get; set; }
@@ -277,6 +341,9 @@ public class MediaTag
     public int MediaFileId { get; set; }
     [JsonIgnore]
     public MediaFile? MediaFile { get; set; }
+    public int? MediaItemId { get; set; }
+    [JsonIgnore]
+    public MediaItem? MediaItem { get; set; }
     public string Namespace { get; set; } = string.Empty; // chart / popularity / soundtrack / cultural / genre
     public string Key { get; set; } = string.Empty;       // peak / listeners / classic 等
     public string Value { get; set; } = string.Empty;

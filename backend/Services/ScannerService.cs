@@ -1,27 +1,54 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using TagLib;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Models;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection; // Added for IServiceScopeFactory
+using Microsoft.Extensions.DependencyInjection;
 
 namespace WebMusic.Backend.Services;
 
 public class ScannerService
 {
+    private const long FullHashThresholdBytes = 2L * 1024 * 1024; // 2 MB
+    private const int SampleSegmentBytes = 64 * 1024; // 64 KB per head/mid/tail segment
+    private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
+
+    private static readonly string[] LectureKeywords =
+    {
+        "讲坛", "讲座", "评书", "国学", "易经", "周易", "论语", "道德经", "红楼梦",
+        "庄子", "孟子", "史记", "资治通鉴", "傅佩荣", "杨立华", "蒙曼", "lecture", "course"
+    };
+
+    private static readonly string[] AudiobookKeywords =
+    {
+        "有声书", "有声小说", "听书", "播讲", "audiobook"
+    };
+
     private readonly AppDbContext _context;
     private readonly ISmbService _smbService;
     private readonly ILogger<ScannerService> _logger;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ScanStateService _scanState;
+    private readonly IMediaAutoTaggingService _autoTagging;
+
     public ISmbService SmbService => _smbService;
 
-    public ScannerService(AppDbContext context, ISmbService smbService, ILogger<ScannerService> logger, IServiceScopeFactory scopeFactory, ScanStateService scanState)
+    public ScannerService(
+        AppDbContext context,
+        ISmbService smbService,
+        ILogger<ScannerService> logger,
+        IServiceScopeFactory scopeFactory,
+        ScanStateService scanState,
+        IMediaAutoTaggingService? autoTagging = null)
     {
         _context = context;
         _smbService = smbService;
         _logger = logger;
         _scopeFactory = scopeFactory;
         _scanState = scanState;
+        _autoTagging = autoTagging ?? new MediaAutoTaggingService(context);
     }
 
     public async Task<int> ScanSourceAsync(int sourceId)
@@ -30,45 +57,47 @@ public class ScannerService
         var source = await _context.ScanSources
             .Include(s => s.StorageCredential)
             .FirstOrDefaultAsync(s => s.Id == sourceId);
-            
+
         if (source == null) return 0;
 
         _logger.LogInformation($"Starting scan for source: {source.Name}");
 
         try
         {
-            var filePaths = _smbService.ListFiles(source, "");
-            
-            // Optimization: Pre-fetch existing paths for this Source/Credential to avoid N+1 DB calls
-            // This enables fast "Incremental Scanning" / Resuming
+            var filePaths = _smbService.ListFiles(source, "").ToList();
+            var currentSourcePaths = new HashSet<string>(filePaths, StringComparer.Ordinal);
+
+            // Pre-fetch existing paths for this Source/Credential to avoid N+1 DB calls
             var existingPaths = new HashSet<string>(await _context.MediaFiles
-                .Where(m => m.ScanSource!.StorageCredentialId == source.StorageCredentialId)
+                .Where(m => m.ScanSourceId == source.Id || (source.StorageCredentialId != null && m.ScanSource!.StorageCredentialId == source.StorageCredentialId))
+                .Where(m => !m.IsDeleted && m.FileStatus == "Online")
                 .Select(m => m.FilePath)
-                .ToListAsync());
+                .ToListAsync(), StringComparer.Ordinal);
 
             foreach (var path in filePaths)
             {
-                // Uniqueness Check: FilePath + StorageCredential
                 if (existingPaths.Contains(path))
                 {
-                    continue; // Already exists, skip efficiently
+                    continue;
                 }
 
                 try
                 {
-                    // Call newly extracted method
-                    bool added = await ScanFileAsync(source, path, existingPaths);
-                    if (added)
+                    bool addedOrRelinked = await ScanFileAsync(source, path, existingPaths, currentSourcePaths);
+                    if (addedOrRelinked)
                     {
+                        existingPaths.Add(path);
                         count++;
-                        if (count % 20 == 0) 
+                        if (count % 20 == 0)
                         {
-                            try { 
+                            try
+                            {
                                 await _context.SaveChangesAsync();
-                                _scanState.UpdateProgress(count); 
+                                _scanState.UpdateProgress(count);
                             }
-                            catch (Exception dbEx) {
-                                 _logger.LogError(dbEx, $"DB Batch Save Failed: {dbEx.InnerException?.Message ?? dbEx.Message}");
+                            catch (Exception dbEx)
+                            {
+                                _logger.LogError(dbEx, $"DB Batch Save Failed: {dbEx.InnerException?.Message ?? dbEx.Message}");
                             }
                         }
                     }
@@ -78,13 +107,27 @@ public class ScannerService
                     _logger.LogError(ex, $"Error processing file {path}");
                 }
             }
-            
-            try { await _context.SaveChangesAsync(); }
-            catch (Exception dbEx) {
-                 _logger.LogError(dbEx, $"Final DB Save Failed: {dbEx.InnerException?.Message ?? dbEx.Message}");
+
+            // Mark files on this source that are no longer present as Missing (never physically delete)
+            var vanishedFiles = await _context.MediaFiles
+                .Where(m => m.ScanSourceId == source.Id && !m.IsDeleted && m.FileStatus == "Online")
+                .ToListAsync();
+
+            foreach (var vf in vanishedFiles)
+            {
+                if (!currentSourcePaths.Contains(vf.FilePath))
+                {
+                    vf.FileStatus = "Missing";
+                }
             }
 
-            _logger.LogInformation($"Scan completed. Added {count} new files.");
+            try { await _context.SaveChangesAsync(); }
+            catch (Exception dbEx)
+            {
+                _logger.LogError(dbEx, $"Final DB Save Failed: {dbEx.InnerException?.Message ?? dbEx.Message}");
+            }
+
+            _logger.LogInformation($"Scan completed. Added/relinked {count} files.");
             return count;
         }
         catch (Exception ex)
@@ -94,76 +137,268 @@ public class ScannerService
         }
     }
 
-    public async Task<bool> ScanFileAsync(ScanSource source, string path, HashSet<string>? existingPaths = null)
+    public Task<bool> ScanFileAsync(ScanSource source, string path, HashSet<string>? existingPaths = null)
+        => ScanFileAsync(source, path, existingPaths, currentSourcePaths: null);
+
+    public async Task<bool> ScanFileAsync(
+        ScanSource source,
+        string path,
+        HashSet<string>? existingPaths,
+        HashSet<string>? currentSourcePaths)
     {
-         if (!MediaFileFilter.IsSupportedMediaFile(path)) return false;
-         if (existingPaths != null && existingPaths.Contains(path)) return false;
+        if (!MediaFileFilter.IsSupportedMediaFile(path)) return false;
+        if (existingPaths != null && existingPaths.Contains(path)) return false;
 
-         // Optimization: Read metadata directly from SMB stream without downloading full file.
-         using var stream = _smbService.OpenFile(source, path);
-         if (stream == null) return false;
+        using var stream = _smbService.OpenFile(source, path);
+        if (stream == null) return false;
 
-         string normalizedPath = path.Replace('\\', '/');
-         string parentPath = Path.GetDirectoryName(normalizedPath) ?? "";
-         string fileHash = await ComputePartialHash(stream);
+        string normalizedPath = path.Replace('\\', '/');
+        string parentPath = Path.GetDirectoryName(normalizedPath)?.Replace('\\', '/') ?? "";
+        long sizeBytes = stream.Length;
 
-         string title = Path.GetFileNameWithoutExtension(path);
-         string artist = "Unknown Artist";
-         string album = "Unknown Album";
-         string genre = MediaFileFilter.IsSupportedVideoFile(path) ? "MV" : "Unknown Genre";
-         int year = 0;
-         TimeSpan duration = TimeSpan.Zero;
+        // Compute true content hash (full SHA-256 for <= 2MB, head+mid+tail+size SHA-256 for larger seekable files).
+        // Must run before TagLib and reset stream position to 0.
+        string contentHash = await ComputeContentHashAsync(stream);
+        string fileHash = $"{contentHash}_{sizeBytes}";
 
-         try
-         {
-             var fileAbstraction = new StreamFileAbstraction(path, stream);
-             using var tfile = TagLib.File.Create(fileAbstraction);
-             var tag = tfile.Tag;
-             if (!string.IsNullOrWhiteSpace(tag.Title)) title = tag.Title;
-             if (!string.IsNullOrWhiteSpace(tag.FirstPerformer)) artist = tag.FirstPerformer;
-             if (!string.IsNullOrWhiteSpace(tag.Album)) album = tag.Album;
-             if (!string.IsNullOrWhiteSpace(tag.FirstGenre)) genre = tag.FirstGenre;
-             if (tag.Year > 0) year = (int)tag.Year;
-             if (tfile.Properties != null && tfile.Properties.Duration.TotalSeconds > 0)
-             {
-                 duration = tfile.Properties.Duration;
-             }
-         }
-         catch (Exception ex)
-         {
-             if (IsTransientIoException(ex))
-             {
-                 _logger.LogWarning(ex, "Transient IO/network failure while reading metadata for {Path}. Leaving unindexed for retry.", path);
-                 throw;
-             }
+        var now = DateTime.UtcNow;
+        var relativePath = ComputeRelativePath(path, source.Path);
 
-             if (!MediaFileFilter.IsSupportedVideoFile(path))
-             {
-                 _logger.LogWarning(ex, "TagLib parsing failed for audio file {Path}. File skipped.", path);
-                 throw;
-             }
+        // Check if an existing MediaFile already matches by ContentHash + SizeBytes
+        MediaFile? matchedFile = null;
+        if (!string.IsNullOrEmpty(contentHash) && !contentHash.StartsWith("nohash_", StringComparison.Ordinal) && sizeBytes > 0)
+        {
+            matchedFile = await _context.MediaFiles
+                .Where(m => m.ContentHash == contentHash && m.SizeBytes == sizeBytes && m.FilePath != path)
+                .OrderByDescending(m => m.MediaItemId.HasValue ? 1 : 0)
+                .ThenBy(m => m.IsDeleted ? 1 : 0)
+                .ThenBy(m => m.Id)
+                .FirstOrDefaultAsync();
+        }
 
-             _logger.LogInformation("TagLib did not parse video container metadata for {Path} ({Error}), using filename fallback.", path, ex.GetType().Name);
-         }
+        if (matchedFile != null)
+        {
+            var endpoint = await EnsureStorageEndpointAsync(source);
+            var linkedItem = await EnsureMediaItemForExistingFileAsync(matchedFile, now);
 
-         var media = new MediaFile
-         {
-             FilePath = path,
-             ParentPath = parentPath,
-             FileHash = fileHash,
-             Title = title,
-             Artist = artist,
-             Album = album,
-             Genre = genre,
-             Year = year,
-             Duration = duration,
-             SizeBytes = stream.Length, 
-             ScanSourceId = source.Id,
-             AddedAt = DateTime.UtcNow
-         };
+            bool isMoveOnSameSource = matchedFile.ScanSourceId == source.Id && IsRelinkableMove(source, matchedFile, currentSourcePaths);
+            if (isMoveOnSameSource)
+            {
+                // Relink in-place: preserves MediaFile.Id and MediaItemId (and all user/external references)
+                matchedFile.FilePath = path;
+                matchedFile.ParentPath = parentPath;
+                matchedFile.RelativePath = relativePath;
+                matchedFile.StorageEndpointId = endpoint.Id;
+                matchedFile.FileHash = fileHash;
+                matchedFile.ContentHash = contentHash;
+                matchedFile.FileStatus = "Online";
+                matchedFile.IsDeleted = false;
+                matchedFile.DeletedAt = null;
+                matchedFile.LastSeenAt = now;
 
-         _context.MediaFiles.Add(media);
-         return true;
+                await _autoTagging.ApplyRulesAndInheritanceAsync(linkedItem, path, source.UserId);
+                await _context.SaveChangesAsync();
+                return true;
+            }
+
+            // Otherwise it's a valid replica/copy (e.g., on another StorageEndpoint or original still exists):
+            // create a new MediaFile bound to the EXISTING MediaItemId instead of creating a duplicate MediaItem.
+            var replica = new MediaFile
+            {
+                FilePath = path,
+                ParentPath = parentPath,
+                RelativePath = relativePath,
+                FileHash = fileHash,
+                ContentHash = contentHash,
+                Title = matchedFile.Title,
+                Artist = matchedFile.Artist,
+                Album = matchedFile.Album,
+                Genre = matchedFile.Genre,
+                Year = matchedFile.Year,
+                Duration = matchedFile.Duration,
+                SizeBytes = sizeBytes,
+                ScanSourceId = source.Id,
+                StorageEndpointId = endpoint.Id,
+                MediaItemId = linkedItem.Id,
+                MediaType = MediaFileFilter.GetMediaType(path),
+                Container = Path.GetExtension(path).TrimStart('.').ToLowerInvariant(),
+                FileStatus = "Online",
+                LastSeenAt = now,
+                AddedAt = now
+            };
+
+            _context.MediaFiles.Add(replica);
+            await _autoTagging.ApplyRulesAndInheritanceAsync(linkedItem, path, source.UserId);
+            await _context.SaveChangesAsync();
+            return true;
+        }
+
+        // Brand-new file: parse metadata via TagLib
+        string title = Path.GetFileNameWithoutExtension(path);
+        string artist = "Unknown Artist";
+        string album = "Unknown Album";
+        string genre = MediaFileFilter.IsSupportedVideoFile(path) ? "MV" : "Unknown Genre";
+        int year = 0;
+        TimeSpan duration = TimeSpan.Zero;
+        int? bitrateKbps = null;
+        int? sampleRateHz = null;
+        int? channels = null;
+        int? width = null;
+        int? height = null;
+
+        try
+        {
+            if (stream.CanSeek)
+            {
+                stream.Seek(0, SeekOrigin.Begin);
+            }
+            var fileAbstraction = new StreamFileAbstraction(path, stream);
+            using var tfile = TagLib.File.Create(fileAbstraction);
+            var tag = tfile.Tag;
+            if (!string.IsNullOrWhiteSpace(tag.Title)) title = tag.Title;
+            if (!string.IsNullOrWhiteSpace(tag.FirstPerformer)) artist = tag.FirstPerformer;
+            if (!string.IsNullOrWhiteSpace(tag.Album)) album = tag.Album;
+            if (!string.IsNullOrWhiteSpace(tag.FirstGenre)) genre = tag.FirstGenre;
+            if (tag.Year > 0) year = (int)tag.Year;
+            if (tfile.Properties != null)
+            {
+                if (tfile.Properties.Duration.TotalSeconds > 0) duration = tfile.Properties.Duration;
+                if (tfile.Properties.AudioBitrate > 0) bitrateKbps = tfile.Properties.AudioBitrate;
+                if (tfile.Properties.AudioSampleRate > 0) sampleRateHz = tfile.Properties.AudioSampleRate;
+                if (tfile.Properties.AudioChannels > 0) channels = tfile.Properties.AudioChannels;
+                if (tfile.Properties.VideoWidth > 0) width = tfile.Properties.VideoWidth;
+                if (tfile.Properties.VideoHeight > 0) height = tfile.Properties.VideoHeight;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (IsTransientIoException(ex))
+            {
+                _logger.LogWarning(ex, "Transient IO/network failure while reading metadata for {Path}. Leaving unindexed for retry.", path);
+                throw;
+            }
+
+            if (!MediaFileFilter.IsSupportedVideoFile(path))
+            {
+                _logger.LogWarning(ex, "TagLib parsing failed for audio file {Path}. File skipped.", path);
+                throw;
+            }
+
+            _logger.LogInformation("TagLib did not parse video container metadata for {Path} ({Error}), using filename fallback.", path, ex.GetType().Name);
+        }
+
+        var storageEndpoint = await EnsureStorageEndpointAsync(source);
+        var (mediaType, contentKind) = InferMediaTypeAndContentKind(path, parentPath, album, genre, artist);
+
+        // Resolve or create Collection if album is known
+        int? collectionId = null;
+        var normAlbum = NormalizeKey(album);
+        if (!IsUnknownPlaceholder(normAlbum, isArtist: false))
+        {
+            var colType = InferCollectionType(contentKind);
+            var existingCol = await _context.Collections
+                .FirstOrDefaultAsync(c => c.CollectionType == colType && c.NormalizedTitle == normAlbum);
+            if (existingCol == null)
+            {
+                existingCol = new Collection
+                {
+                    CollectionType = colType,
+                    Title = album.Trim(),
+                    NormalizedTitle = normAlbum,
+                    ReleaseYear = year > 0 ? year : null,
+                    CreatedAt = now,
+                    UpdatedAt = now
+                };
+                _context.Collections.Add(existingCol);
+                await _context.SaveChangesAsync();
+            }
+            collectionId = existingCol.Id;
+        }
+
+        // Create Layer 2 MediaItem
+        var normalizedTitle = NormalizeKey(title);
+        var mediaItem = new MediaItem
+        {
+            MediaType = mediaType,
+            ContentKind = contentKind,
+            CanonicalTitle = title.Trim(),
+            NormalizedTitle = normalizedTitle,
+            SortTitle = normalizedTitle,
+            DurationMs = duration > TimeSpan.Zero ? (long)duration.TotalMilliseconds : null,
+            ReleaseYear = year > 0 ? year : null,
+            CollectionId = collectionId,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        _context.MediaItems.Add(mediaItem);
+        await _context.SaveChangesAsync();
+
+        // Link Person from tag artist if non-placeholder
+        var normArtist = NormalizeKey(artist);
+        if (!IsUnknownPlaceholder(normArtist, isArtist: true))
+        {
+            var person = await _context.People.FirstOrDefaultAsync(p => p.NormalizedName == normArtist);
+            if (person == null)
+            {
+                person = new Person
+                {
+                    Name = artist.Trim(),
+                    NormalizedName = normArtist,
+                    AliasesJson = "[]",
+                    CreatedAt = now,
+                    UpdatedAt = now
+                };
+                _context.People.Add(person);
+                await _context.SaveChangesAsync();
+            }
+
+            _context.MediaItemPeople.Add(new MediaItemPerson
+            {
+                MediaItemId = mediaItem.Id,
+                PersonId = person.Id,
+                Role = InferPersonRole(contentKind),
+                OrderIndex = 0
+            });
+        }
+
+        // Create Layer 1 MediaFile
+        var media = new MediaFile
+        {
+            FilePath = path,
+            ParentPath = parentPath,
+            RelativePath = relativePath,
+            FileHash = fileHash,
+            ContentHash = contentHash,
+            Title = title,
+            Artist = artist,
+            Album = album,
+            Genre = genre,
+            Year = year,
+            Duration = duration,
+            SizeBytes = sizeBytes,
+            ScanSourceId = source.Id,
+            StorageEndpointId = storageEndpoint.Id,
+            MediaItemId = mediaItem.Id,
+            MediaType = MediaFileFilter.GetMediaType(path),
+            Container = Path.GetExtension(path).TrimStart('.').ToLowerInvariant(),
+            BitrateKbps = bitrateKbps,
+            SampleRateHz = sampleRateHz,
+            Channels = channels,
+            Width = width,
+            Height = height,
+            FileStatus = "Online",
+            LastSeenAt = now,
+            AddedAt = now
+        };
+
+        _context.MediaFiles.Add(media);
+        await _context.SaveChangesAsync();
+
+        // Apply AutoTagRules and Collection-level attribute inheritance
+        await _autoTagging.ApplyRulesAndInheritanceAsync(mediaItem, path, source.UserId);
+        await _context.SaveChangesAsync();
+
+        return true;
     }
 
     // Overload for single file save (called by Controller)
@@ -174,32 +409,65 @@ public class ScannerService
             .Include(s => s.StorageCredential)
             .FirstOrDefaultAsync(s => s.Id == sourceId);
         if (source == null) return;
-        
+
         bool added = await ScanFileAsync(source, path);
         if (added) await _context.SaveChangesAsync();
     }
 
-
-    private async Task<string> ComputePartialHash(Stream stream)
+    /// <summary>
+    /// Computes a reliable content hash (SHA-256) for deduplication and file move/relink anchoring:
+    /// - Streams &lt;= 2 MB (or non-seekable): full stream SHA-256.
+    /// - Larger seekable streams: head (64 KB) + mid (64 KB) + tail (64 KB) + 8-byte length SHA-256.
+    /// Always resets seekable streams back to position 0 before returning.
+    /// </summary>
+    public static async Task<string> ComputeContentHashAsync(Stream stream, CancellationToken cancellationToken = default)
     {
-        // Read first 16KB and last 16KB (if seekable) + Size
-        // SMB Stream is seekable.
-        try {
-            long oldPos = stream.Position;
+        try
+        {
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var buffer = new byte[SampleSegmentBytes];
+
+            if (!stream.CanSeek)
+            {
+                int read;
+                while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
+                {
+                    hasher.AppendData(buffer, 0, read);
+                }
+                return "sha256:" + Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            }
+
+            long length = stream.Length;
             stream.Seek(0, SeekOrigin.Begin);
-            
-            byte[] buffer = new byte[8192]; // 8KB
-            int read = await stream.ReadAsync(buffer, 0, buffer.Length);
-            
-            stream.Seek(oldPos, SeekOrigin.Begin); // Restore pos? No, stream is used by TagLib via abstraction.
-            // Actually TagLib might have moved it. TagLib closing might be issue.
-            // We should hash BEFORE TagLib or ensure position is reset.
-            // TagLib creates its own abstraction, but we passed the stream.
-            
-            using var md5 = System.Security.Cryptography.MD5.Create();
-            byte[] hashBytes = md5.ComputeHash(buffer, 0, read);
-            
-            return BitConverter.ToString(hashBytes).Replace("-", "").ToLowerInvariant() + "_" + stream.Length;
+
+            if (length <= FullHashThresholdBytes)
+            {
+                int read;
+                while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken)) > 0)
+                {
+                    hasher.AppendData(buffer, 0, read);
+                }
+                stream.Seek(0, SeekOrigin.Begin);
+                return "sha256:" + Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            }
+
+            // Head 64 KB
+            await AppendSegmentAsync(stream, hasher, buffer, 0, SampleSegmentBytes, cancellationToken);
+
+            // Mid 64 KB
+            long midOffset = Math.Max(0, (length - SampleSegmentBytes) / 2);
+            await AppendSegmentAsync(stream, hasher, buffer, midOffset, SampleSegmentBytes, cancellationToken);
+
+            // Tail 64 KB
+            long tailOffset = Math.Max(0, length - SampleSegmentBytes);
+            await AppendSegmentAsync(stream, hasher, buffer, tailOffset, SampleSegmentBytes, cancellationToken);
+
+            // Bind exact length so differently sized files with matching sample windows cannot collide
+            var lengthBytes = BitConverter.GetBytes(length);
+            hasher.AppendData(lengthBytes, 0, lengthBytes.Length);
+
+            stream.Seek(0, SeekOrigin.Begin);
+            return "sha256s:" + Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
         }
         catch (Exception ex)
         {
@@ -207,8 +475,215 @@ public class ScannerService
             {
                 throw;
             }
-            return "nohash_" + stream.Length;
+            return "nohash_" + (stream.CanSeek ? stream.Length : 0);
         }
+    }
+
+    private static async Task AppendSegmentAsync(
+        Stream stream,
+        IncrementalHash hasher,
+        byte[] buffer,
+        long offset,
+        int targetBytes,
+        CancellationToken cancellationToken)
+    {
+        stream.Seek(offset, SeekOrigin.Begin);
+        int remaining = targetBytes;
+        while (remaining > 0)
+        {
+            int read = await stream.ReadAsync(buffer, 0, Math.Min(buffer.Length, remaining), cancellationToken);
+            if (read <= 0) break;
+            hasher.AppendData(buffer, 0, read);
+            remaining -= read;
+        }
+    }
+
+    private bool IsRelinkableMove(ScanSource source, MediaFile existing, HashSet<string>? currentSourcePaths)
+    {
+        if (existing.IsDeleted ||
+            existing.FileStatus.Equals("Missing", StringComparison.OrdinalIgnoreCase) ||
+            existing.FileStatus.Equals("Deleted", StringComparison.OrdinalIgnoreCase) ||
+            existing.FileStatus.Equals("Offline", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (currentSourcePaths != null)
+        {
+            return !currentSourcePaths.Contains(existing.FilePath);
+        }
+
+        try
+        {
+            using var probe = _smbService.OpenFile(source, existing.FilePath);
+            return probe == null;
+        }
+        catch (Exception ex) when (!IsTransientIoException(ex))
+        {
+            return true;
+        }
+    }
+
+    private async Task<StorageEndpoint> EnsureStorageEndpointAsync(ScanSource source)
+    {
+        var existing = await _context.StorageEndpoints
+            .FirstOrDefaultAsync(e => e.LegacyScanSourceId == source.Id);
+
+        if (existing != null) return existing;
+
+        var now = DateTime.UtcNow;
+        var (host, share, basePath) = ParseStorageLocation(source.Path, source.StorageCredential?.Host);
+        var endpoint = new StorageEndpoint
+        {
+            UserId = source.UserId ?? source.StorageCredential?.UserId,
+            Name = string.IsNullOrWhiteSpace(source.Name) ? $"Source-{source.Id}" : source.Name,
+            Protocol = string.IsNullOrWhiteSpace(source.Type) ? "SMB" : source.Type,
+            Host = host,
+            ShareName = share,
+            BasePath = basePath,
+            AuthData = source.StorageCredential?.AuthData ?? "{}",
+            Priority = 100,
+            IsReadOnly = false,
+            IsOnline = true,
+            LegacyScanSourceId = source.Id,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        _context.StorageEndpoints.Add(endpoint);
+        await _context.SaveChangesAsync();
+        return endpoint;
+    }
+
+    private async Task<MediaItem> EnsureMediaItemForExistingFileAsync(MediaFile file, DateTime now)
+    {
+        if (file.MediaItemId.HasValue)
+        {
+            var existing = await _context.MediaItems.FirstOrDefaultAsync(i => i.Id == file.MediaItemId.Value);
+            if (existing != null) return existing;
+        }
+
+        var (mediaType, contentKind) = InferMediaTypeAndContentKind(file.FilePath, file.ParentPath, file.Album, file.Genre, file.Artist);
+        var canonicalTitle = string.IsNullOrWhiteSpace(file.Title)
+            ? Path.GetFileNameWithoutExtension(file.FilePath)
+            : file.Title.Trim();
+        var normalizedTitle = NormalizeKey(canonicalTitle);
+
+        var item = new MediaItem
+        {
+            MediaType = mediaType,
+            ContentKind = contentKind,
+            CanonicalTitle = canonicalTitle,
+            NormalizedTitle = normalizedTitle,
+            SortTitle = normalizedTitle,
+            DurationMs = file.Duration > TimeSpan.Zero ? (long)file.Duration.TotalMilliseconds : null,
+            ReleaseYear = file.Year > 0 ? file.Year : null,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        _context.MediaItems.Add(item);
+        await _context.SaveChangesAsync();
+
+        file.MediaItemId = item.Id;
+        await _context.SaveChangesAsync();
+        return item;
+    }
+
+    private static (string MediaType, string ContentKind) InferMediaTypeAndContentKind(
+        string filePath, string parentPath, string album, string genre, string artist)
+    {
+        var rawType = MediaFileFilter.GetMediaType(filePath);
+        var isVideo = string.Equals(rawType, "video", StringComparison.OrdinalIgnoreCase);
+        var mediaType = isVideo ? "Video" : "Audio";
+
+        var corpus = $"{filePath} {parentPath} {album} {genre} {artist}";
+
+        foreach (var kw in LectureKeywords)
+        {
+            if (corpus.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return (mediaType, "Lecture");
+            }
+        }
+
+        foreach (var kw in AudiobookKeywords)
+        {
+            if (corpus.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                return (mediaType, "Audiobook");
+            }
+        }
+
+        if (isVideo)
+        {
+            var isMv = corpus.Contains("/mv/", StringComparison.OrdinalIgnoreCase)
+                       || corpus.Contains("\\mv\\", StringComparison.OrdinalIgnoreCase)
+                       || corpus.Contains("music video", StringComparison.OrdinalIgnoreCase);
+            return (mediaType, isMv ? "MusicVideo" : "Video");
+        }
+
+        return (mediaType, "Music");
+    }
+
+    private static string InferCollectionType(string contentKind) => contentKind switch
+    {
+        "Lecture" => "Course",
+        "Audiobook" => "Audiobook",
+        _ => "Album"
+    };
+
+    private static string InferPersonRole(string contentKind) => contentKind switch
+    {
+        "Lecture" => "Speaker",
+        "Audiobook" => "Narrator",
+        _ => "Singer"
+    };
+
+    private static bool IsUnknownPlaceholder(string normalized, bool isArtist)
+    {
+        if (string.IsNullOrWhiteSpace(normalized)) return true;
+
+        return isArtist
+            ? normalized is "unknown artist" or "unknown" or "various artists" or "未知歌手" or "未知"
+            : normalized is "unknown album" or "unknown" or "未知专辑" or "未知";
+    }
+
+    private static string NormalizeKey(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+        var normalized = value.Trim().Normalize(NormalizationForm.FormKC).ToLowerInvariant();
+        return WhitespaceRegex.Replace(normalized, " ");
+    }
+
+    private static (string Host, string ShareName, string BasePath) ParseStorageLocation(string sourcePath, string? credentialHost)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            return (credentialHost ?? string.Empty, string.Empty, string.Empty);
+
+        var cleaned = sourcePath.Replace('\\', '/').Trim();
+        if (cleaned.StartsWith("smb://", StringComparison.OrdinalIgnoreCase))
+        {
+            var withoutScheme = cleaned["smb://".Length..].TrimStart('/');
+            var parts = withoutScheme.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            var host = parts.Length > 0 ? parts[0] : (credentialHost ?? string.Empty);
+            var share = parts.Length > 1 ? parts[1] : string.Empty;
+            var basePath = parts.Length > 2 ? string.Join('/', parts.Skip(2)) : string.Empty;
+            return (host, share, basePath);
+        }
+
+        return (credentialHost ?? string.Empty, string.Empty, cleaned);
+    }
+
+    private static string? ComputeRelativePath(string filePath, string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return null;
+        var normFile = filePath.Replace('\\', '/');
+        var normSource = (sourcePath ?? string.Empty).Replace('\\', '/').TrimEnd('/');
+        if (!string.IsNullOrEmpty(normSource) &&
+            normFile.StartsWith(normSource + "/", StringComparison.OrdinalIgnoreCase))
+        {
+            return normFile[(normSource.Length + 1)..];
+        }
+        return normFile;
     }
 
     public static bool IsTransientIoException(Exception ex)

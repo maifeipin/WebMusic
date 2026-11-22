@@ -19,14 +19,22 @@ public class MediaController : ControllerBase
     private readonly PathResolver _pathResolver;
     private readonly DataManagementService _dataService;
     private readonly IShareAccessService _shareAccess;
+    private readonly IMediaReplicaSelectorService _replicaSelector;
 
-    public MediaController(AppDbContext context, ISmbService smbService, PathResolver pathResolver, DataManagementService dataService, IShareAccessService shareAccess)
+    public MediaController(
+        AppDbContext context,
+        ISmbService smbService,
+        PathResolver pathResolver,
+        DataManagementService dataService,
+        IShareAccessService shareAccess,
+        IMediaReplicaSelectorService? replicaSelector = null)
     {
         _context = context;
         _smbService = smbService;
         _pathResolver = pathResolver;
         _dataService = dataService;
         _shareAccess = shareAccess;
+        _replicaSelector = replicaSelector ?? new MediaReplicaSelectorService(context);
     }
 
     private bool CanAccess(ScanSource source) => source.UserId == null || source.UserId == GetUserId() || User.IsInRole("Admin");
@@ -670,25 +678,108 @@ public class MediaController : ControllerBase
     [HttpGet("stream/{id}")]
     public async Task<IActionResult> StreamFile(int id, [FromQuery] bool transcode = false, [FromQuery] double startTime = 0)
     {
+        var userId = GetUserId();
+        var isAdmin = User.IsInRole("Admin");
+
         var media = await _context.MediaFiles
+            .Include(m => m.StorageEndpoint)
             .Include(m => m.ScanSource)
             .ThenInclude(s => s!.StorageCredential)
             .FirstOrDefaultAsync(m => m.Id == id);
             
-        if (media == null || media.ScanSource == null) return NotFound();
-        if (!CanAccess(media.ScanSource)) return Forbid();
+        if (media == null || (media.ScanSource == null && media.StorageEndpoint == null)) return NotFound();
 
-        var stream = _smbService.OpenFile(media.ScanSource, media.FilePath);
-        if (stream == null) return NotFound("File not found on SMB share");
+        // Check access on StorageEndpoint (if bound) or legacy ScanSource.
+        var hasAccess = media.StorageEndpoint != null
+            ? (isAdmin || media.StorageEndpoint.UserId == null || media.StorageEndpoint.UserId == userId)
+            : (media.ScanSource != null && CanAccess(media.ScanSource));
+        if (!hasAccess) return Forbid();
 
-        string contentType = MediaFileFilter.GetMimeType(media.FilePath);
+        MediaFile? resolvedMedia = null;
+        Stream? stream = null;
+
+        // 1. Try the requested replica directly when it is online and backed by a ScanSource.
+        if (MediaReplicaSelectorService.IsReplicaOnlineAndAccessible(media, userId, isAdmin) && media.ScanSource != null)
+        {
+            stream = _smbService.OpenFile(media.ScanSource, media.FilePath);
+            if (stream != null)
+            {
+                resolvedMedia = media;
+            }
+        }
+
+        // 2. Graceful fallback to backup NAS replicas belonging to the same MediaItem.
+        if (stream == null && media.MediaItemId.HasValue)
+        {
+            var fallbackReplicas = await _replicaSelector.GetOrderedPlayableFilesAsync(
+                media.MediaItemId.Value,
+                userId,
+                isAdmin,
+                HttpContext.RequestAborted);
+
+            foreach (var candidate in fallbackReplicas)
+            {
+                if (candidate.Id == media.Id || candidate.ScanSource == null) continue;
+                var candidateStream = _smbService.OpenFile(candidate.ScanSource, candidate.FilePath);
+                if (candidateStream != null)
+                {
+                    stream = candidateStream;
+                    resolvedMedia = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (stream == null || resolvedMedia == null) return NotFound("File not found on SMB share");
+
+        string contentType = MediaFileFilter.GetMimeType(resolvedMedia.FilePath);
 
         if (transcode)
         {
-            return StartTranscode(stream, startTime, media.Id);
+            return StartTranscode(stream, startTime, resolvedMedia.Id);
         }
         
         return File(stream, contentType, enableRangeProcessing: true);
+    }
+
+    /// <summary>
+    /// Stream a logical MediaItem by automatically selecting the highest-priority,
+    /// highest-quality online physical replica accessible to the current user,
+    /// with graceful fallback to backup NAS replicas if the primary fails to open.
+    /// </summary>
+    [HttpGet("stream/item/{mediaItemId:int}")]
+    public async Task<IActionResult> StreamMediaItem(int mediaItemId, [FromQuery] bool transcode = false, [FromQuery] double startTime = 0)
+    {
+        var userId = GetUserId();
+        var isAdmin = User.IsInRole("Admin");
+
+        var replicas = await _replicaSelector.GetOrderedPlayableFilesAsync(
+            mediaItemId,
+            userId,
+            isAdmin,
+            HttpContext.RequestAborted);
+
+        if (replicas.Count == 0)
+        {
+            return NotFound("No online playable replica available for this media item");
+        }
+
+        foreach (var candidate in replicas)
+        {
+            if (candidate.ScanSource == null) continue;
+            var stream = _smbService.OpenFile(candidate.ScanSource, candidate.FilePath);
+            if (stream == null) continue;
+
+            var contentType = MediaFileFilter.GetMimeType(candidate.FilePath);
+            if (transcode)
+            {
+                return StartTranscode(stream, startTime, candidate.Id);
+            }
+
+            return File(stream, contentType, enableRangeProcessing: true);
+        }
+
+        return NotFound("All online replicas failed to open from storage");
     }
 
     /// <summary>

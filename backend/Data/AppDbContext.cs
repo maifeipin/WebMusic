@@ -32,6 +32,18 @@ public class AppDbContext : DbContext
     public DbSet<MediaExternalReference> MediaExternalReferences { get; set; }
     public DbSet<MediaExternalSignal> MediaExternalSignals { get; set; }
 
+    // Three-layer decoupled media architecture entities
+    public DbSet<StorageEndpoint> StorageEndpoints { get; set; }
+    public DbSet<MediaItem> MediaItems { get; set; }
+    public DbSet<Person> People { get; set; }
+    public DbSet<MediaItemPerson> MediaItemPeople { get; set; }
+    public DbSet<Collection> Collections { get; set; }
+    public DbSet<MediaItemRelation> MediaItemRelations { get; set; }
+    public DbSet<TaxonomyNode> TaxonomyNodes { get; set; }
+    public DbSet<MediaItemTaxonomy> MediaItemTaxonomies { get; set; }
+    public DbSet<VirtualCollection> VirtualCollections { get; set; }
+    public DbSet<AutoTagRule> AutoTagRules { get; set; }
+
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
         base.ConfigureConventions(configurationBuilder);
@@ -141,5 +153,282 @@ public class AppDbContext : DbContext
             .WithMany(r => r.Signals)
             .HasForeignKey(s => s.MediaExternalReferenceId)
             .OnDelete(DeleteBehavior.Cascade);
+
+        // =========================================================================
+        // Three-Layer Decoupled Media Architecture (RFC v2 Phase 2)
+        // =========================================================================
+
+        // Layer 1: StorageEndpoint & MediaFile
+        modelBuilder.Entity<StorageEndpoint>()
+            .HasOne(e => e.User)
+            .WithMany()
+            .HasForeignKey(e => e.UserId)
+            .OnDelete(DeleteBehavior.SetNull);
+
+        modelBuilder.Entity<StorageEndpoint>()
+            .HasIndex(e => new { e.UserId, e.Priority });
+
+        modelBuilder.Entity<StorageEndpoint>()
+            .HasIndex(e => e.LegacyScanSourceId)
+            .IsUnique();
+
+        modelBuilder.Entity<MediaFile>()
+            .Property(m => m.MediaType)
+            .UsePropertyAccessMode(PropertyAccessMode.Property);
+
+        modelBuilder.Entity<MediaFile>()
+            .HasOne(m => m.MediaItem)
+            .WithMany(i => i.MediaFiles)
+            .HasForeignKey(m => m.MediaItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<MediaFile>()
+            .HasOne(m => m.StorageEndpoint)
+            .WithMany(e => e.MediaFiles)
+            .HasForeignKey(m => m.StorageEndpointId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<MediaFile>()
+            .HasIndex(m => m.MediaItemId);
+
+        modelBuilder.Entity<MediaFile>()
+            .HasIndex(m => m.StorageEndpointId);
+
+        modelBuilder.Entity<MediaFile>()
+            .HasIndex(m => new { m.ContentHash, m.SizeBytes });
+
+        modelBuilder.Entity<MediaFile>()
+            .HasIndex(m => m.FileStatus);
+
+        modelBuilder.Entity<MediaFile>()
+            .HasIndex(m => new { m.StorageEndpointId, m.RelativePath })
+            .IsUnique()
+            .HasFilter("\"StorageEndpointId\" IS NOT NULL AND \"RelativePath\" IS NOT NULL");
+
+        // Layer 2: MediaItem, Person, MediaItemPerson, Collection, MediaItemRelation
+        modelBuilder.Entity<MediaItem>()
+            .HasOne(i => i.Collection)
+            .WithMany(c => c.MediaItems)
+            .HasForeignKey(i => i.CollectionId)
+            .OnDelete(DeleteBehavior.SetNull);
+
+        modelBuilder.Entity<MediaItem>()
+            .HasIndex(i => new { i.MediaType, i.ContentKind });
+
+        modelBuilder.Entity<MediaItem>()
+            .HasIndex(i => i.NormalizedTitle);
+
+        modelBuilder.Entity<MediaItem>()
+            .HasIndex(i => i.CollectionId);
+
+        modelBuilder.Entity<Person>()
+            .HasIndex(p => p.NormalizedName);
+
+        modelBuilder.Entity<Person>()
+            .HasIndex(p => p.ExternalPersonId);
+
+        modelBuilder.Entity<MediaItemPerson>()
+            .HasIndex(mp => new { mp.MediaItemId, mp.PersonId, mp.Role })
+            .IsUnique();
+
+        modelBuilder.Entity<MediaItemPerson>()
+            .HasIndex(mp => mp.PersonId);
+
+        modelBuilder.Entity<MediaItemPerson>()
+            .HasOne(mp => mp.MediaItem)
+            .WithMany(i => i.People)
+            .HasForeignKey(mp => mp.MediaItemId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<MediaItemPerson>()
+            .HasOne(mp => mp.Person)
+            .WithMany(p => p.MediaItems)
+            .HasForeignKey(mp => mp.PersonId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<Collection>()
+            .HasIndex(c => new { c.CollectionType, c.NormalizedTitle });
+
+        modelBuilder.Entity<MediaItemRelation>()
+            .HasIndex(r => new { r.SourceItemId, r.TargetItemId, r.RelationType })
+            .IsUnique();
+
+        modelBuilder.Entity<MediaItemRelation>()
+            .HasOne(r => r.SourceItem)
+            .WithMany(i => i.OutgoingRelations)
+            .HasForeignKey(r => r.SourceItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<MediaItemRelation>()
+            .HasOne(r => r.TargetItem)
+            .WithMany(i => i.IncomingRelations)
+            .HasForeignKey(r => r.TargetItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        // Layer 3: TaxonomyNode, MediaItemTaxonomy, VirtualCollection, AutoTagRule
+        modelBuilder.Entity<TaxonomyNode>()
+            .HasOne(t => t.Parent)
+            .WithMany(t => t.Children)
+            .HasForeignKey(t => t.ParentId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<TaxonomyNode>()
+            .HasOne(t => t.User)
+            .WithMany()
+            .HasForeignKey(t => t.UserId)
+            .OnDelete(DeleteBehavior.SetNull);
+
+        modelBuilder.Entity<TaxonomyNode>()
+            .HasIndex(t => new { t.Dimension, t.NormalizedName });
+
+        modelBuilder.Entity<TaxonomyNode>()
+            .HasIndex(t => t.Path);
+
+        modelBuilder.Entity<MediaItemTaxonomy>()
+            .HasIndex(mt => new { mt.MediaItemId, mt.TaxonomyNodeId })
+            .IsUnique();
+
+        modelBuilder.Entity<MediaItemTaxonomy>()
+            .HasIndex(mt => mt.TaxonomyNodeId);
+
+        modelBuilder.Entity<MediaItemTaxonomy>()
+            .HasOne(mt => mt.MediaItem)
+            .WithMany(i => i.Taxonomies)
+            .HasForeignKey(mt => mt.MediaItemId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<MediaItemTaxonomy>()
+            .HasOne(mt => mt.TaxonomyNode)
+            .WithMany(t => t.MediaItems)
+            .HasForeignKey(mt => mt.TaxonomyNodeId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<VirtualCollection>()
+            .HasOne(v => v.User)
+            .WithMany()
+            .HasForeignKey(v => v.UserId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<VirtualCollection>()
+            .HasIndex(v => v.UserId);
+
+        modelBuilder.Entity<AutoTagRule>()
+            .HasOne(r => r.User)
+            .WithMany()
+            .HasForeignKey(r => r.UserId)
+            .OnDelete(DeleteBehavior.SetNull);
+
+        modelBuilder.Entity<AutoTagRule>()
+            .HasIndex(r => new { r.UserId, r.Priority });
+
+        // Decouple user & external assets from physical MediaFile cascade deletion
+        // and bind optional MediaItemId FKs with ON DELETE RESTRICT.
+        modelBuilder.Entity<Favorite>()
+            .HasOne(f => f.MediaFile)
+            .WithMany(m => m.Favorites)
+            .HasForeignKey(f => f.MediaFileId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<Favorite>()
+            .HasOne(f => f.MediaItem)
+            .WithMany(i => i.Favorites)
+            .HasForeignKey(f => f.MediaItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<Favorite>()
+            .HasIndex(f => new { f.UserId, f.MediaItemId });
+
+        modelBuilder.Entity<PlaylistSong>()
+            .HasOne(ps => ps.MediaFile)
+            .WithMany(m => m.PlaylistSongs)
+            .HasForeignKey(ps => ps.MediaFileId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<PlaylistSong>()
+            .HasOne(ps => ps.MediaItem)
+            .WithMany(i => i.PlaylistSongs)
+            .HasForeignKey(ps => ps.MediaItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<PlaylistSong>()
+            .HasIndex(ps => new { ps.PlaylistId, ps.MediaItemId });
+
+        modelBuilder.Entity<PlayHistory>()
+            .HasOne(ph => ph.MediaFile)
+            .WithMany()
+            .HasForeignKey(ph => ph.MediaFileId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<PlayHistory>()
+            .HasOne(ph => ph.MediaItem)
+            .WithMany(i => i.PlayHistories)
+            .HasForeignKey(ph => ph.MediaItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<PlayHistory>()
+            .HasIndex(ph => new { ph.UserId, ph.MediaItemId, ph.PlayedAt });
+
+        modelBuilder.Entity<Lyric>()
+            .HasOne(l => l.MediaFile)
+            .WithMany()
+            .HasForeignKey(l => l.MediaFileId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<Lyric>()
+            .HasOne(l => l.MediaItem)
+            .WithMany(i => i.Lyrics)
+            .HasForeignKey(l => l.MediaItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<Lyric>()
+            .HasIndex(l => l.MediaItemId);
+
+        modelBuilder.Entity<MediaIdentity>()
+            .HasOne(i => i.MediaFile)
+            .WithMany()
+            .HasForeignKey(i => i.MediaFileId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<MediaIdentity>()
+            .HasOne(i => i.MediaItem)
+            .WithMany(mi => mi.Identities)
+            .HasForeignKey(i => i.MediaItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<MediaIdentity>()
+            .HasIndex(i => new { i.MediaItemId, i.Provider });
+
+        modelBuilder.Entity<MediaTag>()
+            .HasOne(t => t.MediaFile)
+            .WithMany()
+            .HasForeignKey(t => t.MediaFileId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<MediaTag>()
+            .HasOne(t => t.MediaItem)
+            .WithMany(mi => mi.Tags)
+            .HasForeignKey(t => t.MediaItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<MediaTag>()
+            .HasIndex(t => new { t.Namespace, t.Key, t.Value, t.MediaItemId });
+
+        modelBuilder.Entity<MediaTag>()
+            .HasIndex(t => new { t.Namespace, t.Key, t.NumericValue, t.MediaItemId });
+
+        modelBuilder.Entity<MediaExternalReference>()
+            .HasOne(r => r.MediaFile)
+            .WithMany()
+            .HasForeignKey(r => r.MediaFileId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<MediaExternalReference>()
+            .HasOne(r => r.MediaItem)
+            .WithMany(mi => mi.ExternalReferences)
+            .HasForeignKey(r => r.MediaItemId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<MediaExternalReference>()
+            .HasIndex(r => new { r.MediaItemId, r.Provider, r.SubjectType });
     }
 }

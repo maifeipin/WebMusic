@@ -63,6 +63,11 @@ public class MediaExternalReference
     [JsonIgnore]
     public MediaFile? MediaFile { get; set; }
 
+    public int? MediaItemId { get; set; }
+
+    [JsonIgnore]
+    public MediaItem? MediaItem { get; set; }
+
     [Required]
     [MaxLength(64)]
     public string Provider { get; set; } = string.Empty;
