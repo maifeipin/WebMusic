@@ -770,6 +770,15 @@ public class MediaController : ControllerBase
 
         if (stream == null || resolvedMedia == null) return NotFound("File not found on SMB share");
 
+        var resolvedHost = resolvedMedia.StorageEndpoint?.Host
+            ?? resolvedMedia.ScanSource?.StorageCredential?.Host
+            ?? "unknown";
+        var usedFallback = resolvedMedia.Id != media.Id;
+        Response.Headers["X-WebMusic-Storage-Host"] = resolvedHost;
+        Response.Headers["X-WebMusic-Replica-Id"] = resolvedMedia.Id.ToString();
+        Response.Headers["X-WebMusic-Fallback"] = usedFallback ? "true" : "false";
+        Console.WriteLine($"[Stream] MediaFileId={resolvedMedia.Id} (Requested={media.Id}, Fallback={usedFallback}) Host={resolvedHost} Path={resolvedMedia.FilePath}");
+
         string contentType = MediaFileFilter.GetMimeType(resolvedMedia.FilePath);
 
         if (transcode)
@@ -1256,6 +1265,21 @@ public class MediaController : ControllerBase
     public async Task<IActionResult> GetSmbImage([FromQuery] string path)
     {
         if (string.IsNullOrEmpty(path)) return BadRequest("Path required");
+
+        // Pass-through for localized covers stored under /api/media/cover/{fileName}
+        const string localCoverPrefix = "/api/media/cover/";
+        if (path.StartsWith(localCoverPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            var localFileName = path.Substring(localCoverPrefix.Length);
+            if (!string.IsNullOrWhiteSpace(localFileName) &&
+                !localFileName.Contains('/') &&
+                !localFileName.Contains('\\') &&
+                !localFileName.Contains(".."))
+            {
+                return GetCover(localFileName);
+            }
+            return BadRequest("Invalid local cover filename");
+        }
 
         // Parse SMB path to find matching ScanSource
         // SMB path format: smb://host/share/path/to/file.ext

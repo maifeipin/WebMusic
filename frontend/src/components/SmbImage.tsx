@@ -32,7 +32,11 @@ export default function SmbImage({ smbPath, alt = '', className = '', fallbackCl
         setLoading(true);
         setError(false);
 
-        api.get(`/media/smb-image?path=${encodeURIComponent(smbPath)}`, {
+        const requestUrl = smbPath.startsWith('/api/')
+            ? smbPath.slice(4)
+            : `/media/smb-image?path=${encodeURIComponent(smbPath)}`;
+
+        api.get(requestUrl, {
             responseType: 'blob'
         })
             .then(response => {
