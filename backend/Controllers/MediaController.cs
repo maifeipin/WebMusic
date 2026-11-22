@@ -236,6 +236,32 @@ public class MediaController : ControllerBase
             query = query.Where(m => !m.IsDeleted);
         }
 
+        // Multi-replica deduplication: when browsing the unified Library (not filtering by a
+        // specific physical directory or deleted items), show only the highest-priority online
+        // replica per MediaItemId (lower StorageEndpoint.Priority wins, e.g. HomeNas=1 over legacy=100).
+        if (!onlyDeleted && !includeDeleted && string.IsNullOrEmpty(path))
+        {
+            query = query.Where(m =>
+                m.MediaItemId == null ||
+                !_context.MediaFiles.Any(other =>
+                    !other.IsDeleted &&
+                    other.MediaItemId == m.MediaItemId &&
+                    other.Id != m.Id &&
+                    allowedSourceIds.Contains(other.ScanSourceId) &&
+                    other.FileStatus == "Online" &&
+                    (other.StorageEndpoint == null || other.StorageEndpoint.IsOnline) &&
+                    (
+                        (other.StorageEndpoint != null ? other.StorageEndpoint.Priority : 100) <
+                        (m.StorageEndpoint != null ? m.StorageEndpoint.Priority : 100)
+                        ||
+                        (
+                            (other.StorageEndpoint != null ? other.StorageEndpoint.Priority : 100) ==
+                            (m.StorageEndpoint != null ? m.StorageEndpoint.Priority : 100) &&
+                            other.Id > m.Id
+                        )
+                    )));
+        }
+
         // Path Filtering (Directory Playback) - Using PathResolver for consistent path handling
         if (!string.IsNullOrEmpty(path))
         {
@@ -360,26 +386,26 @@ public class MediaController : ControllerBase
         {
             "mbcommunityscore" => descending
                 ? query.OrderByDescending(m => _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
                     .Select(s => s.NormalizedScore).FirstOrDefault() ?? -1d)
                     .ThenBy(m => m.Id)
                 : query.OrderBy(m => _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
                     .Select(s => s.NormalizedScore).FirstOrDefault() == null ? 1 : 0)
                     .ThenBy(m => _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
                     .Select(s => s.NormalizedScore).FirstOrDefault())
                     .ThenBy(m => m.Id),
             "lastfmpopularity" => descending
                 ? query.OrderByDescending(m => _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
                     .Select(s => s.NormalizedScore).FirstOrDefault() ?? -1d)
                     .ThenBy(m => m.Id)
                 : query.OrderBy(m => _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
                     .Select(s => s.NormalizedScore).FirstOrDefault() == null ? 1 : 0)
                     .ThenBy(m => _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
                     .Select(s => s.NormalizedScore).FirstOrDefault())
                     .ThenBy(m => m.Id),
             "deletedat" => descending
@@ -399,41 +425,53 @@ public class MediaController : ControllerBase
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
             .Select(m => new { 
-                m.Id, m.Title, m.Artist, m.Album, m.Genre, m.Duration.TotalSeconds, m.Year, m.FilePath, m.CoverArt,
+                m.Id, m.MediaItemId, m.Title, m.Artist, m.Album, m.Genre, m.Duration.TotalSeconds, m.Year, m.FilePath, m.CoverArt,
                 m.SizeBytes, m.FileHash,
                 m.IsDeleted, m.DeletedAt,
-                isFavorite = _context.Favorites.Any(f => f.UserId == userId && f.MediaFileId == m.Id),
-                playlists = _context.PlaylistSongs
-                    .Where(ps => ps.MediaFileId == m.Id && ps.Playlist != null && ps.Playlist.UserId == userId && ps.Playlist.Type == "normal")
-                    .Select(ps => new { id = ps.Playlist!.Id, name = ps.Playlist.Name })
-                    .ToList(),
+                isFavorite = _context.Favorites.Any(f => f.UserId == userId && ((m.MediaItemId != null && f.MediaItemId == m.MediaItemId) || f.MediaFileId == m.Id)),
                 mbCommunityScore = _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
                     .Select(s => s.NormalizedScore).FirstOrDefault(),
                 mbRating = _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityRating")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityRating")
                     .Select(s => s.RawValue).FirstOrDefault(),
                 mbRatingCount = _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
                     .Select(s => s.SampleSize).FirstOrDefault(),
                 lastFmPopularity = _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
                     .Select(s => s.NormalizedScore).FirstOrDefault(),
                 lastFmListeners = _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "Listeners")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "Listeners")
                     .Select(s => s.RawValue).FirstOrDefault(),
                 lastFmPlaycount = _context.MediaExternalSignals
-                    .Where(s => s.ExternalReference!.MediaFileId == m.Id && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "Playcount")
+                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "Playcount")
                     .Select(s => s.RawValue).FirstOrDefault()
             })
             .ToListAsync();
+
+        var pageFileIds = files.Select(f => f.Id).ToList();
+        var pageItemIds = files.Where(f => f.MediaItemId.HasValue).Select(f => f.MediaItemId!.Value).Distinct().ToList();
+        var playlistLinks = pageFileIds.Count == 0
+            ? new List<(int MediaFileId, int? MediaItemId, int PlaylistId, string PlaylistName)>()
+            : (await _context.PlaylistSongs
+                .Where(ps => ps.Playlist != null && ps.Playlist.UserId == userId && ps.Playlist.Type == "normal" &&
+                             (pageFileIds.Contains(ps.MediaFileId) || (ps.MediaItemId.HasValue && pageItemIds.Contains(ps.MediaItemId.Value))))
+                .Select(ps => new { ps.MediaFileId, ps.MediaItemId, PlaylistId = ps.Playlist!.Id, PlaylistName = ps.Playlist.Name })
+                .ToListAsync())
+                .Select(x => (x.MediaFileId, x.MediaItemId, x.PlaylistId, x.PlaylistName))
+                .ToList();
 
         var resultFiles = files.Select(m => new { 
             m.Id, m.Title, m.Artist, m.Album, m.Genre, duration = m.TotalSeconds, totalSeconds = m.TotalSeconds, m.Year, m.FilePath, m.CoverArt,
             m.SizeBytes, m.FileHash,
             m.IsDeleted, m.DeletedAt,
             m.isFavorite,
-            m.playlists,
+            playlists = playlistLinks
+                .Where(p => p.MediaFileId == m.Id || (m.MediaItemId.HasValue && p.MediaItemId == m.MediaItemId))
+                .GroupBy(p => p.PlaylistId)
+                .Select(g => new { id = g.Key, name = g.First().PlaylistName })
+                .ToList(),
             m.mbCommunityScore,
             m.mbRating,
             m.mbRatingCount,
