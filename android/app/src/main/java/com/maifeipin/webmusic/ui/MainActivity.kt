@@ -36,9 +36,18 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.AutofillNode
+import androidx.compose.ui.autofill.AutofillType
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalAutofill
+import androidx.compose.ui.platform.LocalAutofillTree
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -676,7 +685,47 @@ fun MainAppScreen(
     var showFullPlayer by remember { mutableStateOf(false) }
     // 歌词管理面板的目标曲目（网易云匹配 / AI 生成）
     var lyricsManagerSong by remember { mutableStateOf<MediaFileDto?>(null) }
-    var showLoginDialog by remember { mutableStateOf(tokenManager.token == null) }
+    var showLoginDialog by remember {
+        mutableStateOf(
+            tokenManager.token == null || WebMusicNetwork.isTokenExpired(tokenManager.token)
+        )
+    }
+
+    // 全局 401 监听：任意接口返回 401（Token 失效）时自动清理过期凭据并弹出登录框
+    LaunchedEffect(Unit) {
+        SessionAuthEvents.unauthorizedEvents.collect {
+            if (!showLoginDialog) {
+                // 仅清除 Token，保留用户名以便登录框预填
+                tokenManager.token = null
+                onClearSession()
+                showLoginDialog = true
+                Toast.makeText(context, "登录已过期，请重新登录", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // 启动自动续活：若本地 Token 已过期立即跳登录；未过期则静默调 /api/auth/refresh 滑动续期
+    // 注意：key 必须为 Unit。tokenManager.token 是 SharedPreferences 普通属性，若作为 key，
+    // 续期写入新 Token（每次 jti 不同）后，下一次重组（如播放进度每秒刷新）会重启本 Effect，形成续期循环。
+    LaunchedEffect(Unit) {
+        val currentToken = tokenManager.token ?: return@LaunchedEffect
+        if (WebMusicNetwork.isTokenExpired(currentToken)) {
+            tokenManager.token = null
+            onClearSession()
+            showLoginDialog = true
+            Toast.makeText(context, "登录已过期，请重新登录", Toast.LENGTH_SHORT).show()
+            return@LaunchedEffect
+        }
+        try {
+            val api = WebMusicNetwork.createApi(tokenManager)
+            val refreshed = withContext(Dispatchers.IO) { api.refreshToken() }
+            if (refreshed.token.isNotBlank()) {
+                tokenManager.token = refreshed.token
+            }
+        } catch (_: Throwable) {
+            // 兼容旧版服务端尚无 /api/auth/refresh（404）或临时断网：不阻断当前会话
+        }
+    }
 
     // 活跃请求 Job，保证单一请求链路
     var activeFetchJob by remember { mutableStateOf<Job?>(null) }
@@ -2523,6 +2572,7 @@ fun MainAppScreen(
     UpdateDialogHost(controller = updateController)
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun LoginSettingDialog(
     tokenManager: TokenManager,
@@ -3110,7 +3160,15 @@ fun LoginSettingDialog(
                                 keyboardType = KeyboardType.Text,
                                 imeAction = ImeAction.Next
                             ),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .autofill(
+                                    autofillTypes = listOf(AutofillType.Username),
+                                    onFill = {
+                                        username = it
+                                        if (statusText.isNotEmpty()) statusText = ""
+                                    }
+                                )
                         )
 
                         // 2. 密码输入
@@ -3161,7 +3219,15 @@ fun LoginSettingDialog(
                             keyboardActions = KeyboardActions(
                                 onDone = { doLogin() }
                             ),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .autofill(
+                                    autofillTypes = listOf(AutofillType.Password),
+                                    onFill = {
+                                        password = it
+                                        if (statusText.isNotEmpty()) statusText = ""
+                                    }
+                                )
                         )
 
                         // 3. 服务器地址
@@ -3325,4 +3391,29 @@ fun LoginSettingDialog(
             }
         }
     }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+private fun Modifier.autofill(
+    autofillTypes: List<AutofillType>,
+    onFill: (String) -> Unit
+): Modifier = composed {
+    val autofill = LocalAutofill.current
+    val autofillNode = remember(autofillTypes) {
+        AutofillNode(onFill = onFill, autofillTypes = autofillTypes)
+    }
+    LocalAutofillTree.current += autofillNode
+    this
+        .onGloballyPositioned { coordinates ->
+            autofillNode.boundingBox = coordinates.boundsInWindow()
+        }
+        .onFocusChanged { focusState ->
+            autofill?.run {
+                if (focusState.isFocused) {
+                    requestAutofillForNode(autofillNode)
+                } else {
+                    cancelAutofillForNode(autofillNode)
+                }
+            }
+        }
 }

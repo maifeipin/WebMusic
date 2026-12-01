@@ -1,5 +1,7 @@
 package com.maifeipin.webmusic.core.network
 
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -167,6 +169,9 @@ interface WebMusicApi {
     @POST("api/auth/login")
     suspend fun login(@Body req: LoginRequest): LoginResponse
 
+    @POST("api/auth/refresh")
+    suspend fun refreshToken(): LoginResponse
+
     @GET("api/media")
     suspend fun getMediaFiles(
         @Query("page") page: Int = 1,
@@ -291,7 +296,50 @@ interface WebMusicApi {
     ): retrofit2.Response<Unit>
 }
 
+object SessionAuthEvents {
+    private val _unauthorizedEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val unauthorizedEvents = _unauthorizedEvents.asSharedFlow()
+
+    @Volatile
+    private var lastNotifyMs: Long = 0L
+
+    fun notifyUnauthorized() {
+        val now = System.currentTimeMillis()
+        if (now - lastNotifyMs < 2000L) return
+        lastNotifyMs = now
+        _unauthorizedEvents.tryEmit(Unit)
+    }
+}
+
 object WebMusicNetwork {
+
+    /**
+     * 检查 JWT 的 exp 声明是否已过期（纯本地 Base64 解析，不依赖网络）。
+     * 无法解析时返回 false，交由服务端 401 兜底。
+     */
+    fun isTokenExpired(token: String?): Boolean {
+        if (token.isNullOrBlank()) return true
+        return try {
+            val parts = token.split(".")
+            if (parts.size < 2) return false
+            val payloadBytes = android.util.Base64.decode(
+                parts[1],
+                android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+            )
+            val json = org.json.JSONObject(String(payloadBytes, Charsets.UTF_8))
+            val exp = json.optLong("exp", 0L)
+            if (exp <= 0L) false else (System.currentTimeMillis() / 1000L) >= (exp - 30L)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun handleUnauthorizedIfNeeded(requestPath: String, response: Response): Response {
+        if (response.code == 401 && !requestPath.endsWith("/api/auth/login", ignoreCase = true)) {
+            SessionAuthEvents.notifyUnauthorized()
+        }
+        return response
+    }
 
     private class AuthInterceptor(private val tokenManager: TokenManager) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
@@ -301,7 +349,8 @@ object WebMusicNetwork {
             if (!token.isNullOrEmpty()) {
                 requestBuilder.header("Authorization", "Bearer $token")
             }
-            return chain.proceed(requestBuilder.build())
+            val response = chain.proceed(requestBuilder.build())
+            return handleUnauthorizedIfNeeded(original.url.encodedPath, response)
         }
     }
 
@@ -312,7 +361,8 @@ object WebMusicNetwork {
             if (!token.isNullOrEmpty()) {
                 requestBuilder.header("Authorization", "Bearer $token")
             }
-            return chain.proceed(requestBuilder.build())
+            val response = chain.proceed(requestBuilder.build())
+            return handleUnauthorizedIfNeeded(original.url.encodedPath, response)
         }
     }
 
