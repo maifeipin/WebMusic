@@ -177,7 +177,10 @@ interface WebMusicApi {
         @Query("page") page: Int = 1,
         @Query("pageSize") pageSize: Int = 50,
         @Query("search") search: String? = null,
-        @Query("mediaType") mediaType: String? = null
+        @Query("mediaType") mediaType: String? = null,
+        @Query("criteria") criteria: List<String>? = null,
+        @Query("sortBy") sortBy: String? = null,
+        @Query("sortDirection") sortDirection: String? = null
     ): PagedResult<MediaFileDto>
 
     @GET("api/lyrics/{mediaId}")

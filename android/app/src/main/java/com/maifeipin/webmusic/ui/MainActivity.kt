@@ -19,6 +19,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -681,6 +683,25 @@ fun MainAppScreen(
     var mvQueryVersion by remember { mutableLongStateOf(0L) }
     var activeMvFetchJob by remember { mutableStateOf<Job?>(null) }
 
+    // MV 可收缩多条件 / 多 Tag 筛选状态（与后端 criteria 协议对接）
+    var mvFilterExpanded by remember { mutableStateOf(false) }
+    var mvSelectedCategory by remember { mutableStateOf<String?>(null) }
+    var mvSelectedQuality by remember { mutableStateOf<String?>(null) }
+    var mvSelectedFormat by remember { mutableStateOf<String?>(null) }
+    var mvSortDescending by remember { mutableStateOf(false) }
+
+    fun buildMvCriteria(): List<String>? {
+        val list = buildList {
+            mvSelectedCategory?.let { add("genre:contains:$it") }
+            mvSelectedQuality?.let { add("filename:contains:$it") }
+            mvSelectedFormat?.let { add("filename:contains:$it") }
+        }
+        return list.ifEmpty { null }
+    }
+
+    val mvActiveFilterCount = listOfNotNull(mvSelectedCategory, mvSelectedQuality, mvSelectedFormat).size +
+        if (mvSortDescending) 1 else 0
+
     // 当前全屏播放的视频、本地路径与同目录自动选集列表
     var activeVideoSong by remember { mutableStateOf<MediaFileDto?>(null) }
     var activeVideoLocalPath by remember { mutableStateOf<String?>(null) }
@@ -968,12 +989,23 @@ fun MainAppScreen(
     fun executeMvQuery(page: Int, search: String?, append: Boolean, targetVersion: Long) {
         if (tokenManager.token == null) return
         activeMvFetchJob?.cancel()
+        val criteria = buildMvCriteria()
+        val sortBy = if (mvSortDescending) "title" else null
+        val sortDirection = if (mvSortDescending) "desc" else null
         activeMvFetchJob = scope.launch {
             isMvLoading = true
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
                 val res = withContext(Dispatchers.IO) {
-                    api.getMediaFiles(page = page, pageSize = 40, search = search?.ifEmpty { null }, mediaType = "video")
+                    api.getMediaFiles(
+                        page = page,
+                        pageSize = 40,
+                        search = search?.ifEmpty { null },
+                        mediaType = "video",
+                        criteria = criteria,
+                        sortBy = sortBy,
+                        sortDirection = sortDirection
+                    )
                 }
                 if (isActive && targetVersion == mvQueryVersion) {
                     totalMvs = res.total
@@ -1249,29 +1281,58 @@ fun MainAppScreen(
                     },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
                     trailingIcon = {
-                        if (currentQueryText.isNotEmpty()) {
-                            IconButton(onClick = {
-                                when (selectedTab) {
-                                    4 -> {
-                                        searchQuery = ""
-                                        isDebouncingSearch = true
-                                        activeFetchJob?.cancel()
-                                        val version = ++queryVersion
-                                        executeQuery(1, null, append = false, version)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (currentQueryText.isNotEmpty()) {
+                                IconButton(onClick = {
+                                    when (selectedTab) {
+                                        4 -> {
+                                            searchQuery = ""
+                                            isDebouncingSearch = true
+                                            activeFetchJob?.cancel()
+                                            val version = ++queryVersion
+                                            executeQuery(1, null, append = false, version)
+                                        }
+                                        5 -> {
+                                            mvSearchQuery = ""
+                                            isDebouncingMvSearch = true
+                                            activeMvFetchJob?.cancel()
+                                            val version = ++mvQueryVersion
+                                            executeMvQuery(1, null, append = false, version)
+                                        }
+                                        3 -> {
+                                            searchQuery = ""
+                                        }
                                     }
-                                    5 -> {
-                                        mvSearchQuery = ""
-                                        isDebouncingMvSearch = true
-                                        activeMvFetchJob?.cancel()
-                                        val version = ++mvQueryVersion
-                                        executeMvQuery(1, null, append = false, version)
-                                    }
-                                    3 -> {
-                                        searchQuery = ""
+                                }) {
+                                    Icon(Icons.Default.Close, contentDescription = "清空")
+                                }
+                            }
+                            if (selectedTab == 5) {
+                                IconButton(onClick = { mvFilterExpanded = !mvFilterExpanded }) {
+                                    Box(contentAlignment = Alignment.TopEnd) {
+                                        Icon(
+                                            imageVector = Icons.Default.Tune,
+                                            contentDescription = "展开筛选条件",
+                                            tint = if (mvFilterExpanded || mvActiveFilterCount > 0) GreenPrimary else Color.LightGray
+                                        )
+                                        if (mvActiveFilterCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(14.dp)
+                                                    .clip(CircleShape)
+                                                    .background(GreenPrimary),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = mvActiveFilterCount.toString(),
+                                                    color = Color.Black,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
                                     }
                                 }
-                            }) {
-                                Icon(Icons.Default.Close, contentDescription = "清空")
                             }
                         }
                     },
@@ -1287,6 +1348,180 @@ fun MainAppScreen(
                     ),
                     singleLine = true
                 )
+
+                // MV 可收缩多 Tag 筛选区（Material 3 FilterChip）
+                if (selectedTab == 5) {
+                    val triggerMvFilterRefresh: () -> Unit = {
+                        activeMvFetchJob?.cancel()
+                        val version = ++mvQueryVersion
+                        executeMvQuery(1, mvSearchQuery, append = false, version)
+                    }
+                    if (mvFilterExpanded) {
+                        val categories = remember { listOf("PT剧集", "影视", "PT电影", "儿童动画", "MV") }
+                        val qualities = remember { listOf("4K" to "4k", "2160p" to "2160p", "1080p" to "1080p") }
+                        val formats = remember { listOf("MP4" to ".mp4", "MKV" to ".mkv", "TS" to ".ts") }
+
+                        Surface(
+                            color = DarkSurface,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, Color(0xFF2E2E2E)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = 8.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                // 第 1 行：类别 Tag
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    item {
+                                        Text("类别", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp))
+                                    }
+                                    item {
+                                        FilterChip(
+                                            selected = mvSelectedCategory == null,
+                                            onClick = {
+                                                mvSelectedCategory = null
+                                                triggerMvFilterRefresh()
+                                            },
+                                            label = { Text("全部", fontSize = 11.sp) }
+                                        )
+                                    }
+                                    items(categories) { cat ->
+                                        FilterChip(
+                                            selected = mvSelectedCategory == cat,
+                                            onClick = {
+                                                mvSelectedCategory = if (mvSelectedCategory == cat) null else cat
+                                                triggerMvFilterRefresh()
+                                            },
+                                            label = { Text(cat, fontSize = 11.sp) }
+                                        )
+                                    }
+                                }
+
+                                // 第 2 行：画质 / 封装 Tag + 排序
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    item {
+                                        Text("条件", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp))
+                                    }
+                                    items(qualities) { (label, tokenVal) ->
+                                        FilterChip(
+                                            selected = mvSelectedQuality == tokenVal,
+                                            onClick = {
+                                                mvSelectedQuality = if (mvSelectedQuality == tokenVal) null else tokenVal
+                                                triggerMvFilterRefresh()
+                                            },
+                                            label = { Text(label, fontSize = 11.sp) }
+                                        )
+                                    }
+                                    items(formats) { (label, tokenVal) ->
+                                        FilterChip(
+                                            selected = mvSelectedFormat == tokenVal,
+                                            onClick = {
+                                                mvSelectedFormat = if (mvSelectedFormat == tokenVal) null else tokenVal
+                                                triggerMvFilterRefresh()
+                                            },
+                                            label = { Text(label, fontSize = 11.sp) }
+                                        )
+                                    }
+                                    item {
+                                        FilterChip(
+                                            selected = mvSortDescending,
+                                            onClick = {
+                                                mvSortDescending = !mvSortDescending
+                                                triggerMvFilterRefresh()
+                                            },
+                                            label = { Text(if (mvSortDescending) "名称 Z→A" else "名称 A→Z", fontSize = 11.sp) }
+                                        )
+                                    }
+                                    if (mvActiveFilterCount > 0) {
+                                        item {
+                                            TextButton(
+                                                onClick = {
+                                                    mvSelectedCategory = null
+                                                    mvSelectedQuality = null
+                                                    mvSelectedFormat = null
+                                                    mvSortDescending = false
+                                                    triggerMvFilterRefresh()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                            ) {
+                                                Text("清空", color = Color(0xFFFF6E6E), fontSize = 11.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (mvActiveFilterCount > 0) {
+                        // 收起态保留一行紧凑已选 Tag 胶囊，点 × 即可单独取消
+                        LazyRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            mvSelectedCategory?.let { cat ->
+                                item {
+                                    FilterChip(
+                                        selected = true,
+                                        onClick = {
+                                            mvSelectedCategory = null
+                                            triggerMvFilterRefresh()
+                                        },
+                                        label = { Text("$cat ×", fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                            mvSelectedQuality?.let { q ->
+                                item {
+                                    FilterChip(
+                                        selected = true,
+                                        onClick = {
+                                            mvSelectedQuality = null
+                                            triggerMvFilterRefresh()
+                                        },
+                                        label = { Text("${if (q == "4k") "4K" else q} ×", fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                            mvSelectedFormat?.let { f ->
+                                item {
+                                    FilterChip(
+                                        selected = true,
+                                        onClick = {
+                                            mvSelectedFormat = null
+                                            triggerMvFilterRefresh()
+                                        },
+                                        label = { Text("${f.removePrefix(".").uppercase()} ×", fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                            if (mvSortDescending) {
+                                item {
+                                    FilterChip(
+                                        selected = true,
+                                        onClick = {
+                                            mvSortDescending = false
+                                            triggerMvFilterRefresh()
+                                        },
+                                        label = { Text("Z→A ×", fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             when (selectedTab) {
@@ -1435,7 +1670,11 @@ fun MainAppScreen(
                     } else if (mvList.isEmpty()) {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text(
-                                text = if (confirmedMvQuery.isNotEmpty()) "未找到匹配的 MV 视频" else "暂无 MV 视频\n服务端扫描到视频文件后将在此展示",
+                                text = if (confirmedMvQuery.isNotEmpty() || mvActiveFilterCount > 0) {
+                                    "未找到匹配的视频，请调整搜索词或筛选条件"
+                                } else {
+                                    "暂无 MV 视频\n服务端扫描到视频文件后将在此展示"
+                                },
                                 color = Color.Gray,
                                 textAlign = TextAlign.Center,
                                 fontSize = 14.sp
@@ -2568,6 +2807,11 @@ fun MainAppScreen(
                 mvSearchQuery = ""
                 confirmedMvQuery = ""
                 isDebouncingMvSearch = false
+                mvFilterExpanded = false
+                mvSelectedCategory = null
+                mvSelectedQuality = null
+                mvSelectedFormat = null
+                mvSortDescending = false
                 activeVideoSong = null
                 activeVideoLocalPath = null
                 activeVideoPlaylist = emptyList()

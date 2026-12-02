@@ -16,11 +16,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -188,6 +191,8 @@ fun VideoPlayerDialog(
     val speedOptions = remember { listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var showEpisodeSheet by remember { mutableStateOf(false) }
+    var showInfoHud by remember { mutableStateOf(false) }
+    var videoResolutionText by remember(song.id) { mutableStateOf<String?>(null) }
 
     var isBuffering by remember { mutableStateOf(true) }
     var isVideoPlaying by remember { mutableStateOf(false) }
@@ -322,6 +327,9 @@ fun VideoPlayerDialog(
         var reachedEnd = false
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoResolutionText = "${videoSize.width}×${videoSize.height}"
+                }
                 Log.d(
                     FULLSCREEN_TAG,
                     "video size=${videoSize.width}x${videoSize.height} par=${videoSize.pixelWidthHeightRatio}"
@@ -484,6 +492,7 @@ fun VideoPlayerDialog(
     BackHandler(enabled = true) {
         when {
             showEpisodeSheet -> showEpisodeSheet = false
+            showInfoHud -> showInfoHud = false
             isFullscreen -> isFullscreen = false
             else -> handleDismiss()
         }
@@ -510,6 +519,11 @@ fun VideoPlayerDialog(
                 bridgePlayer = vlcBridgePlayer,
                 onBufferingChanged = { isBuffering = it },
                 onPlayingChanged = { isVideoPlaying = it },
+                onVideoSizeKnown = { w, h ->
+                    if (w > 0 && h > 0) {
+                        videoResolutionText = "${w}×${h}"
+                    }
+                },
                 onEnded = {
                     val next = latestNextEpisode
                     val selector = latestOnSelectEpisode
@@ -755,10 +769,11 @@ fun VideoPlayerDialog(
                     }
                 }
 
-                // 第二行：切集、选集、倍速、内核/离线状态胶囊
+                // 第二行：切集、选集、倍速、信息、内核/离线状态胶囊（支持横向滚动，防止小屏溢出折行）
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(start = 8.dp, end = 8.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -860,6 +875,32 @@ fun VideoPlayerDialog(
                         )
                     }
 
+                    // 元数据透明画布开关
+                    Surface(
+                        color = if (showInfoHud) GreenPrimary.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.clickable { showInfoHud = !showInfoHud }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = "视频信息",
+                                tint = if (showInfoHud) GreenPrimary else Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = "信息",
+                                color = if (showInfoHud) GreenPrimary else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+
                     if (useNativeFallback) {
                         Surface(
                             color = Color.White.copy(alpha = 0.16f),
@@ -926,6 +967,16 @@ fun VideoPlayerDialog(
                     }
                 }
                 IconButton(
+                    onClick = { showInfoHud = !showInfoHud },
+                    modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Info,
+                        contentDescription = "视频信息",
+                        tint = if (showInfoHud) GreenPrimary else Color.White
+                    )
+                }
+                IconButton(
                     onClick = { isFullscreen = false },
                     modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape)
                 ) {
@@ -933,6 +984,106 @@ fun VideoPlayerDialog(
                         imageVector = Icons.Default.FullscreenExit,
                         contentDescription = "退出全屏",
                         tint = Color.White
+                    )
+                }
+            }
+        }
+
+        // 元数据透明画布（按需开关，不打断播放：展示类别 Tag、路径、分辨率、体积、链路与内核）
+        if (showInfoHud) {
+            val isLocalOffline = !localFilePath.isNullOrEmpty() && File(localFilePath).exists()
+            val isIntranetRoute = !isLocalOffline && serverUrl.trimEnd('/') != storageServerUrl.trimEnd('/')
+            val routeLabel = when {
+                isLocalOffline -> "本地离线"
+                isIntranetRoute -> "内网直连 (${serverUrl.removePrefix("http://").removePrefix("https://")})"
+                else -> "公网 (${serverUrl.removePrefix("https://").removePrefix("http://")})"
+            }
+            val sizeLabel = song.sizeBytes?.takeIf { it > 0L }?.let { bytes ->
+                when {
+                    bytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(bytes / (1024.0 * 1024.0 * 1024.0))
+                    bytes >= 1024L * 1024L -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
+                    else -> "%.0f KB".format(bytes / 1024.0)
+                }
+            }
+            val dirName = VideoEpisodeSorter.parentDirectoryOf(song.filePath)
+            val extLabel = song.filePath?.substringAfterLast('.', "")?.uppercase()?.takeIf { it.length in 2..5 }
+            Surface(
+                color = Color(0xB8101010),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(
+                        start = 14.dp,
+                        end = 14.dp,
+                        top = if (isFullscreen) 14.dp else 108.dp
+                    )
+                    .widthIn(max = 360.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "视频元数据",
+                            color = GreenPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "关闭信息",
+                            tint = Color.LightGray,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { showInfoHud = false }
+                        )
+                    }
+                    val tags = buildList {
+                        song.genre?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        extLabel?.let { add(it) }
+                        videoResolutionText?.let { add(it) }
+                        sizeLabel?.let { add(it) }
+                    }
+                    if (tags.isNotEmpty()) {
+                        Text(
+                            text = "标签：${tags.joinToString(" • ")}",
+                            color = Color.White,
+                            fontSize = 11.sp
+                        )
+                    }
+                    if (!song.album.isNullOrBlank()) {
+                        Text(
+                            text = "合集：${song.album}${if (effectivePlaylist.size > 1) "（第 ${currentIndex + 1}/${effectivePlaylist.size} 集）" else ""}",
+                            color = Color.LightGray,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = "位置：${song.filePath ?: dirName ?: "未知路径"}",
+                        color = Color.LightGray,
+                        fontSize = 11.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "链路：$routeLabel",
+                        color = Color.LightGray,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "内核：${if (useNativeFallback) "LibVLC" else "ExoPlayer"} • 倍速 ${if (playbackSpeed % 1f == 0f) "${playbackSpeed.toInt()}.0x" else "${playbackSpeed}x"}",
+                        color = Color.LightGray,
+                        fontSize = 11.sp
                     )
                 }
             }
@@ -1253,6 +1404,7 @@ private fun VlcVideoPlayerView(
     bridgePlayer: VlcSessionBridgePlayer,
     onBufferingChanged: (Boolean) -> Unit,
     onPlayingChanged: (Boolean) -> Unit,
+    onVideoSizeKnown: (Int, Int) -> Unit = { _, _ -> },
     onEnded: () -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -1387,6 +1539,13 @@ private fun VlcVideoPlayerView(
                     val curTrack = runCatching { vlcPlayer.videoTrack }.getOrDefault(-1)
                     if (curTrack != -1) {
                         savedVideoTrackId = curTrack
+                    }
+                    runCatching {
+                        vlcPlayer.currentVideoTrack?.let { vt ->
+                            if (vt.width > 0 && vt.height > 0) {
+                                onVideoSizeKnown(vt.width, vt.height)
+                            }
+                        }
                     }
                     var timelineChanged = false
                     if (vlcPlayer.length > 0 && vlcPlayer.length != durationMs) {
