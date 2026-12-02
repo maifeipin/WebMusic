@@ -388,7 +388,8 @@ class MainActivity : ComponentActivity() {
             startIndex.coerceIn(0, audioList.lastIndex)
         }
         PlaybackTimeline.onClick(audioList.size)
-        val serverUrl = tokenManager.serverUrl
+        val storageServerUrl = tokenManager.serverUrl
+        val activeServerUrl = tokenManager.activeServerUrl
         val username = tokenManager.username
 
         // 快速连续点不同歌单时，只保留最后一次队列注入
@@ -397,7 +398,7 @@ class MainActivity : ComponentActivity() {
             val localPaths = withContext(Dispatchers.IO) {
                 runCatching {
                     LocalSongDatabase.getInstance(this@MainActivity).getLocalPathsWithImports(
-                        LocalSongDatabase.computeServerHash(serverUrl),
+                        LocalSongDatabase.computeServerHash(storageServerUrl),
                         LocalSongDatabase.computeUserHash(username),
                         audioList.map { it.id }
                     )
@@ -421,7 +422,7 @@ class MainActivity : ComponentActivity() {
             }
 
             val mediaItems = audioList.map { song ->
-                buildQueueMediaItem(serverUrl, username, song, verifiedLocalPaths[song.id])
+                buildQueueMediaItem(activeServerUrl, storageServerUrl, username, song, verifiedLocalPaths[song.id])
             }
             PlaybackTimeline.onQueueBuilt()
 
@@ -439,12 +440,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun buildQueueMediaItem(
-        serverUrl: String,
+        activeServerUrl: String,
+        storageServerUrl: String,
         username: String?,
         song: MediaFileDto,
         localPath: String?
     ): MediaItem {
-        val coverUrl = WebMusicNetwork.buildCoverUrl(serverUrl, song.coverArt)
+        val coverUrl = WebMusicNetwork.buildCoverUrl(activeServerUrl, song.coverArt)
         val metadata = MediaMetadata.Builder()
             .setTitle(song.title ?: "未知曲目 #${song.id}")
             .setArtist(song.artist ?: "未知艺术家")
@@ -459,7 +461,7 @@ class MainActivity : ComponentActivity() {
         val uri = if (localPath != null) {
             MediaImportFilter.toPlayableUri(localPath)
         } else {
-            Uri.parse(WebMusicNetwork.buildStreamUrl(serverUrl, song.id))
+            Uri.parse(WebMusicNetwork.buildStreamUrl(activeServerUrl, song.id))
         }
 
         return MediaItem.Builder()
@@ -467,7 +469,7 @@ class MainActivity : ComponentActivity() {
             .setMediaId(song.id.toString())
             .apply {
                 if (localPath == null) {
-                    val safeCacheKey = WebMusicNetwork.generateSafeCacheKey(serverUrl, username, song)
+                    val safeCacheKey = WebMusicNetwork.generateSafeCacheKey(storageServerUrl, username, song)
                     setCustomCacheKey(safeCacheKey)
                 }
             }
@@ -974,7 +976,7 @@ fun MainAppScreen(
         )
     }
     val currentCoverUrl = currentSongDto?.let { song ->
-        updatedCoverUrls[song.id] ?: WebMusicNetwork.buildCoverUrl(tokenManager.serverUrl, song.coverArt)
+        updatedCoverUrls[song.id] ?: WebMusicNetwork.buildCoverUrl(tokenManager.activeServerUrl, song.coverArt)
     }
 
     Scaffold(
@@ -2557,7 +2559,7 @@ fun MainAppScreen(
         Box(modifier = Modifier.fillMaxSize()) {
             VideoPlayerDialog(
                 song = activeVideoSong!!,
-                serverUrl = tokenManager.serverUrl,
+                serverUrl = tokenManager.activeServerUrl,
                 token = tokenManager.token,
                 localFilePath = activeVideoLocalPath,
                 onDismiss = {
@@ -2587,6 +2589,8 @@ fun LoginSettingDialog(
     val settings = remember { AppSettings.getInstance(context) }
 
     var serverUrl by remember { mutableStateOf(tokenManager.serverUrl) }
+    var useIntranet by remember { mutableStateOf(tokenManager.useIntranet) }
+    var intranetUrl by remember { mutableStateOf(tokenManager.intranetUrl) }
     var username by remember { mutableStateOf(tokenManager.username ?: "") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -2612,18 +2616,22 @@ fun LoginSettingDialog(
             statusText = "请输入账号和密码"
         } else {
             if (finalServerUrl.isEmpty()) {
-                finalServerUrl = "https://music.maifeipin.com"
+                finalServerUrl = TokenManager.DEFAULT_PUBLIC_URL
                 serverUrl = finalServerUrl
             } else if (!finalServerUrl.startsWith("http://") && !finalServerUrl.startsWith("https://")) {
                 finalServerUrl = "https://$finalServerUrl"
                 serverUrl = finalServerUrl
             }
+            val finalIntranetUrl = TokenManager.normalizeIntranetUrl(intranetUrl)
+            intranetUrl = finalIntranetUrl
 
             scope.launch {
                 isLoggingIn = true
-                statusText = "正在连接登录..."
+                statusText = if (useIntranet) "正在通过内网直连登录..." else "正在连接登录..."
                 try {
                     tokenManager.serverUrl = finalServerUrl
+                    tokenManager.intranetUrl = finalIntranetUrl
+                    tokenManager.useIntranet = useIntranet
                     val api = WebMusicNetwork.createApi(tokenManager)
                     val res = withContext(Dispatchers.IO) {
                         api.login(LoginRequest(trimmedUser, trimmedPass))
@@ -2761,11 +2769,22 @@ fun LoginSettingDialog(
                                             modifier = Modifier
                                                 .size(6.dp)
                                                 .clip(CircleShape)
-                                                .background(Color(0xFF4CAF50))
+                                                .background(if (useIntranet) GreenPrimary else Color(0xFF4CAF50))
                                         )
                                         Spacer(modifier = Modifier.width(4.dp))
+                                        if (useIntranet) {
+                                            Text(
+                                                text = "内网",
+                                                color = GreenPrimary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                        }
                                         Text(
-                                            text = tokenManager.serverUrl.removePrefix("https://").removePrefix("http://"),
+                                            text = (if (useIntranet) intranetUrl else tokenManager.serverUrl)
+                                                .removePrefix("https://")
+                                                .removePrefix("http://"),
                                             color = Color.Gray,
                                             fontSize = 11.sp,
                                             maxLines = 1,
@@ -2789,6 +2808,129 @@ fun LoginSettingDialog(
                             ) {
                                 Text("退出", fontSize = 12.sp)
                             }
+                        }
+                    }
+
+                    // 2.15 内网直连加速设置卡片（绕过公网反代与 Nginx，保留登录态与离线库）
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = DarkBackground,
+                        border = BorderStroke(
+                            1.dp,
+                            if (useIntranet) GreenPrimary.copy(alpha = 0.5f) else Color(0xFF2E2E2E)
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Default.Speed,
+                                            contentDescription = null,
+                                            tint = if (useIntranet) GreenPrimary else Color(0xFF888888),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "内网直连模式",
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = "直连后端端口（Tailscale/局域网），绕过公网与 Nginx 缓冲，不丢离线曲库",
+                                        color = Color.Gray,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Switch(
+                                    checked = useIntranet,
+                                    onCheckedChange = { checked ->
+                                        val normalized = TokenManager.normalizeIntranetUrl(intranetUrl)
+                                        intranetUrl = normalized
+                                        tokenManager.intranetUrl = normalized
+                                        useIntranet = checked
+                                        tokenManager.useIntranet = checked
+                                        Toast.makeText(
+                                            context,
+                                            if (checked) "已切换内网直连: $normalized（当前播放列表需重新点播生效）" else "已切回公网地址（当前播放列表需重新点播生效）",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.Black,
+                                        checkedTrackColor = GreenPrimary
+                                    )
+                                )
+                            }
+
+                            OutlinedTextField(
+                                value = intranetUrl,
+                                onValueChange = {
+                                    // 仅更新输入框；按键盘「完成」或拨动开关时才持久化，避免逐字切换生效地址
+                                    intranetUrl = it
+                                },
+                                label = { Text("内网 / Tailscale 地址") },
+                                placeholder = {
+                                    Text(
+                                        TokenManager.DEFAULT_INTRANET_URL,
+                                        color = Color(0xFF666666),
+                                        fontSize = 13.sp
+                                    )
+                                },
+                                trailingIcon = {
+                                    if (intranetUrl.trim().trimEnd('/') != TokenManager.DEFAULT_INTRANET_URL) {
+                                        TextButton(
+                                            onClick = {
+                                                intranetUrl = TokenManager.DEFAULT_INTRANET_URL
+                                                tokenManager.intranetUrl = TokenManager.DEFAULT_INTRANET_URL
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("恢复默认", color = GreenPrimary, fontSize = 11.sp)
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = GreenPrimary,
+                                    unfocusedBorderColor = Color(0xFF2E2E2E),
+                                    focusedContainerColor = Color(0xFF1E1E1E),
+                                    unfocusedContainerColor = Color(0xFF161616),
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    cursorColor = GreenPrimary,
+                                    focusedLabelColor = GreenPrimary,
+                                    unfocusedLabelColor = Color(0xFF888888)
+                                ),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Done
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onDone = {
+                                        val normalized = TokenManager.normalizeIntranetUrl(intranetUrl)
+                                        intranetUrl = normalized
+                                        tokenManager.intranetUrl = normalized
+                                        Toast.makeText(context, "内网地址已保存: $normalized", Toast.LENGTH_SHORT).show()
+                                    }
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
                     }
 
@@ -3279,6 +3421,94 @@ fun LoginSettingDialog(
                             ),
                             modifier = Modifier.fillMaxWidth()
                         )
+
+                        // 3.5 登录前即可选择内网直连开关
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "内网直连模式（Tailscale / 局域网）",
+                                    color = Color.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = "开启后直接请求内网后端端口，绕过公网与 Nginx",
+                                    color = Color.Gray,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Switch(
+                                checked = useIntranet,
+                                onCheckedChange = { useIntranet = it },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.Black,
+                                    checkedTrackColor = GreenPrimary
+                                )
+                            )
+                        }
+
+                        if (useIntranet) {
+                            OutlinedTextField(
+                                value = intranetUrl,
+                                onValueChange = {
+                                    intranetUrl = it
+                                    if (statusText.isNotEmpty()) statusText = ""
+                                },
+                                label = { Text("内网直连地址") },
+                                placeholder = {
+                                    Text(
+                                        TokenManager.DEFAULT_INTRANET_URL,
+                                        color = Color(0xFF666666),
+                                        fontSize = 14.sp
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Speed,
+                                        contentDescription = null,
+                                        tint = GreenPrimary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                },
+                                trailingIcon = {
+                                    if (intranetUrl.trim().trimEnd('/') != TokenManager.DEFAULT_INTRANET_URL) {
+                                        TextButton(
+                                            onClick = { intranetUrl = TokenManager.DEFAULT_INTRANET_URL },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("恢复默认", color = GreenPrimary, fontSize = 11.sp)
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = GreenPrimary,
+                                    unfocusedBorderColor = Color(0xFF2E2E2E),
+                                    focusedContainerColor = Color(0xFF1E1E1E),
+                                    unfocusedContainerColor = Color(0xFF161616),
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    cursorColor = GreenPrimary,
+                                    focusedLabelColor = GreenPrimary,
+                                    unfocusedLabelColor = Color(0xFF888888)
+                                ),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Done
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onDone = { doLogin() }
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
 
                     // 状态与错误提示横幅

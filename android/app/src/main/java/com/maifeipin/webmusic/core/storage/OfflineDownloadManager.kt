@@ -133,15 +133,16 @@ object OfflineDownloadManager {
     }
 
     private fun snapshotSession(tokenManager: TokenManager): DownloadSession? {
-        val serverUrl = tokenManager.serverUrl.trimEnd('/')
+        val activeUrl = tokenManager.activeServerUrl.trimEnd('/')
+        val canonicalServerUrl = tokenManager.serverUrl.trimEnd('/')
         val token = tokenManager.token
-        if (token.isNullOrEmpty() || serverUrl.isBlank()) return null
+        if (token.isNullOrEmpty() || activeUrl.isBlank()) return null
         val username = tokenManager.username?.ifEmpty { "anon" } ?: "anon"
         return DownloadSession(
-            serverUrl = serverUrl,
+            serverUrl = activeUrl,
             username = username,
             token = token,
-            serverHash = LocalSongDatabase.computeServerHash(serverUrl),
+            serverHash = LocalSongDatabase.computeServerHash(canonicalServerUrl),
             userHash = LocalSongDatabase.computeUserHash(username)
         )
     }

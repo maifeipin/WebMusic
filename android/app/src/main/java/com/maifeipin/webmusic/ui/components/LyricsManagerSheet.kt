@@ -66,10 +66,10 @@ fun LyricsManagerSheet(
     onCoverUpdated: (String) -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
-    val api = remember(tokenManager.token, tokenManager.serverUrl) {
+    val api = remember(tokenManager.token, tokenManager.activeServerUrl) {
         WebMusicNetwork.createApi(tokenManager)
     }
-    val longTimeoutApi = remember(tokenManager.token, tokenManager.serverUrl) {
+    val longTimeoutApi = remember(tokenManager.token, tokenManager.activeServerUrl) {
         WebMusicNetwork.createLongTimeoutApi(tokenManager)
     }
 

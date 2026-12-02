@@ -407,12 +407,12 @@ object WebMusicNetwork {
     }
 
     fun createApi(tokenManager: TokenManager): WebMusicApi {
-        return createApi(tokenManager.serverUrl, tokenManager.token)
+        return createApi(tokenManager.activeServerUrl, tokenManager.token)
     }
 
     /** AI 生成歌词是同步长任务，单独给足读超时（默认 30s 不够） */
     fun createLongTimeoutApi(tokenManager: TokenManager): WebMusicApi {
-        return createApi(tokenManager.serverUrl, tokenManager.token, readTimeoutSeconds = 180)
+        return createApi(tokenManager.activeServerUrl, tokenManager.token, readTimeoutSeconds = 180)
     }
 
     /**
