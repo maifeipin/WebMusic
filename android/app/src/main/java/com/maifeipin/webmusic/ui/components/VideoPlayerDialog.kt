@@ -18,17 +18,24 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -36,7 +43,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -74,6 +83,8 @@ import kotlinx.coroutines.delay
 import com.maifeipin.webmusic.core.cache.MediaCacheManager
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
+import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
+import com.maifeipin.webmusic.core.player.VideoProgressStore
 import com.maifeipin.webmusic.service.PlaybackService
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
 import org.videolan.libvlc.LibVLC
@@ -100,9 +111,19 @@ fun VideoPlayerDialog(
     serverUrl: String,
     token: String?,
     localFilePath: String? = null,
+    storageServerUrl: String = serverUrl,
+    playlist: List<MediaFileDto> = listOf(song),
+    onSelectEpisode: ((MediaFileDto) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    // 打开视频播放器时自动收起搜索框软键盘，避免键盘遮挡底部画面与控制栏
+    LaunchedEffect(Unit) {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
     // 顺着 ContextWrapper 链找宿主 Activity（这一层现在可能被主题包了一层）
     val activity = remember(context) { context.findHostActivity() }
     val composeView = LocalView.current
@@ -137,11 +158,36 @@ fun VideoPlayerDialog(
         val vm = fullscreenVm
         if (vm != null && vm.songId != song.id) {
             vm.songId = song.id
-            vm.applied = false
-            vm.isFullscreen.value = false
         }
         Log.d(FULLSCREEN_TAG, "bound song=${song.id} fullscreen=$isFullscreen applied=${isApplied()}")
     }
+
+    val effectivePlaylist = remember(playlist, song) {
+        if (playlist.any { it.id == song.id }) playlist else listOf(song)
+    }
+    val currentIndex = remember(effectivePlaylist, song.id) {
+        effectivePlaylist.indexOfFirst { it.id == song.id }.coerceAtLeast(0)
+    }
+    val previousEpisode = if (currentIndex > 0) effectivePlaylist[currentIndex - 1] else null
+    val nextEpisode = if (currentIndex + 1 < effectivePlaylist.size) effectivePlaylist[currentIndex + 1] else null
+    val latestCurrentIndex by rememberUpdatedState(currentIndex)
+    val latestNextEpisode by rememberUpdatedState(nextEpisode)
+    val latestOnSelectEpisode by rememberUpdatedState(onSelectEpisode)
+
+    val handleDismiss: () -> Unit = {
+        if (isFullscreen || isApplied()) {
+            isFullscreen = false
+            markApplied(false)
+            restoreOrientation(activity, originalOrientation, wasPortrait)
+            ViewCompat.getWindowInsetsController(composeView)
+                ?.show(WindowInsetsCompat.Type.systemBars())
+        }
+        onDismiss()
+    }
+
+    val speedOptions = remember { listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f) }
+    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var showEpisodeSheet by remember { mutableStateOf(false) }
 
     var isBuffering by remember { mutableStateOf(true) }
     var isVideoPlaying by remember { mutableStateOf(false) }
@@ -207,6 +253,7 @@ fun VideoPlayerDialog(
         }
         vlcBridgePlayer.setVlcMode(false)
         useNativeFallback = false
+        val resumePosMs = VideoProgressStore.getSavedPositionMs(context, storageServerUrl, song.id)
         if (!localFilePath.isNullOrEmpty()) {
             val uri = com.maifeipin.webmusic.core.storage.MediaImportFilter.toPlayableUri(localFilePath)
             val mediaItem = MediaItem.Builder()
@@ -214,7 +261,7 @@ fun VideoPlayerDialog(
                 .setMediaId("video_${song.id}")
                 .setMediaMetadata(metadata)
                 .build()
-            exoPlayer.setMediaItem(mediaItem)
+            exoPlayer.setMediaItem(mediaItem, resumePosMs)
         } else {
             val streamUrl = "${serverUrl.trimEnd('/')}/api/media/stream/${song.id}"
             val okHttpClient = WebMusicNetwork.createClientWithToken(token ?: "", readTimeoutSeconds = 60)
@@ -231,7 +278,7 @@ fun VideoPlayerDialog(
                 .setAdtsExtractorFlags(AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING)
             val mediaSourceFactory = DefaultMediaSourceFactory(context.applicationContext, extractorsFactory)
                 .setDataSourceFactory(cacheDataSourceFactory)
-            val cacheKey = "video_${serverUrl.trimEnd('/')}_${song.id}_${song.contentVersion ?: song.fileHash ?: ""}"
+            val cacheKey = "video_${storageServerUrl.trimEnd('/')}_${song.id}_${song.contentVersion ?: song.fileHash ?: ""}"
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(streamUrl))
                 .setMediaId("video_${song.id}")
@@ -239,9 +286,16 @@ fun VideoPlayerDialog(
                 .setMediaMetadata(metadata)
                 .build()
             val mediaSource = mediaSourceFactory.createMediaSource(mediaItem)
-            exoPlayer.setMediaSource(mediaSource)
+            exoPlayer.setMediaSource(mediaSource, resumePosMs)
         }
         exoPlayer.prepare()
+        if (resumePosMs > 0L) {
+            Toast.makeText(
+                context,
+                "已续播至 ${VideoProgressStore.formatPosition(resumePosMs)}",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
     }
 
     // 接入 PlaybackService 的唯一 MediaSession：
@@ -254,8 +308,18 @@ fun VideoPlayerDialog(
         }
     }
 
+    // 先声明 exoPlayer 生命周期释放，保证反序（LIFO）销毁时下方的监听与断点保存先执行、最后再 stop/release
+    DisposableEffect(exoPlayer) {
+        onDispose {
+            exoPlayer.stop()
+            exoPlayer.release()
+        }
+    }
+
     // 记录一次真实视频尺寸，并监听缓冲/播放/错误状态，避免不支持的视频静默黑屏或卡死
+    val latestUseNativeFallback by rememberUpdatedState(useNativeFallback)
     DisposableEffect(exoPlayer, song.id) {
+        var reachedEnd = false
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 Log.d(
@@ -272,6 +336,19 @@ fun VideoPlayerDialog(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackError = null
+                } else if (playbackState == Player.STATE_ENDED) {
+                    reachedEnd = true
+                    VideoProgressStore.clearProgress(context, storageServerUrl, song.id)
+                    val next = latestNextEpisode
+                    val selector = latestOnSelectEpisode
+                    if (next != null && selector != null) {
+                        Toast.makeText(
+                            context,
+                            "自动连播下一集：${next.title ?: "第 ${latestCurrentIndex + 2} 集"}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        selector(next)
+                    }
                 }
             }
 
@@ -304,7 +381,40 @@ fun VideoPlayerDialog(
             }
         }
         exoPlayer.addListener(listener)
-        onDispose { exoPlayer.removeListener(listener) }
+        onDispose {
+            runCatching {
+                if (!latestUseNativeFallback && !reachedEnd) {
+                    VideoProgressStore.saveOrClearProgress(
+                        context = context,
+                        canonicalServerUrl = storageServerUrl,
+                        mediaId = song.id,
+                        positionMs = exoPlayer.currentPosition,
+                        durationMs = exoPlayer.duration
+                    )
+                }
+            }
+            runCatching { exoPlayer.removeListener(listener) }
+        }
+    }
+
+    // ExoPlayer 播放期间每 10 秒异步节流保存一次长视频断点续播进度
+    LaunchedEffect(exoPlayer, song.id, isVideoPlaying, useNativeFallback) {
+        if (!useNativeFallback && isVideoPlaying) {
+            while (true) {
+                delay(10_000L)
+                VideoProgressStore.saveOrClearProgress(
+                    context = context,
+                    canonicalServerUrl = storageServerUrl,
+                    mediaId = song.id,
+                    positionMs = exoPlayer.currentPosition,
+                    durationMs = exoPlayer.duration
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(playbackSpeed, song.id, exoPlayer) {
+        runCatching { exoPlayer.setPlaybackSpeed(playbackSpeed) }
     }
 
     // 无论横屏全屏还是竖屏播放，只要正在播放且无报错就保持屏幕常亮
@@ -315,13 +425,6 @@ fun VideoPlayerDialog(
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         onDispose { }
-    }
-
-    DisposableEffect(exoPlayer) {
-        onDispose {
-            exoPlayer.stop()
-            exoPlayer.release()
-        }
     }
 
     // 全屏 = 横向 + 隐藏系统栏 + 屏幕常亮。
@@ -379,7 +482,11 @@ fun VideoPlayerDialog(
     // 返回键：全屏时先退出全屏，再按才关闭播放器（原来由 Dialog 的 onDismissRequest 兜住，
     // 现在播放器是 Activity 里的浮层，得自己接管返回）
     BackHandler(enabled = true) {
-        if (isFullscreen) isFullscreen = false else onDismiss()
+        when {
+            showEpisodeSheet -> showEpisodeSheet = false
+            isFullscreen -> isFullscreen = false
+            else -> handleDismiss()
+        }
     }
 
     // 画面一律按视频原始比例显示（media3 PlayerView 默认的 RESIZE_MODE_FIT），
@@ -395,12 +502,26 @@ fun VideoPlayerDialog(
             VlcVideoPlayerView(
                 song = song,
                 serverUrl = serverUrl,
+                storageServerUrl = storageServerUrl,
                 token = token,
                 localFilePath = localFilePath,
                 retryTrigger = retryTrigger,
+                playbackSpeed = playbackSpeed,
                 bridgePlayer = vlcBridgePlayer,
                 onBufferingChanged = { isBuffering = it },
                 onPlayingChanged = { isVideoPlaying = it },
+                onEnded = {
+                    val next = latestNextEpisode
+                    val selector = latestOnSelectEpisode
+                    if (next != null && selector != null) {
+                        Toast.makeText(
+                            context,
+                            "自动连播下一集：${next.title ?: "第 ${latestCurrentIndex + 2} 集"}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        selector(next)
+                    }
+                },
                 onError = { msg ->
                     isBuffering = false
                     isVideoPlaying = false
@@ -556,120 +677,385 @@ fun VideoPlayerDialog(
         }
 
         if (!isFullscreen) {
-            // 顶部导航与视频标题信息栏
-            Row(
+            // 顶部两行信息与控制栏：第一行保留完整标题宽度，第二行放选集/切集/倍速胶囊，避免小屏挤压标题为 0 宽
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
                     .background(Color.Black.copy(alpha = 0.65f))
                     .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = handleDismiss) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowBack,
+                            contentDescription = "返回",
+                            tint = Color.White
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 4.dp)
+                    ) {
+                        Text(
+                            text = song.title ?: "未知 MV",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = buildString {
+                                if (effectivePlaylist.size > 1) {
+                                    append("第 ${currentIndex + 1}/${effectivePlaylist.size} 集 • ")
+                                }
+                                append(song.artist ?: "未知艺术家")
+                                if (!song.album.isNullOrEmpty()) {
+                                    append(" • ${song.album}")
+                                }
+                            },
+                            color = Color.LightGray,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            exoPlayer.pause()
+                            openInExternalPlayer(
+                                context = context,
+                                song = song,
+                                serverUrl = serverUrl,
+                                token = token,
+                                localFilePath = localFilePath
+                            )
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.OpenInNew,
+                            contentDescription = "外部播放器打开",
+                            tint = Color.White
+                        )
+                    }
+
+                    IconButton(onClick = { isFullscreen = true }) {
+                        Icon(
+                            imageVector = Icons.Default.Fullscreen,
+                            contentDescription = "全屏",
+                            tint = Color.White
+                        )
+                    }
+                }
+
+                // 第二行：切集、选集、倍速、内核/离线状态胶囊
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 8.dp, end = 8.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (effectivePlaylist.size > 1 && onSelectEpisode != null) {
+                        Surface(
+                            color = Color.White.copy(alpha = if (previousEpisode != null) 0.14f else 0.06f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.clickable(enabled = previousEpisode != null) {
+                                previousEpisode?.let(onSelectEpisode)
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SkipPrevious,
+                                    contentDescription = "上一集",
+                                    tint = if (previousEpisode != null) Color.White else Color.White.copy(alpha = 0.35f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text(
+                                    text = "上一集",
+                                    color = if (previousEpisode != null) Color.White else Color.White.copy(alpha = 0.35f),
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = Color.White.copy(alpha = if (nextEpisode != null) 0.14f else 0.06f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.clickable(enabled = nextEpisode != null) {
+                                nextEpisode?.let(onSelectEpisode)
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SkipNext,
+                                    contentDescription = "下一集",
+                                    tint = if (nextEpisode != null) Color.White else Color.White.copy(alpha = 0.35f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text(
+                                    text = "下一集",
+                                    color = if (nextEpisode != null) Color.White else Color.White.copy(alpha = 0.35f),
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = GreenPrimary.copy(alpha = 0.2f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.clickable { showEpisodeSheet = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PlaylistPlay,
+                                    contentDescription = "选集",
+                                    tint = GreenPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "选集 ${currentIndex + 1}/${effectivePlaylist.size}",
+                                    color = GreenPrimary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    // 倍速切换胶囊（1.0x -> 1.25x -> 1.5x -> 2.0x -> 0.75x）
+                    Surface(
+                        color = if (playbackSpeed != 1.0f) GreenPrimary.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.clickable {
+                            val idx = speedOptions.indexOfFirst { it == playbackSpeed }
+                            playbackSpeed = speedOptions[(idx + 1) % speedOptions.size]
+                        }
+                    ) {
+                        Text(
+                            text = if (playbackSpeed % 1f == 0f) "${playbackSpeed.toInt()}.0x" else "${playbackSpeed}x",
+                            color = if (playbackSpeed != 1.0f) GreenPrimary else Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    if (useNativeFallback) {
+                        Surface(
+                            color = Color.White.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                text = "VLC 内核",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    if (!localFilePath.isNullOrEmpty() && File(localFilePath).exists()) {
+                        Surface(
+                            color = GreenPrimary.copy(alpha = 0.2f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                text = "已离线",
+                                color = GreenPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // 全屏时收起标题栏，右上角保留紧凑的「下一集 / 选集 / 退出全屏」常驻入口
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .displayCutoutPadding()
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Default.ArrowBack,
-                        contentDescription = "返回",
-                        tint = Color.White
-                    )
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(start = 8.dp)
-                ) {
-                    Text(
-                        text = song.title ?: "未知 MV",
-                        color = Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${song.artist ?: "未知艺术家"}${if (!song.album.isNullOrEmpty()) " • ${song.album}" else ""}",
-                        color = Color.LightGray,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                if (useNativeFallback) {
-                    Surface(
-                        color = Color.White.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.padding(end = 4.dp)
+                if (effectivePlaylist.size > 1 && onSelectEpisode != null) {
+                    if (nextEpisode != null) {
+                        IconButton(
+                            onClick = { onSelectEpisode(nextEpisode) },
+                            modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.SkipNext,
+                                contentDescription = "下一集",
+                                tint = Color.White
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { showEpisodeSheet = true },
+                        modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape)
                     ) {
-                        Text(
-                            text = "VLC 内核",
-                            color = Color.White,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        Icon(
+                            imageVector = Icons.Default.PlaylistPlay,
+                            contentDescription = "选集",
+                            tint = Color.White
                         )
                     }
                 }
-
-                if (!localFilePath.isNullOrEmpty() && File(localFilePath).exists()) {
-                    Surface(
-                        color = GreenPrimary.copy(alpha = 0.2f),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.padding(end = 4.dp)
-                    ) {
-                        Text(
-                            text = "已离线",
-                            color = GreenPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-
                 IconButton(
-                    onClick = {
-                        exoPlayer.pause()
-                        openInExternalPlayer(
-                            context = context,
-                            song = song,
-                            serverUrl = serverUrl,
-                            token = token,
-                            localFilePath = localFilePath
-                        )
-                    }
+                    onClick = { isFullscreen = false },
+                    modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.OpenInNew,
-                        contentDescription = "外部播放器打开",
-                        tint = Color.White
-                    )
-                }
-
-                IconButton(onClick = { isFullscreen = true }) {
-                    Icon(
-                        imageVector = Icons.Default.Fullscreen,
-                        contentDescription = "全屏",
+                        imageVector = Icons.Default.FullscreenExit,
+                        contentDescription = "退出全屏",
                         tint = Color.White
                     )
                 }
             }
-        } else {
-            // 全屏时收起标题栏，只留一个常驻的退出入口：
-            // media3 控制器 3.5 秒后会自动隐藏，只靠它找出口很不顺手
-            IconButton(
-                onClick = { isFullscreen = false },
+        }
+
+        // 同目录自动选集抽屉浮层（竖屏/横屏全屏均可用）
+        if (showEpisodeSheet && effectivePlaylist.size > 1 && onSelectEpisode != null) {
+            val listState = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex.coerceAtLeast(0))
+            Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .displayCutoutPadding()
-                    .padding(8.dp)
-                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { showEpisodeSheet = false }
             ) {
-                Icon(
-                    imageVector = Icons.Default.FullscreenExit,
-                    contentDescription = "退出全屏",
-                    tint = Color.White
-                )
+                Surface(
+                    color = Color(0xEE181818),
+                    shape = RoundedCornerShape(topStart = 18.dp, bottomStart = 18.dp),
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .fillMaxWidth(if (isFullscreen) 0.46f else 0.82f)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {}
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "选集 (${currentIndex + 1}/${effectivePlaylist.size})",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                VideoEpisodeSorter.parentDirectoryOf(song.filePath)?.substringAfterLast('/')?.let { dirName ->
+                                    Text(
+                                        text = dirName,
+                                        color = Color.LightGray,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            IconButton(onClick = { showEpisodeSheet = false }) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "关闭选集",
+                                    tint = Color.White
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LazyColumn(
+                            state = listState,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            itemsIndexed(effectivePlaylist, key = { _, item -> item.id }) { idx, ep ->
+                                val isCurrent = ep.id == song.id
+                                val badge = remember(ep.id, ep.filePath, ep.title) {
+                                    VideoEpisodeSorter.extractEpisodeKey(ep.filePath, ep.title).badge ?: "#${idx + 1}"
+                                }
+                                Surface(
+                                    color = if (isCurrent) GreenPrimary.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.06f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            showEpisodeSheet = false
+                                            if (!isCurrent) {
+                                                onSelectEpisode(ep)
+                                            }
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Surface(
+                                            color = if (isCurrent) GreenPrimary else Color.White.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text(
+                                                text = badge,
+                                                color = if (isCurrent) Color.Black else Color.White,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Text(
+                                            text = ep.title ?: VideoEpisodeSorter.baseNameOf(ep.filePath, null),
+                                            color = if (isCurrent) GreenPrimary else Color.White,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -859,12 +1245,15 @@ private fun shouldFallbackToVlc(error: PlaybackException): Boolean {
 private fun VlcVideoPlayerView(
     song: MediaFileDto,
     serverUrl: String,
+    storageServerUrl: String,
     token: String?,
     localFilePath: String?,
     retryTrigger: Int,
+    playbackSpeed: Float,
     bridgePlayer: VlcSessionBridgePlayer,
     onBufferingChanged: (Boolean) -> Unit,
     onPlayingChanged: (Boolean) -> Unit,
+    onEnded: () -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -890,6 +1279,12 @@ private fun VlcVideoPlayerView(
         )
     }
     val vlcPlayer = remember(libVlc) { VlcMediaPlayer(libVlc) }
+    val hostView = LocalView.current
+    val latestOnEnded by rememberUpdatedState(onEnded)
+    val latestPlaybackSpeed by rememberUpdatedState(playbackSpeed)
+    LaunchedEffect(playbackSpeed, song.id, vlcPlayer) {
+        runCatching { vlcPlayer.rate = playbackSpeed }
+    }
 
     LaunchedEffect(showControls, isPlaying) {
         if (showControls && isPlaying) {
@@ -954,6 +1349,10 @@ private fun VlcVideoPlayerView(
     // 绑定事件监听并加载媒体（本地文件 / content:// / 远端鉴权流）
     DisposableEffect(song.id, localFilePath, retryTrigger, vlcPlayer) {
         var pfd: ParcelFileDescriptor? = null
+        val initialResumeMs = VideoProgressStore.getSavedPositionMs(context, storageServerUrl, song.id)
+        var restoredInitialSeek = false
+        var lastSavedWallMs = 0L
+        var endedReached = false
         isBufferingLocal = true
         onBufferingChanged(true)
         durationMs = 0L
@@ -994,6 +1393,18 @@ private fun VlcVideoPlayerView(
                         durationMs = vlcPlayer.length
                         timelineChanged = true
                     }
+                    if (!restoredInitialSeek && initialResumeMs > 0L) {
+                        restoredInitialSeek = true
+                        vlcPlayer.time = initialResumeMs
+                        positionMs = initialResumeMs
+                        hostView.post {
+                            Toast.makeText(
+                                context,
+                                "已续播至 ${VideoProgressStore.formatPosition(initialResumeMs)}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
                     bridgePlayer.updateVlcState(true, false, positionMs, durationMs, timelineChanged)
                 }
                 VlcMediaPlayer.Event.Paused,
@@ -1003,15 +1414,30 @@ private fun VlcVideoPlayerView(
                     bridgePlayer.updateVlcState(false, isBufferingLocal, positionMs, durationMs, false)
                 }
                 VlcMediaPlayer.Event.EndReached -> {
+                    endedReached = true
+                    VideoProgressStore.clearProgress(context, storageServerUrl, song.id)
                     isPlaying = false
                     onPlayingChanged(false)
                     showControls = true
                     bridgePlayer.updateVlcState(false, false, durationMs, durationMs, false)
+                    // 投递到下一帧主线程执行切集，避免在 LibVLC 原生事件回调栈内重入 stop/release 造成死锁
+                    hostView.post { latestOnEnded() }
                 }
                 VlcMediaPlayer.Event.TimeChanged -> {
                     if (!isSeeking) {
                         positionMs = event.timeChanged.coerceAtLeast(0L)
                         bridgePlayer.updatePositionOnly(positionMs)
+                        val now = System.currentTimeMillis()
+                        if (now - lastSavedWallMs >= 10_000L && durationMs > 0L) {
+                            lastSavedWallMs = now
+                            VideoProgressStore.saveOrClearProgress(
+                                context = context,
+                                canonicalServerUrl = storageServerUrl,
+                                mediaId = song.id,
+                                positionMs = positionMs,
+                                durationMs = durationMs
+                            )
+                        }
                     }
                 }
                 VlcMediaPlayer.Event.LengthChanged -> {
@@ -1053,6 +1479,7 @@ private fun VlcVideoPlayerView(
             vlcPlayer.media = media
             media.release()
             vlcPlayer.play()
+            runCatching { vlcPlayer.rate = latestPlaybackSpeed }
         } catch (ex: Exception) {
             Log.e(FULLSCREEN_TAG, "LibVLC media init failed", ex)
             isBufferingLocal = false
@@ -1061,6 +1488,15 @@ private fun VlcVideoPlayerView(
         }
 
         onDispose {
+            if (!endedReached && durationMs > 0L) {
+                VideoProgressStore.saveOrClearProgress(
+                    context = context,
+                    canonicalServerUrl = storageServerUrl,
+                    mediaId = song.id,
+                    positionMs = positionMs,
+                    durationMs = durationMs
+                )
+            }
             runCatching { vlcPlayer.setEventListener(null) }
             runCatching { vlcPlayer.stop() }
             runCatching { pfd?.close() }

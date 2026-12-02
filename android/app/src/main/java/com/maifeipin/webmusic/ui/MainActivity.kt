@@ -69,6 +69,7 @@ import com.maifeipin.webmusic.core.lyrics.LyricsParser
 import com.maifeipin.webmusic.core.network.*
 import com.maifeipin.webmusic.core.player.PlaybackMode
 import com.maifeipin.webmusic.core.player.PlaybackTimeline
+import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.service.PlaybackService
 import com.maifeipin.webmusic.ui.components.AddToPlaylistDialog
 import com.maifeipin.webmusic.ui.components.FullPlayerSheet
@@ -680,9 +681,59 @@ fun MainAppScreen(
     var mvQueryVersion by remember { mutableLongStateOf(0L) }
     var activeMvFetchJob by remember { mutableStateOf<Job?>(null) }
 
-    // 当前全屏播放的视频与本地路径
+    // 当前全屏播放的视频、本地路径与同目录自动选集列表
     var activeVideoSong by remember { mutableStateOf<MediaFileDto?>(null) }
     var activeVideoLocalPath by remember { mutableStateOf<String?>(null) }
+    var activeVideoPlaylist by remember { mutableStateOf<List<MediaFileDto>>(emptyList()) }
+
+    fun openVideo(
+        song: MediaFileDto,
+        candidates: List<MediaFileDto>,
+        explicitLocalPath: String? = null
+    ) {
+        val localPath = explicitLocalPath ?: run {
+            val downloaded = OfflineDownloadManager.getDownloadedSong(
+                context,
+                tokenManager.serverUrl,
+                tokenManager.username,
+                song.id
+            )
+            if (downloaded != null && File(downloaded.localFilePath).exists()) downloaded.localFilePath else null
+        }
+        activeVideoSong = song
+        activeVideoLocalPath = localPath
+        activeVideoPlaylist = VideoEpisodeSorter.buildSameDirectoryPlaylist(song, candidates)
+    }
+
+    // 点开任意视频时，按父目录自动拉取该目录全量视频并按自然集号排序（不受分页或搜索关键词限制）
+    val activeVideoParentDir = remember(activeVideoSong?.filePath) {
+        VideoEpisodeSorter.parentDirectoryOf(activeVideoSong?.filePath)
+    }
+    val activeVideoRawParentDir = remember(activeVideoSong?.filePath) {
+        val raw = activeVideoSong?.filePath?.trim()?.trimEnd('/', '\\')
+        val lastSep = raw?.lastIndexOfAny(charArrayOf('/', '\\')) ?: -1
+        if (raw != null && lastSep > 0) raw.substring(0, lastSep) else null
+    }
+    LaunchedEffect(activeVideoParentDir, tokenManager.token, tokenManager.activeServerUrl) {
+        val dir = activeVideoParentDir ?: return@LaunchedEffect
+        val searchDir = activeVideoRawParentDir ?: dir
+        if (tokenManager.token.isNullOrBlank()) return@LaunchedEffect
+        try {
+            val api = WebMusicNetwork.createApi(tokenManager)
+            val res = withContext(Dispatchers.IO) {
+                api.getMediaFiles(page = 1, pageSize = 200, search = searchDir, mediaType = "video")
+            }
+            val latestCurrent = activeVideoSong
+            if (latestCurrent != null && VideoEpisodeSorter.parentDirectoryOf(latestCurrent.filePath).equals(dir, ignoreCase = true)) {
+                activeVideoPlaylist = VideoEpisodeSorter.buildSameDirectoryPlaylist(
+                    latestCurrent,
+                    activeVideoPlaylist + res.files
+                )
+            }
+        } catch (_: Throwable) {
+            // 离线或弱网时保留当前候选构建出的同目录列表，不打断播放
+        }
+    }
 
     var showFullPlayer by remember { mutableStateOf(false) }
     // 歌词管理面板的目标曲目（网易云匹配 / AI 生成）
@@ -1477,10 +1528,7 @@ fun MainAppScreen(
                                                 if (isPlaying) {
                                                     onPlayPauseClick()
                                                 }
-                                                val downloaded = OfflineDownloadManager.getDownloadedSong(context, tokenManager.serverUrl, tokenManager.username, mv.id)
-                                                val localPath = if (downloaded != null && File(downloaded.localFilePath).exists()) downloaded.localFilePath else null
-                                                activeVideoSong = mv
-                                                activeVideoLocalPath = localPath
+                                                openVideo(mv, mvList)
                                             }
                                             .padding(horizontal = 8.dp)
                                     )
@@ -1643,10 +1691,7 @@ fun MainAppScreen(
                                                 if (isPlaying) {
                                                     onPlayPauseClick()
                                                 }
-                                                val downloaded = OfflineDownloadManager.getDownloadedSong(context, tokenManager.serverUrl, tokenManager.username, song.id)
-                                                val localPath = if (downloaded != null && File(downloaded.localFilePath).exists()) downloaded.localFilePath else null
-                                                activeVideoSong = song
-                                                activeVideoLocalPath = localPath
+                                                openVideo(song, favSongDtos)
                                             } else {
                                                 val audioList = favSongDtos.filter { !it.isVideo() }
                                                 val audioIndex = audioList.indexOfFirst { it.id == song.id }
@@ -1681,10 +1726,7 @@ fun MainAppScreen(
                                     if (isPlaying) {
                                         onPlayPauseClick()
                                     }
-                                    val downloaded = OfflineDownloadManager.getDownloadedSong(context, tokenManager.serverUrl, tokenManager.username, song.id)
-                                    val localPath = if (downloaded != null && File(downloaded.localFilePath).exists()) downloaded.localFilePath else null
-                                    activeVideoSong = song
-                                    activeVideoLocalPath = localPath
+                                    openVideo(song, songs)
                                 } else {
                                     val audioList = songs.filter { !it.isVideo() }
                                     val audioIndex = audioList.indexOfFirst { it.id == song?.id }
@@ -1950,10 +1992,7 @@ fun MainAppScreen(
                                                 if (isPlaying) {
                                                     onPlayPauseClick()
                                                 }
-                                                val downloaded = OfflineDownloadManager.getDownloadedSong(context, tokenManager.serverUrl, tokenManager.username, song.id)
-                                                val localPath = if (downloaded != null && File(downloaded.localFilePath).exists()) downloaded.localFilePath else null
-                                                activeVideoSong = song
-                                                activeVideoLocalPath = localPath
+                                                openVideo(song, historySongDtos)
                                             } else {
                                                 val audioList = historySongDtos.filter { !it.isVideo() }
                                                 val audioIndex = audioList.indexOfFirst { it.id == song.id }
@@ -2187,8 +2226,7 @@ fun MainAppScreen(
                                                 if (isPlaying) {
                                                     onPlayPauseClick()
                                                 }
-                                                activeVideoSong = song.toMediaFileDto()
-                                                activeVideoLocalPath = song.localFilePath
+                                                openVideo(song.toMediaFileDto(), offlineDtoList, explicitLocalPath = song.localFilePath)
                                             } else {
                                                 val audioList = offlineDtoList.filter { !it.isVideo() }
                                                 val audioIndex = audioList.indexOfFirst { it.id == song.id }
@@ -2532,6 +2570,7 @@ fun MainAppScreen(
                 isDebouncingMvSearch = false
                 activeVideoSong = null
                 activeVideoLocalPath = null
+                activeVideoPlaylist = emptyList()
 
                 offlineRefreshTrigger++
                 favoriteSongIds = emptySet()
@@ -2562,9 +2601,15 @@ fun MainAppScreen(
                 serverUrl = tokenManager.activeServerUrl,
                 token = tokenManager.token,
                 localFilePath = activeVideoLocalPath,
+                storageServerUrl = tokenManager.serverUrl,
+                playlist = activeVideoPlaylist,
+                onSelectEpisode = { next ->
+                    openVideo(next, activeVideoPlaylist)
+                },
                 onDismiss = {
                     activeVideoSong = null
                     activeVideoLocalPath = null
+                    activeVideoPlaylist = emptyList()
                 }
             )
         }
