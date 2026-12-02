@@ -72,6 +72,7 @@ import com.maifeipin.webmusic.core.network.*
 import com.maifeipin.webmusic.core.player.PlaybackMode
 import com.maifeipin.webmusic.core.player.PlaybackTimeline
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
+import com.maifeipin.webmusic.core.player.VideoProgressStore
 import com.maifeipin.webmusic.service.PlaybackService
 import com.maifeipin.webmusic.ui.components.AddToPlaylistDialog
 import com.maifeipin.webmusic.ui.components.FullPlayerSheet
@@ -684,6 +685,11 @@ fun MainAppScreen(
     var activeMvFetchJob by remember { mutableStateOf<Job?>(null) }
 
     // MV 可收缩多条件 / 多 Tag 筛选状态（与后端 criteria 协议对接）
+    val builtInMvCategories = remember { listOf("PT剧集", "影视", "PT电影", "儿童动画", "MV") }
+    var customMvTags by remember(tokenManager.serverUrl) {
+        mutableStateOf(VideoProgressStore.getCustomVideoTags(context, tokenManager.serverUrl))
+    }
+    var videoToEditTags by remember { mutableStateOf<MediaFileDto?>(null) }
     var mvFilterExpanded by remember { mutableStateOf(false) }
     var mvSelectedCategory by remember { mutableStateOf<String?>(null) }
     var mvSelectedQuality by remember { mutableStateOf<String?>(null) }
@@ -1015,6 +1021,18 @@ fun MainAppScreen(
                     mvList.addAll(res.files)
                     currentMvPage = page
                     confirmedMvQuery = search ?: ""
+                    val discoveredTags = res.files
+                        .flatMap { VideoProgressStore.parseTags(it.genre) }
+                        .filter { it !in builtInMvCategories }
+                        .distinct()
+                    if (discoveredTags.any { it !in customMvTags }) {
+                        customMvTags = VideoProgressStore.rememberCustomVideoTags(
+                            context = context,
+                            canonicalServerUrl = tokenManager.serverUrl,
+                            tags = discoveredTags,
+                            builtInCategories = builtInMvCategories.toSet()
+                        )
+                    }
                 }
             } catch (e: Exception) {
             } finally {
@@ -1357,7 +1375,9 @@ fun MainAppScreen(
                         executeMvQuery(1, mvSearchQuery, append = false, version)
                     }
                     if (mvFilterExpanded) {
-                        val categories = remember { listOf("PT剧集", "影视", "PT电影", "儿童动画", "MV") }
+                        val categories = remember(builtInMvCategories, customMvTags) {
+                            (builtInMvCategories + customMvTags).distinct()
+                        }
                         val qualities = remember { listOf("4K" to "4k", "2160p" to "2160p", "1080p" to "1080p") }
                         val formats = remember { listOf("MP4" to ".mp4", "MKV" to ".mkv", "TS" to ".ts") }
 
@@ -1708,8 +1728,14 @@ fun MainAppScreen(
                                             )
                                         },
                                         supportingContent = {
+                                            val tagPreview = mv.genre?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) }
                                             Text(
-                                                text = "${mv.artist ?: "未知艺术家"}${if (!mv.duration.isNullOrEmpty()) " • ${mv.duration}" else ""}",
+                                                text = buildString {
+                                                    append(tagPreview ?: mv.artist ?: "未知艺术家")
+                                                    if (!mv.duration.isNullOrEmpty() && mv.duration != "00:00:00") {
+                                                        append(" • ${mv.duration}")
+                                                    }
+                                                },
                                                 color = Color.Gray,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
@@ -1734,8 +1760,19 @@ fun MainAppScreen(
                                         trailingContent = {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 IconButton(
+                                                    onClick = { videoToEditTags = mv },
+                                                    modifier = Modifier.size(34.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Label,
+                                                        contentDescription = "编辑标签",
+                                                        tint = if (VideoProgressStore.parseTags(mv.genre).any { it !in builtInMvCategories }) GreenPrimary else Color.Gray,
+                                                        modifier = Modifier.size(19.dp)
+                                                    )
+                                                }
+                                                IconButton(
                                                     onClick = { toggleFavorite(mv.id) },
-                                                    modifier = Modifier.size(36.dp)
+                                                    modifier = Modifier.size(34.dp)
                                                 ) {
                                                     Icon(
                                                         imageVector = if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
@@ -2831,6 +2868,156 @@ fun MainAppScreen(
                 // 关闭设置弹窗，避免两层 Dialog 叠加
                 showLoginDialog = false
                 updateController.checkManually()
+            }
+        )
+    }
+
+    // 视频自定义 Tag 编辑弹窗（调用 PUT /api/media/{id} 写入 Genre，并同步进搜索筛选栏）
+    videoToEditTags?.let { targetVideo ->
+        var editingTags by remember(targetVideo.id) {
+            mutableStateOf(VideoProgressStore.parseTags(targetVideo.genre))
+        }
+        var newTagText by remember(targetVideo.id) { mutableStateOf("") }
+        var isSavingTags by remember(targetVideo.id) { mutableStateOf(false) }
+        val suggestedTags = remember(customMvTags, editingTags) {
+            (listOf("精选", "待看", "下饭", "4K珍藏") + customMvTags)
+                .distinct()
+                .filter { it !in editingTags }
+        }
+
+        AlertDialog(
+            onDismissRequest = { if (!isSavingTags) videoToEditTags = null },
+            containerColor = DarkSurface,
+            title = {
+                Text(
+                    text = "管理视频标签",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 17.sp
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = targetVideo.title ?: "未知视频",
+                        color = Color.LightGray,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (editingTags.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(editingTags) { tag ->
+                                FilterChip(
+                                    selected = true,
+                                    onClick = { editingTags = editingTags - tag },
+                                    label = { Text("$tag ×", fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    } else {
+                        Text("暂无标签，可输入或点下方快捷标签添加", color = Color.Gray, fontSize = 11.sp)
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = newTagText,
+                            onValueChange = { newTagText = it },
+                            placeholder = { Text("输入自定义标签...", fontSize = 13.sp, color = Color.Gray) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = GreenPrimary,
+                                unfocusedBorderColor = Color(0xFF3A3A3A),
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White
+                            )
+                        )
+                        Button(
+                            onClick = {
+                                val cleaned = newTagText.trim().replace(",", "").replace("，", "")
+                                if (cleaned.isNotEmpty() && cleaned !in editingTags) {
+                                    editingTags = editingTags + cleaned
+                                }
+                                newTagText = ""
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = GreenPrimary, contentColor = Color.Black),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text("添加", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    if (suggestedTags.isNotEmpty()) {
+                        Text("快捷标签（点击添加）", color = Color.Gray, fontSize = 11.sp)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(suggestedTags) { sug ->
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { editingTags = editingTags + sug },
+                                    label = { Text("+ $sug", fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isSavingTags,
+                    onClick = {
+                        val finalTags = (editingTags + listOfNotNull(
+                            newTagText.trim().replace(",", "").replace("，", "").takeIf { it.isNotEmpty() }
+                        )).distinct()
+                        val joined = VideoProgressStore.joinTags(finalTags)
+                        scope.launch {
+                            isSavingTags = true
+                            try {
+                                val api = WebMusicNetwork.createApi(tokenManager)
+                                val resp = withContext(Dispatchers.IO) {
+                                    api.updateMedia(targetVideo.id, UpdateMediaRequest(genre = joined))
+                                }
+                                if (resp.isSuccessful) {
+                                    val idx = mvList.indexOfFirst { it.id == targetVideo.id }
+                                    if (idx >= 0) {
+                                        mvList[idx] = mvList[idx].copy(genre = joined)
+                                    }
+                                    if (activeVideoSong?.id == targetVideo.id) {
+                                        activeVideoSong = activeVideoSong?.copy(genre = joined)
+                                    }
+                                    customMvTags = VideoProgressStore.rememberCustomVideoTags(
+                                        context = context,
+                                        canonicalServerUrl = tokenManager.serverUrl,
+                                        tags = finalTags,
+                                        builtInCategories = builtInMvCategories.toSet()
+                                    )
+                                    Toast.makeText(context, "标签已保存", Toast.LENGTH_SHORT).show()
+                                    videoToEditTags = null
+                                } else {
+                                    Toast.makeText(context, "保存失败: HTTP ${resp.code()}", Toast.LENGTH_SHORT).show()
+                                }
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "保存失败: ${e.message ?: "网络异常"}", Toast.LENGTH_SHORT).show()
+                            } finally {
+                                isSavingTags = false
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = GreenPrimary, contentColor = Color.Black)
+                ) {
+                    Text(if (isSavingTags) "保存中..." else "保存")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isSavingTags,
+                    onClick = { videoToEditTags = null }
+                ) {
+                    Text("取消", color = Color.LightGray)
+                }
             }
         )
     }

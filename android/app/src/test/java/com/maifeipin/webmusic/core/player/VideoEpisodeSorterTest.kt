@@ -96,5 +96,7 @@ class VideoEpisodeSorterTest {
         assertFalse(VideoProgressStore.shouldPersistProgress(60_000L, 120_000L))
         assertEquals("01:05", VideoProgressStore.formatPosition(65_000L))
         assertEquals("1:02:03", VideoProgressStore.formatPosition(3_723_000L))
+        assertEquals(listOf("影视", "精选", "科幻"), VideoProgressStore.parseTags("影视，精选, 科幻, Unknown, 精选"))
+        assertEquals("影视, 精选", VideoProgressStore.joinTags(listOf("影视", " 精选 ", "影视")))
     }
 }

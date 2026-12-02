@@ -162,6 +162,7 @@ fun VideoPlayerDialog(
         if (vm != null && vm.songId != song.id) {
             vm.songId = song.id
         }
+        VideoProgressStore.recordRecentVideo(context, storageServerUrl, song)
         Log.d(FULLSCREEN_TAG, "bound song=${song.id} fullscreen=$isFullscreen applied=${isApplied()}")
     }
 
@@ -191,8 +192,20 @@ fun VideoPlayerDialog(
     val speedOptions = remember { listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var showEpisodeSheet by remember { mutableStateOf(false) }
+    var episodeDrawerTab by remember { mutableIntStateOf(0) } // 0 = 同目录选集, 1 = 最近播放
     var showInfoHud by remember { mutableStateOf(false) }
+    var fullscreenControlsVisible by remember { mutableStateOf(true) }
+    var exoPlayerView by remember { mutableStateOf<PlayerView?>(null) }
     var videoResolutionText by remember(song.id) { mutableStateOf<String?>(null) }
+    val recentVideos = remember(showEpisodeSheet, song.id, storageServerUrl) {
+        VideoProgressStore.getRecentVideos(context, storageServerUrl)
+    }
+    LaunchedEffect(isFullscreen) {
+        if (isFullscreen) {
+            fullscreenControlsVisible = true
+            exoPlayerView?.showController()
+        }
+    }
 
     var isBuffering by remember { mutableStateOf(true) }
     var isVideoPlaying by remember { mutableStateOf(false) }
@@ -524,6 +537,9 @@ fun VideoPlayerDialog(
                         videoResolutionText = "${w}×${h}"
                     }
                 },
+                onControlsVisibilityChanged = { visible ->
+                    fullscreenControlsVisible = visible
+                },
                 onEnded = {
                     val next = latestNextEpisode
                     val selector = latestOnSelectEpisode
@@ -545,7 +561,6 @@ fun VideoPlayerDialog(
             )
         } else {
             val lifecycleOwner = LocalLifecycleOwner.current
-            var exoPlayerView by remember { mutableStateOf<PlayerView?>(null) }
             DisposableEffect(lifecycleOwner, exoPlayer) {
                 var wasStopped = false
                 val observer = LifecycleEventObserver { _, event ->
@@ -579,6 +594,11 @@ fun VideoPlayerDialog(
                         setShowPreviousButton(false)
                         controllerAutoShow = true
                         controllerShowTimeoutMs = 3500
+                        setControllerVisibilityListener(
+                            PlayerView.ControllerVisibilityListener { visibility ->
+                                fullscreenControlsVisible = (visibility == android.view.View.VISIBLE)
+                            }
+                        )
                         exoPlayerView = this
                     }
                 },
@@ -834,7 +854,10 @@ fun VideoPlayerDialog(
                         Surface(
                             color = GreenPrimary.copy(alpha = 0.2f),
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.clickable { showEpisodeSheet = true }
+                            modifier = Modifier.clickable {
+                                episodeDrawerTab = 0
+                                showEpisodeSheet = true
+                            }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -852,6 +875,34 @@ fun VideoPlayerDialog(
                                     color = GreenPrimary,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    } else if (recentVideos.isNotEmpty() && onSelectEpisode != null) {
+                        Surface(
+                            color = Color.White.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.clickable {
+                                episodeDrawerTab = 1
+                                showEpisodeSheet = true
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PlaylistPlay,
+                                    contentDescription = "最近播放",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "最近 (${recentVideos.size})",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
                         }
@@ -932,8 +983,8 @@ fun VideoPlayerDialog(
                     }
                 }
             }
-        } else {
-            // 全屏时收起标题栏，右上角保留紧凑的「下一集 / 选集 / 退出全屏」常驻入口
+        } else if (fullscreenControlsVisible || showEpisodeSheet || showInfoHud) {
+            // 全屏时右上角按钮与底部进度条同步自动隐藏，点击画面随控制栏一起唤回
             Row(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -942,7 +993,7 @@ fun VideoPlayerDialog(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (effectivePlaylist.size > 1 && onSelectEpisode != null) {
+                if ((effectivePlaylist.size > 1 || recentVideos.isNotEmpty()) && onSelectEpisode != null) {
                     if (nextEpisode != null) {
                         IconButton(
                             onClick = { onSelectEpisode(nextEpisode) },
@@ -956,12 +1007,15 @@ fun VideoPlayerDialog(
                         }
                     }
                     IconButton(
-                        onClick = { showEpisodeSheet = true },
+                        onClick = {
+                            episodeDrawerTab = if (effectivePlaylist.size > 1) 0 else 1
+                            showEpisodeSheet = true
+                        },
                         modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Default.PlaylistPlay,
-                            contentDescription = "选集",
+                            contentDescription = "选集与最近播放",
                             tint = Color.White
                         )
                     }
@@ -1089,8 +1143,9 @@ fun VideoPlayerDialog(
             }
         }
 
-        // 同目录自动选集抽屉浮层（竖屏/横屏全屏均可用）
-        if (showEpisodeSheet && effectivePlaylist.size > 1 && onSelectEpisode != null) {
+        // 同目录选集 + 最近播放双标签抽屉浮层（竖屏/横屏全屏均可用）
+        if (showEpisodeSheet && (effectivePlaylist.size > 1 || recentVideos.isNotEmpty()) && onSelectEpisode != null) {
+            val activeTab = if (effectivePlaylist.size <= 1) 1 else episodeDrawerTab
             val listState = rememberLazyListState(initialFirstVisibleItemIndex = currentIndex.coerceAtLeast(0))
             Box(
                 modifier = Modifier
@@ -1107,7 +1162,7 @@ fun VideoPlayerDialog(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .fillMaxHeight()
-                        .fillMaxWidth(if (isFullscreen) 0.46f else 0.82f)
+                        .fillMaxWidth(if (isFullscreen) 0.48f else 0.84f)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -1125,82 +1180,169 @@ fun VideoPlayerDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "选集 (${currentIndex + 1}/${effectivePlaylist.size})",
-                                    color = Color.White,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                VideoEpisodeSorter.parentDirectoryOf(song.filePath)?.substringAfterLast('/')?.let { dirName ->
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (effectivePlaylist.size > 1) {
+                                    Surface(
+                                        color = if (activeTab == 0) GreenPrimary.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.clickable { episodeDrawerTab = 0 }
+                                    ) {
+                                        Text(
+                                            text = "选集 (${currentIndex + 1}/${effectivePlaylist.size})",
+                                            color = if (activeTab == 0) GreenPrimary else Color.LightGray,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    color = if (activeTab == 1) GreenPrimary.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.clickable { episodeDrawerTab = 1 }
+                                ) {
                                     Text(
-                                        text = dirName,
-                                        color = Color.LightGray,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        text = "最近播放 (${recentVideos.size})",
+                                        color = if (activeTab == 1) GreenPrimary else Color.LightGray,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                     )
                                 }
                             }
                             IconButton(onClick = { showEpisodeSheet = false }) {
                                 Icon(
                                     imageVector = Icons.Default.Close,
-                                    contentDescription = "关闭选集",
+                                    contentDescription = "关闭抽屉",
                                     tint = Color.White
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        LazyColumn(
-                            state = listState,
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            itemsIndexed(effectivePlaylist, key = { _, item -> item.id }) { idx, ep ->
-                                val isCurrent = ep.id == song.id
-                                val badge = remember(ep.id, ep.filePath, ep.title) {
-                                    VideoEpisodeSorter.extractEpisodeKey(ep.filePath, ep.title).badge ?: "#${idx + 1}"
-                                }
-                                Surface(
-                                    color = if (isCurrent) GreenPrimary.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.06f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            showEpisodeSheet = false
-                                            if (!isCurrent) {
-                                                onSelectEpisode(ep)
-                                            }
-                                        }
-                                ) {
-                                    Row(
+                        if (activeTab == 0) {
+                            VideoEpisodeSorter.parentDirectoryOf(song.filePath)?.substringAfterLast('/')?.let { dirName ->
+                                Text(
+                                    text = dirName,
+                                    color = Color.Gray,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(bottom = 6.dp)
+                                )
+                            }
+                            LazyColumn(
+                                state = listState,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                itemsIndexed(effectivePlaylist, key = { _, item -> item.id }) { idx, ep ->
+                                    val isCurrent = ep.id == song.id
+                                    val badge = remember(ep.id, ep.filePath, ep.title) {
+                                        VideoEpisodeSorter.extractEpisodeKey(ep.filePath, ep.title).badge ?: "#${idx + 1}"
+                                    }
+                                    Surface(
+                                        color = if (isCurrent) GreenPrimary.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.06f),
+                                        shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .clickable {
+                                                showEpisodeSheet = false
+                                                if (!isCurrent) {
+                                                    onSelectEpisode(ep)
+                                                }
+                                            }
                                     ) {
-                                        Surface(
-                                            color = if (isCurrent) GreenPrimary else Color.White.copy(alpha = 0.14f),
-                                            shape = RoundedCornerShape(6.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
+                                            Surface(
+                                                color = if (isCurrent) GreenPrimary else Color.White.copy(alpha = 0.14f),
+                                                shape = RoundedCornerShape(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = badge,
+                                                    color = if (isCurrent) Color.Black else Color.White,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(10.dp))
                                             Text(
-                                                text = badge,
-                                                color = if (isCurrent) Color.Black else Color.White,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                text = ep.title ?: VideoEpisodeSorter.baseNameOf(ep.filePath, null),
+                                                color = if (isCurrent) GreenPrimary else Color.White,
+                                                fontSize = 13.sp,
+                                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
                                             )
                                         }
-                                        Spacer(modifier = Modifier.width(10.dp))
-                                        Text(
-                                            text = ep.title ?: VideoEpisodeSorter.baseNameOf(ep.filePath, null),
-                                            color = if (isCurrent) GreenPrimary else Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            if (recentVideos.isEmpty()) {
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                    Text("暂无最近观看记录", color = Color.Gray, fontSize = 13.sp)
+                                }
+                            } else {
+                                LazyColumn(
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    itemsIndexed(recentVideos, key = { _, item -> "recent_${item.id}" }) { _, entry ->
+                                        val isCurrent = entry.id == song.id
+                                        val savedPos = remember(entry.id, showEpisodeSheet) {
+                                            VideoProgressStore.getSavedPositionMs(context, storageServerUrl, entry.id)
+                                        }
+                                        Surface(
+                                            color = if (isCurrent) GreenPrimary.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.06f),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    showEpisodeSheet = false
+                                                    if (!isCurrent) {
+                                                        onSelectEpisode(entry.toMediaFileDto())
+                                                    }
+                                                }
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Text(
+                                                    text = entry.title,
+                                                    color = if (isCurrent) GreenPrimary else Color.White,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                val subText = buildString {
+                                                    if (isCurrent) append("正在播放")
+                                                    else if (savedPos > 0L) append("上次看到 ${VideoProgressStore.formatPosition(savedPos)}")
+                                                    else append("从头播放")
+                                                    entry.genre?.takeIf { it.isNotBlank() }?.let { append(" • $it") }
+                                                }
+                                                Text(
+                                                    text = subText,
+                                                    color = if (savedPos > 0L && !isCurrent) GreenPrimary else Color.Gray,
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1405,6 +1547,7 @@ private fun VlcVideoPlayerView(
     onBufferingChanged: (Boolean) -> Unit,
     onPlayingChanged: (Boolean) -> Unit,
     onVideoSizeKnown: (Int, Int) -> Unit = { _, _ -> },
+    onControlsVisibilityChanged: (Boolean) -> Unit = {},
     onEnded: () -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -1438,6 +1581,9 @@ private fun VlcVideoPlayerView(
         runCatching { vlcPlayer.rate = playbackSpeed }
     }
 
+    LaunchedEffect(showControls) {
+        onControlsVisibilityChanged(showControls)
+    }
     LaunchedEffect(showControls, isPlaying) {
         if (showControls && isPlaying) {
             delay(3500)

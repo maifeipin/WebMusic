@@ -20,6 +20,10 @@ import java.util.concurrent.TimeUnit
 data class LoginRequest(val username: String, val password: String)
 data class LoginResponse(val token: String)
 
+data class UpdateMediaRequest(
+    val genre: String? = null
+)
+
 data class MediaFileDto(
     val id: Int,
     val filePath: String?,
@@ -182,6 +186,12 @@ interface WebMusicApi {
         @Query("sortBy") sortBy: String? = null,
         @Query("sortDirection") sortDirection: String? = null
     ): PagedResult<MediaFileDto>
+
+    @PUT("api/media/{id}")
+    suspend fun updateMedia(
+        @Path("id") id: Int,
+        @Body req: UpdateMediaRequest
+    ): retrofit2.Response<Unit>
 
     @GET("api/lyrics/{mediaId}")
     suspend fun getLyrics(
