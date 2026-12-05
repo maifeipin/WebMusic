@@ -202,6 +202,11 @@ builder.Services.AddHttpClient<WebMusic.Backend.Services.ILastFmTrackInfoClient,
     client.BaseAddress = new Uri("https://ws.audioscrobbler.com/"));
 builder.Services.AddScoped<WebMusic.Backend.Services.ILastFmGlobalPopularityService, WebMusic.Backend.Services.LastFmGlobalPopularityService>();
 builder.Services.AddScoped<WebMusic.Backend.Services.IExternalSignalRefreshService, WebMusic.Backend.Services.ExternalSignalRefreshService>();
+builder.Services.AddScoped<WebMusic.Backend.Services.IMediaItemReconciliationService, WebMusic.Backend.Services.MediaItemReconciliationService>();
+builder.Services.AddScoped<WebMusic.Backend.Services.IMediaAutoTaggingService, WebMusic.Backend.Services.MediaAutoTaggingService>();
+builder.Services.AddScoped<WebMusic.Backend.Services.IMediaCatalogService, WebMusic.Backend.Services.MediaCatalogService>();
+builder.Services.AddScoped<WebMusic.Backend.Services.IMediaReplicaSelectorService, WebMusic.Backend.Services.MediaReplicaSelectorService>();
+builder.Services.AddScoped<WebMusic.Backend.Services.IVirtualCollectionService, WebMusic.Backend.Services.VirtualCollectionService>();
 builder.Services.AddHttpClient(); // Required for IHttpClientFactory
 builder.Services.AddDataProtection().PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(builder.Environment.ContentRootPath, "data", "data-protection-keys")));
 builder.Services.AddSingleton<WebMusic.Backend.Services.IShareAccessService, WebMusic.Backend.Services.ShareAccessService>();
@@ -685,6 +690,60 @@ if (args.Contains("shadow-run-local") || args.Any(a => a.Equals("--shadow-run", 
         var json = System.Text.Json.JsonSerializer.Serialize(report, jsonOptions);
         await System.IO.File.WriteAllTextAsync(outFile, json);
         Console.WriteLine($"💾 Saved full shadow run report -> {outFile}");
+    }
+
+    return;
+}
+
+// MediaItem Reconciliation CLI (DryRun by default; pass --apply to execute transactional reconciliation)
+if (args.Contains("reconcile-media-items", StringComparer.OrdinalIgnoreCase))
+{
+    using var reconcileScope = app.Services.CreateScope();
+    var reconciler = reconcileScope.ServiceProvider.GetRequiredService<WebMusic.Backend.Services.IMediaItemReconciliationService>();
+    var apply = args.Contains("--apply", StringComparer.OrdinalIgnoreCase);
+    var batchSize = 1000;
+    string? outFile = null;
+
+    for (var index = 0; index < args.Length; index++)
+    {
+        if (args[index].Equals("--batch-size", StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length && int.TryParse(args[index + 1], out var bs))
+        {
+            batchSize = bs;
+            index++;
+            continue;
+        }
+        if (args[index].StartsWith("--batch-size=", StringComparison.OrdinalIgnoreCase) && int.TryParse(args[index]["--batch-size=".Length..], out var bs2))
+        {
+            batchSize = bs2;
+            continue;
+        }
+        if (args[index].Equals("--out", StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length)
+        {
+            outFile = args[++index];
+            continue;
+        }
+        if (args[index].StartsWith("--out=", StringComparison.OrdinalIgnoreCase))
+        {
+            outFile = args[index]["--out=".Length..];
+        }
+    }
+
+    var report = await reconciler.ReconcileAsync(new WebMusic.Backend.Services.MediaItemReconciliationOptions(
+        DryRun: !apply,
+        BatchSize: batchSize));
+
+    Console.WriteLine($"=== MediaItem Reconciliation ({(report.DryRun ? "DRY-RUN" : "APPLIED")}) ===");
+    Console.WriteLine($"Total MediaFiles: {report.TotalMediaFiles} (Active={report.ActiveMediaFiles}, ReferencedDeleted={report.ReferencedDeletedMediaFiles}, UnreferencedDeleted={report.UnreferencedDeletedMediaFiles})");
+    Console.WriteLine($"MediaItems: Planned={report.MediaItemsPlanned}, Created={report.MediaItemsCreated} (Identity={report.MatchedByIdentity}, Hash={report.MatchedByContentHash}, Fingerprint={report.MatchedByAudioFingerprint}, Singleton={report.MatchedBySingleton}, AlreadyLinked={report.AlreadyLinkedMediaFiles})");
+    Console.WriteLine($"Referenced Deleted: MergedToActive={report.ReferencedDeletedMergedToActiveItem}, PreservedAsMissing={report.ReferencedDeletedPreservedAsMissing}");
+    Console.WriteLine($"Elapsed: {report.ElapsedMs} ms");
+
+    if (!string.IsNullOrWhiteSpace(outFile))
+    {
+        var directory = Path.GetDirectoryName(outFile);
+        if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+        await File.WriteAllTextAsync(outFile, System.Text.Json.JsonSerializer.Serialize(report, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        Console.WriteLine($"Saved reconciliation report -> {outFile}");
     }
 
     return;

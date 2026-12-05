@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { Home, Music, Settings, LogOut, Heart, Clock, User, ListMusic, DatabaseBackup, Tag, Shield, Puzzle } from 'lucide-react';
+import { Home, Music, Compass, Settings, LogOut, Heart, Clock, User, ListMusic, DatabaseBackup, Tag, Shield, Puzzle } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import GlobalPlayer from './GlobalPlayer';
 import MobileTabBar from './MobileTabBar';
@@ -76,6 +76,7 @@ export const Layout = () => {
                 <nav className="flex-1 px-3 space-y-2 mt-4">
                     <NavItem to="/" icon={<Home size={20} />} label="Dashboard" collapsed={isCollapsed} />
                     <NavItem to="/library" icon={<Music size={20} />} label="Library" collapsed={isCollapsed} />
+                    <NavItem to="/catalog" icon={<Compass size={20} />} label="Catalog" collapsed={isCollapsed} />
                     <NavItem to="/playlists" icon={<ListMusic size={20} />} label="My Playlists" collapsed={isCollapsed} />
                     <NavItem to="/favorites" icon={<Heart size={20} />} label="Favorites" collapsed={isCollapsed} />
                     <NavItem to="/history" icon={<Clock size={20} />} label="History" collapsed={isCollapsed} />

@@ -139,6 +139,12 @@ public class PostgreSqlIntegrationTests : IClassFixture<PostgreSqlFixture>
             DELETE FROM ""ProviderQuotaLedgers"";
             DELETE FROM ""EnrichmentAttempts"";
             DELETE FROM ""MusicEnrichments"";
+            DELETE FROM ""TagEvidences"";
+            DELETE FROM ""MediaTags"";
+            DELETE FROM ""Favorites"";
+            DELETE FROM ""PlaylistSongs"";
+            DELETE FROM ""PlayHistories"";
+            DELETE FROM ""Lyrics"";
             DELETE FROM ""MediaIdentities"";
             DELETE FROM ""MediaFiles"";
         ");

@@ -150,6 +150,27 @@ public class ScanController : ControllerBase
         return Accepted(new { message = "Scan started in background" });
     }
 
+    /// <summary>
+    /// Queues a background re-probe of audio stream metadata (codec / bitrate / sample rate /
+    /// bit depth / channels) for rows of a source that were never probed.
+    /// </summary>
+    [HttpPost("backfill-audio-metadata/{id}")]
+    public async Task<IActionResult> BackfillAudioMetadata(int id, [FromQuery] int maxFiles = 500)
+    {
+        var userId = GetUserId();
+        var source = await _context.ScanSources.FindAsync(id);
+        if (source == null) return NotFound();
+
+        // Check access
+        if (source.UserId != null && source.UserId != userId) return Forbid();
+        if (source.UserId == null && !User.IsInRole("Admin")) return Forbid();
+
+        var bounded = Math.Clamp(maxFiles, 1, 20000);
+        _queue.Enqueue(new AudioMetadataBackfillJob(id, bounded));
+
+        return Accepted(new { message = "Audio metadata backfill started in background", sourceId = id, maxFiles = bounded });
+    }
+
     [HttpGet("status")]
     public ActionResult GetStatus()
     {

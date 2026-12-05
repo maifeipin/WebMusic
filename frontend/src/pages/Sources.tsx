@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { getSources, addSource, deleteSource, startScan, getCredentials, addCredential, deleteCredential, testCredential, getScanStatus } from '../services/api';
+import { getSources, addSource, deleteSource, startScan, backfillAudioMetadata, getCredentials, addCredential, deleteCredential, testCredential, getScanStatus } from '../services/api';
 import { Plus, Trash, Play, Key, Check, X, FolderSearch } from 'lucide-react';
 import DirectoryBrowser from '../components/DirectoryBrowser';
 
@@ -153,6 +153,14 @@ export default function Sources() {
             // Don't alert immediately, let polling show status
         } catch (error) {
             alert('Failed to start scan');
+        }
+    };
+
+    const handleBackfillAudio = async (id: number) => {
+        try {
+            await backfillAudioMetadata(id, 2000);
+        } catch (error) {
+            alert('Failed to start audio metadata backfill');
         }
     };
 
@@ -331,6 +339,14 @@ export default function Sources() {
                                     className={`p-2 rounded flex items-center gap-2 px-4 ${scanning === source.id ? 'bg-gray-600' : 'bg-blue-600 hover:bg-blue-500'}`}
                                 >
                                     <Play size={16} /> {scanning === source.id ? 'Scanning...' : 'Scan'}
+                                </button>
+                                <button
+                                    onClick={() => handleBackfillAudio(source.id)}
+                                    disabled={scanning === source.id}
+                                    title="为已入库但尚未采集音频质量（编码/码率/采样率/位深）的文件补采元数据"
+                                    className={`p-2 rounded flex items-center gap-2 px-3 text-sm ${scanning === source.id ? 'bg-gray-600' : 'bg-gray-700 hover:bg-gray-600'}`}
+                                >
+                                    采集音频质量
                                 </button>
                                 <button onClick={() => handleDelete(source.id)} className="bg-red-600 hover:bg-red-500 p-2 rounded">
                                     <Trash size={16} />

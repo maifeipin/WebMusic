@@ -4,6 +4,7 @@ import { PlayerProvider } from './context/PlayerContext';
 import Login from './pages/Login';
 import Dashboard from './pages/Dashboard';
 import Library from './pages/Library';
+import CatalogPage from './pages/CatalogPage';
 import Sources from './pages/Sources';
 import FavoritesPage from './pages/FavoritesPage';
 import HistoryPage from './pages/HistoryPage';
@@ -38,6 +39,7 @@ function App() {
               <Route element={<ProtectedRoute><Layout /></ProtectedRoute>}>
                 <Route path="/" element={<Dashboard />} />
                 <Route path="/library" element={<Library />} />
+                <Route path="/catalog" element={<CatalogPage />} />
                 <Route path="/sources" element={<Sources />} />
                 <Route path="/favorites" element={<FavoritesPage />} />
                 <Route path="/history" element={<HistoryPage />} />

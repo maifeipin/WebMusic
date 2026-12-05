@@ -23,6 +23,14 @@ interface Song {
     lastFmPopularity?: number | null;
     lastFmListeners?: number | null;
     lastFmPlaycount?: number | null;
+    sizeBytes?: number | null;
+    container?: string | null;
+    audioCodec?: string | null;
+    bitrateKbps?: number | null;
+    sampleRateHz?: number | null;
+    bitDepth?: number | null;
+    channels?: number | null;
+    audioMetadataCheckedAt?: string | null;
 }
 
 interface GroupRow {
@@ -30,7 +38,7 @@ interface GroupRow {
     count: number;
 }
 
-type SortField = 'title' | 'artist' | 'album' | 'genre' | 'filePath' | 'duration' | 'mbCommunityScore' | 'lastFmPopularity';
+type SortField = 'title' | 'artist' | 'album' | 'genre' | 'filePath' | 'duration' | 'mbCommunityScore' | 'lastFmPopularity' | 'fileExt' | 'audioQuality';
 type SortDirection = 'asc' | 'desc';
 
 interface ActiveFilter {
@@ -41,6 +49,8 @@ interface ActiveFilter {
 interface ColumnVisibility {
     genre: boolean;
     filePath: boolean;
+    fileExt: boolean;
+    audioQuality: boolean;
     mbRating: boolean;
     lastFm: boolean;
     status: boolean;
@@ -50,6 +60,8 @@ interface ColumnVisibility {
 const DEFAULT_COLUMNS: ColumnVisibility = {
     genre: true,
     filePath: true,
+    fileExt: true,
+    audioQuality: true,
     mbRating: true,
     lastFm: true,
     status: true,
@@ -57,6 +69,116 @@ const DEFAULT_COLUMNS: ColumnVisibility = {
 };
 
 const STORAGE_KEY = 'webmusic_library_columns_v1';
+
+/** File extension without the dot, upper-cased ("" when unknown). */
+const getFileExtension = (filePath?: string | null): string => {
+    if (!filePath) return '';
+    const normalized = filePath.replace(/\\/g, '/');
+    const name = normalized.substring(normalized.lastIndexOf('/') + 1);
+    const dot = name.lastIndexOf('.');
+    return dot > 0 ? name.substring(dot + 1).toUpperCase() : '';
+};
+
+/** Prefer the container probed by the backend, fall back to the path extension. */
+const getSongExtension = (song: Song): string => {
+    const container = (song.container || '').trim();
+    return container ? container.toUpperCase() : getFileExtension(song.filePath);
+};
+
+const LOSSLESS_EXTENSIONS = new Set(['FLAC', 'WAV', 'APE', 'ALAC', 'AIFF', 'AIF', 'WV', 'DSF', 'DFF', 'TAK', 'TTA']);
+const LOSSLESS_CODEC_KEYWORDS = ['FLAC', 'ALAC', 'LOSSLESS', 'PCM', 'WAVE', 'APE', 'AIFF', 'DSD'];
+
+const isLossless = (codec?: string | null, extension?: string): boolean => {
+    if (extension && LOSSLESS_EXTENSIONS.has(extension)) return true;
+    if (!codec) return false;
+    const upper = codec.toUpperCase();
+    return LOSSLESS_CODEC_KEYWORDS.some(keyword => upper.includes(keyword));
+};
+
+/** TagLib codec descriptions are verbose ("MPEG-1 Layer 3 (MP3)"); keep the cell readable. */
+const shortCodecName = (codec?: string | null, extension?: string): string => {
+    if (!codec) return extension || '';
+    const upper = codec.toUpperCase();
+    if (upper.includes('LAYER 3') || upper.includes('MP3')) return 'MP3';
+    if (upper.includes('ALAC') || upper.includes('APPLE LOSSLESS')) return 'ALAC';
+    if (upper.includes('FLAC')) return 'FLAC';
+    if (upper.includes('OPUS')) return 'Opus';
+    if (upper.includes('VORBIS')) return 'Vorbis';
+    if (upper.includes('AAC') || upper.includes('MPEG-4')) return 'AAC';
+    if (upper.includes('WAVE') || upper.includes('PCM')) return 'PCM';
+    if (upper.includes('APE') || upper.includes('MONKEY')) return 'APE';
+    if (upper.includes('WMA')) return 'WMA';
+    return codec.length > 18 ? `${codec.slice(0, 18)}…` : codec;
+};
+
+const formatSampleRate = (hz?: number | null): string | null => {
+    if (!hz || hz <= 0) return null;
+    const khz = hz / 1000;
+    return `${Number.isInteger(khz) ? khz : khz.toFixed(1)} kHz`;
+};
+
+const formatFileSize = (bytes?: number | null): string | null => {
+    if (!bytes || bytes <= 0) return null;
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+    }
+    return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+};
+
+const formatChannelCount = (channels?: number | null): string | null => {
+    if (!channels || channels <= 0) return null;
+    if (channels === 1) return '单声道';
+    if (channels === 2) return '立体声';
+    return `${channels} 声道`;
+};
+
+interface AudioQualityView {
+    hasData: boolean;
+    codec: string;
+    bitrate: string | null;
+    detail: string | null;
+    lossless: boolean;
+    tooltip: string;
+}
+
+const describeAudioQuality = (song: Song): AudioQualityView => {
+    const extension = getSongExtension(song);
+    const codec = shortCodecName(song.audioCodec, extension);
+    const bitrate = song.bitrateKbps ? `${song.bitrateKbps} kbps` : null;
+    const details = [
+        formatSampleRate(song.sampleRateHz),
+        song.bitDepth ? `${song.bitDepth} bit` : null,
+        formatChannelCount(song.channels),
+    ].filter(Boolean) as string[];
+
+    const hasData = !!(codec || bitrate || details.length);
+    const lossless = isLossless(song.audioCodec, extension);
+
+    const tooltipLines = [
+        song.audioCodec ? `编码: ${song.audioCodec}` : (codec ? `编码: ${codec}` : null),
+        bitrate ? `码率: ${bitrate}` : null,
+        formatSampleRate(song.sampleRateHz) ? `采样率: ${formatSampleRate(song.sampleRateHz)}` : null,
+        song.bitDepth ? `位深: ${song.bitDepth} bit` : null,
+        formatChannelCount(song.channels) ? `声道: ${formatChannelCount(song.channels)}` : null,
+        formatFileSize(song.sizeBytes) ? `文件大小: ${formatFileSize(song.sizeBytes)}` : null,
+        lossless ? '类型: 无损' : (hasData ? '类型: 有损' : null),
+    ].filter(Boolean) as string[];
+
+    return {
+        hasData,
+        codec,
+        bitrate,
+        detail: details.length ? details.join(' · ') : null,
+        lossless,
+        tooltip: hasData
+            ? tooltipLines.join('\n')
+            : '尚未采集音频质量信息（存量文件可在 Connection Manager 里执行「采集音频质量」）',
+    };
+};
 
 export default function Library() {
     const [viewMode, setViewMode] = useState<'flat' | 'group' | 'directory'>('flat');
@@ -129,7 +251,7 @@ export default function Library() {
         });
     };
 
-    const isNonMetaCollapsed = !columnVisibility.filePath && !columnVisibility.mbRating && !columnVisibility.lastFm;
+    const isNonMetaCollapsed = !columnVisibility.filePath && !columnVisibility.fileExt && !columnVisibility.audioQuality && !columnVisibility.mbRating && !columnVisibility.lastFm;
 
     const toggleCollapseNonMeta = () => {
         if (isNonMetaCollapsed) {
@@ -137,6 +259,8 @@ export default function Library() {
                 ...prev,
                 genre: true,
                 filePath: true,
+                fileExt: true,
+                audioQuality: true,
                 mbRating: true,
                 lastFm: true,
             }));
@@ -144,6 +268,8 @@ export default function Library() {
             updateColumnVisibility(prev => ({
                 ...prev,
                 filePath: false,
+                fileExt: false,
+                audioQuality: false,
                 mbRating: false,
                 lastFm: false,
             }));
@@ -156,6 +282,8 @@ export default function Library() {
                 ...prev,
                 genre: false,
                 filePath: false,
+                fileExt: false,
+                audioQuality: false,
                 mbRating: false,
                 lastFm: false,
                 status: true,
@@ -165,6 +293,8 @@ export default function Library() {
             updateColumnVisibility(() => ({
                 genre: true,
                 filePath: true,
+                fileExt: true,
+                audioQuality: true,
                 mbRating: true,
                 lastFm: true,
                 status: true,
@@ -175,6 +305,8 @@ export default function Library() {
                 ...prev,
                 genre: false,
                 filePath: false,
+                fileExt: false,
+                audioQuality: false,
                 mbRating: true,
                 lastFm: true,
                 status: true,
@@ -245,8 +377,26 @@ export default function Library() {
     const sortedSongs = (sortField === 'mbCommunityScore' || sortField === 'lastFmPopularity') && viewMode === 'flat'
         ? songs
         : [...songs].sort((a, b) => {
-            const aVal = a[sortField];
-            const bVal = b[sortField];
+            if (sortField === 'fileExt' || sortField === 'audioQuality') {
+                const aVal = sortField === 'fileExt' ? getSongExtension(a) : (a.bitrateKbps ?? null);
+                const bVal = sortField === 'fileExt' ? getSongExtension(b) : (b.bitrateKbps ?? null);
+                const aNull = aVal === null || aVal === undefined || aVal === '';
+                const bNull = bVal === null || bVal === undefined || bVal === '';
+                if (aNull && bNull) return 0;
+                if (aNull) return 1;
+                if (bNull) return -1;
+                if (typeof aVal === 'number' && typeof bVal === 'number') {
+                    return sortDirection === 'asc' ? aVal - bVal : bVal - aVal;
+                }
+                const aStr = String(aVal).toLowerCase();
+                const bStr = String(bVal).toLowerCase();
+                if (aStr < bStr) return sortDirection === 'asc' ? -1 : 1;
+                if (aStr > bStr) return sortDirection === 'asc' ? 1 : -1;
+                return 0;
+            }
+
+            const aVal = (a as Record<string, any>)[sortField];
+            const bVal = (b as Record<string, any>)[sortField];
             const aNull = aVal === undefined || aVal === null;
             const bNull = bVal === undefined || bVal === null;
             if (aNull && bNull) return 0;
@@ -529,7 +679,7 @@ export default function Library() {
                                             ? 'bg-blue-600/20 text-blue-400 border-blue-500/40 hover:bg-blue-600/30 shadow-sm'
                                             : 'bg-gray-800/80 text-gray-300 border-gray-700/60 hover:bg-gray-700 hover:text-white'
                                     }`}
-                                    title={isNonMetaCollapsed ? '展开扩展列（Path、MB评分、Last.fm）' : '收缩扩展列（一键隐藏非元数据列）'}
+                                    title={isNonMetaCollapsed ? '展开扩展列（Path、后缀、质量、MB评分、Last.fm）' : '收缩扩展列（一键隐藏非元数据列）'}
                                 >
                                     {isNonMetaCollapsed ? (
                                         <>
@@ -604,6 +754,8 @@ export default function Library() {
                                                 {[
                                                     { key: 'genre' as const, label: '音乐流派 (Genre)' },
                                                     { key: 'filePath' as const, label: '文件路径 (Path)' },
+                                                    { key: 'fileExt' as const, label: '文件后缀 (Ext)' },
+                                                    { key: 'audioQuality' as const, label: '音频质量 (Quality)' },
                                                     { key: 'mbRating' as const, label: 'MB 评分 (MusicBrainz)' },
                                                     { key: 'lastFm' as const, label: 'Last.fm 热度' },
                                                     { key: 'status' as const, label: '状态与歌单 (Status)' },
@@ -679,6 +831,8 @@ export default function Library() {
                                     <SortHeader field="album" label="Album" />
                                     {columnVisibility.genre && <SortHeader field="genre" label="Genre" />}
                                     {columnVisibility.filePath && <SortHeader field="filePath" label="Path" className="w-48" />}
+                                    {columnVisibility.fileExt && <SortHeader field="fileExt" label="后缀" className="w-20" />}
+                                    {columnVisibility.audioQuality && <SortHeader field="audioQuality" label="质量" className="w-44" />}
                                     {columnVisibility.mbRating && <SortHeader field="mbCommunityScore" label="MB 评分" className="w-28" />}
                                     {columnVisibility.lastFm && <SortHeader field="lastFmPopularity" label="Last.fm" className="w-28" />}
                                     {columnVisibility.status && <th className="px-4 py-3 w-44">Status</th>}
@@ -689,6 +843,8 @@ export default function Library() {
                                 {sortedSongs.map((song, i) => {
                                     const isSelected = selectedIds.includes(song.id);
                                     const directoryPath = extractDirectoryPath(song.filePath || '');
+                                    const fileExtension = getSongExtension(song);
+                                    const quality = describeAudioQuality(song);
                                     return (
                                         <tr
                                             key={song.id}
@@ -738,6 +894,43 @@ export default function Library() {
                                                     title={`Filter by path: ${directoryPath}`}
                                                 >
                                                     <div className="truncate text-xs font-mono text-gray-500 hover:text-blue-400">{directoryPath}</div>
+                                                </td>
+                                            )}
+                                            {columnVisibility.fileExt && (
+                                                <td className="px-4 py-3 whitespace-nowrap" title={song.filePath || ''}>
+                                                    {fileExtension ? (
+                                                        <span
+                                                            className={`inline-block px-1.5 py-0.5 rounded text-[11px] font-mono uppercase tracking-wide ${
+                                                                isLossless(song.audioCodec, fileExtension)
+                                                                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                                                    : 'bg-gray-800 text-gray-300 border border-gray-700'
+                                                            }`}
+                                                        >
+                                                            {fileExtension}
+                                                        </span>
+                                                    ) : '—'}
+                                                </td>
+                                            )}
+                                            {columnVisibility.audioQuality && (
+                                                <td className="px-4 py-3 text-xs whitespace-nowrap" title={quality.tooltip}>
+                                                    {quality.hasData ? (
+                                                        <div className="flex flex-col gap-0.5">
+                                                            <div className="flex items-center gap-1.5">
+                                                                {quality.codec && <span className="text-gray-200 font-medium">{quality.codec}</span>}
+                                                                {quality.bitrate && <span className="text-gray-400">{quality.bitrate}</span>}
+                                                                {quality.lossless && (
+                                                                    <span className="px-1 py-0.2 rounded bg-emerald-500/15 text-emerald-300 text-[10px] border border-emerald-500/30">
+                                                                        无损
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                            {quality.detail && (
+                                                                <div className="text-[11px] text-gray-500">{quality.detail}</div>
+                                                            )}
+                                                        </div>
+                                                    ) : (
+                                                        <span className="text-gray-600">—</span>
+                                                    )}
                                                 </td>
                                             )}
                                             {columnVisibility.mbRating && (

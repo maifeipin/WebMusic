@@ -208,10 +208,20 @@ public class MediaDuplicateCleanerTests : IDisposable
 
         Assert.Equal(1, result.RemovedCount);
         Assert.True(File.Exists(manifestPath));
-        Assert.Null(await db.MediaFiles.FindAsync(loser.Id));
-        Assert.NotNull(await db.MediaFiles.FindAsync(winner.Id));
+        var updatedLoser = await db.MediaFiles.FindAsync(loser.Id);
+        Assert.NotNull(updatedLoser);
+        Assert.Equal("Deleted", updatedLoser!.FileStatus);
+        Assert.True(updatedLoser.IsDeleted);
+        Assert.NotNull(updatedLoser.DeletedAt);
+        var updatedWinner = await db.MediaFiles.FindAsync(winner.Id);
+        Assert.NotNull(updatedWinner);
+        Assert.Equal("Online", updatedWinner!.FileStatus);
+        Assert.False(updatedWinner.IsDeleted);
+        // Dependants were rebound to winner rather than lost.
         Assert.Equal(0, await db.MediaIdentities.CountAsync(i => i.MediaFileId == loser.Id));
+        Assert.Equal(1, await db.MediaIdentities.CountAsync(i => i.MediaFileId == winner.Id && i.RecordingId == "rec1"));
         Assert.Equal(0, await db.MediaIdentityScanStates.CountAsync(s => s.MediaFileId == loser.Id));
+        Assert.Equal(1, await db.MediaIdentityScanStates.CountAsync(s => s.MediaFileId == winner.Id));
         var manifest = await File.ReadAllTextAsync(manifestPath);
         Assert.Contains("\"KeptId\": 2", manifest);
         Assert.Contains("/music/1.mp3", manifest);
@@ -242,8 +252,12 @@ public class MediaDuplicateCleanerTests : IDisposable
         Assert.Equal(1, result.PhysicalFilesDeleted);
         Assert.Equal(0, result.PhysicalFilesFailed);
         // Only the loser's physical file was deleted; the winner survives.
+        // Loser DB row is status-tracked as FileStatus = "Deleted" (never hard-deleted).
         Assert.Equal(new List<string> { loser.FilePath }, deletedPaths);
-        Assert.Null(await db.MediaFiles.FindAsync(loser.Id));
+        var loserRow = await db.MediaFiles.FindAsync(loser.Id);
+        Assert.NotNull(loserRow);
+        Assert.Equal("Deleted", loserRow!.FileStatus);
+        Assert.True(loserRow.IsDeleted);
         Assert.NotNull(await db.MediaFiles.FindAsync(winner.Id));
     }
 
@@ -506,11 +520,128 @@ public class MediaDuplicateCleanerTests : IDisposable
         Assert.Equal(1, result.RemovedCount);
         Assert.Equal(0, result.PhysicalFilesDeleted); // soft-delete only
         Assert.False(called);
-        Assert.Null(await db.MediaFiles.FindAsync(spam.Id));
+        var spamRow = await db.MediaFiles.FindAsync(spam.Id);
+        Assert.NotNull(spamRow);
+        Assert.Equal("Deleted", spamRow!.FileStatus);
+        Assert.True(spamRow.IsDeleted);
         Assert.NotNull(await db.MediaFiles.FindAsync(winner.Id));
         // Rollback manifest must point at the winner so a rollback can re-insert.
         var manifestJson = await File.ReadAllTextAsync(rbPath);
         Assert.Contains($"\"KeptId\": {winner.Id}", manifestJson);
+    }
+
+    [Fact]
+    public async Task Apply_UnderRestrictFkAndMediaItemModel_RebindsAssetsAndPreservesBusinessData()
+    {
+        var db = CreateInMemoryDbContext("dedupe_restrict_" + Guid.NewGuid().ToString("N"));
+
+        var mediaItem = new MediaItem
+        {
+            Id = 500,
+            MediaType = "Audio",
+            ContentKind = "Music",
+            CanonicalTitle = "Restricted Song",
+            NormalizedTitle = "restricted song"
+        };
+        db.MediaItems.Add(mediaItem);
+
+        var loser = NewMedia(10, "Restricted Song", "Artist", "Album", 200, 3_200_000, "hash_restrict");
+        loser.ContentHash = "sha256-same-bytes";
+        loser.MediaItemId = mediaItem.Id;
+
+        var winner = NewMedia(11, "Restricted Song", "Artist", "Album", 200, 8_000_000, "hash_restrict");
+        winner.ContentHash = "sha256-same-bytes";
+        winner.MediaItemId = mediaItem.Id;
+
+        db.MediaFiles.AddRange(loser, winner);
+        await db.SaveChangesAsync();
+
+        // Attach external reference + signal, tag, lyric, and identity to the loser.
+        var extRef = new MediaExternalReference
+        {
+            MediaFileId = loser.Id,
+            MediaItemId = mediaItem.Id,
+            Provider = "MusicBrainz",
+            SubjectType = "Recording",
+            ExternalId = "mb-rec-500"
+        };
+        db.MediaExternalReferences.Add(extRef);
+        await db.SaveChangesAsync();
+
+        db.MediaExternalSignals.Add(new MediaExternalSignal
+        {
+            MediaExternalReferenceId = extRef.Id,
+            SignalKey = "CommunityScore",
+            RawValue = 4.8,
+            NormalizedScore = 0.96
+        });
+        db.MediaTags.Add(new MediaTag
+        {
+            MediaFileId = loser.Id,
+            Namespace = "genre",
+            Key = "rock",
+            Value = "Rock"
+        });
+        db.Lyrics.Add(new Lyric
+        {
+            MediaFileId = loser.Id,
+            Content = "[00:01.00]Hello world"
+        });
+        db.MediaIdentities.Add(new MediaIdentity
+        {
+            MediaFileId = loser.Id,
+            Provider = "MusicBrainzLocal",
+            RecordingId = "mb-rec-500",
+            MatchMethod = "exact",
+            Status = "approved"
+        });
+        await db.SaveChangesAsync();
+
+        var report = await MediaDuplicateCleaner.RunDryRunAsync(db, "byte-hash");
+        Assert.Equal(1, report.RemoveCount);
+        Assert.Equal(winner.Id, report.Groups[0].KeptId);
+
+        var reportPath = Path.Combine(_tempDir, "dedupe_restrict.json");
+        var sha = await MediaDuplicateCleaner.SaveReportWithSha256Async(report, reportPath);
+        var manifestPath = Path.Combine(_tempDir, "dedupe_restrict_rb.json");
+
+        var result = await MediaDuplicateCleaner.ApplyAsync(
+            db, reportPath, sha, 1, manifestPath, _ => true, _ => true);
+
+        Assert.Equal(1, result.RemovedCount);
+        Assert.Equal(1, result.PhysicalFilesDeleted);
+
+        // Loser is status-tracked Deleted, NOT hard-deleted (no RESTRICT FK violation).
+        var loserAfter = await db.MediaFiles.FindAsync(loser.Id);
+        Assert.NotNull(loserAfter);
+        Assert.Equal("Deleted", loserAfter!.FileStatus);
+        Assert.True(loserAfter.IsDeleted);
+        Assert.Equal(mediaItem.Id, loserAfter.MediaItemId);
+
+        // MediaItem and all external/user assets survive and are rebound to winner + kept MediaItemId.
+        Assert.NotNull(await db.MediaItems.FindAsync(mediaItem.Id));
+
+        var refAfter = await db.MediaExternalReferences.Include(r => r.Signals).SingleAsync();
+        Assert.Equal(winner.Id, refAfter.MediaFileId);
+        Assert.Equal(mediaItem.Id, refAfter.MediaItemId);
+        Assert.Single(refAfter.Signals);
+
+        var tagAfter = await db.MediaTags.SingleAsync();
+        Assert.Equal(winner.Id, tagAfter.MediaFileId);
+        Assert.Equal(mediaItem.Id, tagAfter.MediaItemId);
+
+        var lyricAfter = await db.Lyrics.SingleAsync();
+        Assert.Equal(winner.Id, lyricAfter.MediaFileId);
+        Assert.Equal(mediaItem.Id, lyricAfter.MediaItemId);
+
+        var identityAfter = await db.MediaIdentities.SingleAsync();
+        Assert.Equal(winner.Id, identityAfter.MediaFileId);
+        Assert.Equal(mediaItem.Id, identityAfter.MediaItemId);
+
+        // Subsequent dry-run excludes the status-Deleted loser.
+        var rerun = await MediaDuplicateCleaner.RunDryRunAsync(db, "byte-hash");
+        Assert.Equal(0, rerun.TotalGroups);
+        Assert.Equal(0, rerun.RemoveCount);
     }
 
     [Fact]
@@ -532,6 +663,65 @@ public class MediaDuplicateCleanerTests : IDisposable
             MediaDuplicateCleaner.ApplyAsync(db, reportPath, "deadbeef", 1, Path.Combine(_tempDir, "rb.json")));
         Assert.Contains("SHA-256 verification failed", ex.Message);
         Assert.NotNull(await db.MediaFiles.FindAsync(spam.Id)); // nothing removed
+    }
+
+    [Fact]
+    public async Task Apply_UnderRestrictFk_PropagatesMediaItemIdToWinnerUserAssetsAndHandlesKeyCollisions()
+    {
+        var db = CreateInMemoryDbContext("dedupe_restrict_collide_" + Guid.NewGuid().ToString("N"));
+
+        var mediaItem = new MediaItem
+        {
+            Id = 600,
+            MediaType = "Audio",
+            ContentKind = "Music",
+            CanonicalTitle = "Colliding Assets Song",
+            NormalizedTitle = "colliding assets song"
+        };
+        db.MediaItems.Add(mediaItem);
+        db.Playlists.Add(new Playlist { Id = 1, Name = "P1", UserId = 1 });
+
+        var loser = NewMedia(20, "Colliding Assets Song", "Artist", "Album", 200, 3_200_000, "hash_collide");
+        loser.MediaItemId = mediaItem.Id;
+        var winner = NewMedia(21, "Colliding Assets Song", "Artist", "Album", 200, 8_000_000, "hash_collide");
+        winner.MediaItemId = null; // must inherit loser's MediaItemId
+
+        db.MediaFiles.AddRange(loser, winner);
+        await db.SaveChangesAsync();
+
+        // Winner has user assets lacking MediaItemId + colliding tag/identity/reference/scanState
+        db.Favorites.Add(new Favorite { UserId = 1, MediaFileId = winner.Id, MediaItemId = null });
+        db.PlaylistSongs.Add(new PlaylistSong { PlaylistId = 1, MediaFileId = winner.Id, MediaItemId = null });
+        db.PlayHistories.Add(new PlayHistory { UserId = 1, MediaFileId = winner.Id, MediaItemId = null, PlayedAt = DateTime.UtcNow });
+        db.MediaTags.AddRange(
+            new MediaTag { MediaFileId = winner.Id, Namespace = "genre", Key = "pop", Value = "Pop" },
+            new MediaTag { MediaFileId = loser.Id, Namespace = "genre", Key = "pop", Value = "Pop" });
+        db.MediaIdentities.AddRange(
+            new MediaIdentity { MediaFileId = winner.Id, Provider = "MusicBrainzLocal", RecordingId = "r1", Status = "approved" },
+            new MediaIdentity { MediaFileId = loser.Id, Provider = "MusicBrainzLocal", RecordingId = "r1", Status = "approved" });
+        db.MediaIdentityScanStates.AddRange(
+            new MediaIdentityScanState { MediaFileId = winner.Id, Outcome = "Matched" },
+            new MediaIdentityScanState { MediaFileId = loser.Id, Outcome = "Matched" });
+        await db.SaveChangesAsync();
+
+        var report = await MediaDuplicateCleaner.RunDryRunAsync(db, "byte-hash");
+        Assert.Equal(1, report.RemoveCount);
+        Assert.Equal(winner.Id, report.Groups[0].KeptId);
+
+        var reportPath = Path.Combine(_tempDir, "dedupe_collide.json");
+        var sha = await MediaDuplicateCleaner.SaveReportWithSha256Async(report, reportPath);
+
+        var result = await MediaDuplicateCleaner.ApplyAsync(
+            db, reportPath, sha, 1, Path.Combine(_tempDir, "rb_collide.json"));
+
+        Assert.Equal(1, result.RemovedCount);
+
+        var winnerAfter = await db.MediaFiles.FindAsync(winner.Id);
+        Assert.Equal(mediaItem.Id, winnerAfter!.MediaItemId);
+
+        Assert.Equal(mediaItem.Id, (await db.Favorites.SingleAsync()).MediaItemId);
+        Assert.Equal(mediaItem.Id, (await db.PlaylistSongs.SingleAsync()).MediaItemId);
+        Assert.Equal(mediaItem.Id, (await db.PlayHistories.SingleAsync()).MediaItemId);
     }
 }
 
