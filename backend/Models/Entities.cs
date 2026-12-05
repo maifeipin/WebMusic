@@ -106,6 +106,12 @@ public class MediaFile
     public int? BitDepth { get; set; }
     public int? Channels { get; set; }
 
+    /// <summary>
+    /// Last time audio stream properties were probed for this row. Null means "never probed",
+    /// which is what the audio metadata backfill uses to avoid re-probing files forever.
+    /// </summary>
+    public DateTime? AudioMetadataCheckedAt { get; set; }
+
     [MaxLength(32)]
     public string? VideoCodec { get; set; }
 

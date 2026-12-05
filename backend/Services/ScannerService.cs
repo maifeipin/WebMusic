@@ -222,6 +222,16 @@ public class ScannerService
                 MediaItemId = linkedItem.Id,
                 MediaType = MediaFileFilter.GetMediaType(path),
                 Container = Path.GetExtension(path).TrimStart('.').ToLowerInvariant(),
+                // Same ContentHash + SizeBytes means the same audio stream: reuse the probed
+                // properties instead of re-reading the replica over SMB.
+                AudioCodec = matchedFile.AudioCodec,
+                BitrateKbps = matchedFile.BitrateKbps,
+                SampleRateHz = matchedFile.SampleRateHz,
+                BitDepth = matchedFile.BitDepth,
+                Channels = matchedFile.Channels,
+                Width = matchedFile.Width,
+                Height = matchedFile.Height,
+                AudioMetadataCheckedAt = matchedFile.AudioMetadataCheckedAt ?? now,
                 FileStatus = "Online",
                 LastSeenAt = now,
                 AddedAt = now
@@ -245,6 +255,8 @@ public class ScannerService
         int? channels = null;
         int? width = null;
         int? height = null;
+        string? audioCodec = null;
+        int? bitDepth = null;
 
         try
         {
@@ -268,6 +280,10 @@ public class ScannerService
                 if (tfile.Properties.AudioChannels > 0) channels = tfile.Properties.AudioChannels;
                 if (tfile.Properties.VideoWidth > 0) width = tfile.Properties.VideoWidth;
                 if (tfile.Properties.VideoHeight > 0) height = tfile.Properties.VideoHeight;
+
+                var audio = AudioStreamProbe.Read(tfile.Properties);
+                audioCodec = audio?.Codec;
+                bitDepth = audio?.BitDepth;
             }
         }
         catch (Exception ex)
@@ -384,6 +400,9 @@ public class ScannerService
             BitrateKbps = bitrateKbps,
             SampleRateHz = sampleRateHz,
             Channels = channels,
+            AudioCodec = audioCodec,
+            BitDepth = bitDepth,
+            AudioMetadataCheckedAt = now,
             Width = width,
             Height = height,
             FileStatus = "Online",
@@ -399,6 +418,80 @@ public class ScannerService
         await _context.SaveChangesAsync();
 
         return true;
+    }
+
+    /// <summary>
+    /// Re-probes audio stream properties (codec / bitrate / sample rate / bit depth / channels) for
+    /// already indexed rows that were never probed. Each row is probed at most once:
+    /// <see cref="MediaFile.AudioMetadataCheckedAt"/> is stamped even when probing fails, so a
+    /// broken or unreadable file cannot make the backfill loop forever.
+    /// </summary>
+    public async Task<AudioMetadataBackfillResult> BackfillAudioMetadataAsync(int sourceId, int maxFiles = 500, CancellationToken ct = default)
+    {
+        var source = await _context.ScanSources
+            .Include(s => s.StorageCredential)
+            .FirstOrDefaultAsync(s => s.Id == sourceId, ct);
+
+        if (source == null) return new AudioMetadataBackfillResult(0, 0, 0);
+
+        var pending = await _context.MediaFiles
+            .Where(m => m.ScanSourceId == sourceId && !m.IsDeleted && m.AudioMetadataCheckedAt == null)
+            .OrderBy(m => m.Id)
+            .Take(maxFiles)
+            .ToListAsync(ct);
+
+        int probed = 0;
+        int updated = 0;
+
+        foreach (var media in pending)
+        {
+            if (ct.IsCancellationRequested) break;
+
+            try
+            {
+                using var stream = _smbService.OpenFile(source, media.FilePath);
+                if (stream != null)
+                {
+                    if (stream.CanSeek) stream.Seek(0, SeekOrigin.Begin);
+                    var fileAbstraction = new StreamFileAbstraction(media.FilePath, stream);
+                    using var tfile = TagLib.File.Create(fileAbstraction);
+                    var audio = tfile.Properties != null ? AudioStreamProbe.Read(tfile.Properties) : null;
+                    if (audio != null)
+                    {
+                        media.AudioCodec = audio.Codec;
+                        if (audio.BitrateKbps.HasValue) media.BitrateKbps = audio.BitrateKbps;
+                        if (audio.SampleRateHz.HasValue) media.SampleRateHz = audio.SampleRateHz;
+                        if (audio.BitDepth.HasValue) media.BitDepth = audio.BitDepth;
+                        if (audio.Channels.HasValue) media.Channels = audio.Channels;
+                        updated++;
+                    }
+                }
+                else
+                {
+                    _logger.LogWarning("Audio metadata backfill could not open {Path}.", media.FilePath);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Audio metadata backfill failed for {Path}.", media.FilePath);
+            }
+
+            media.AudioMetadataCheckedAt = DateTime.UtcNow;
+            probed++;
+            _scanState.UpdateProgress(probed);
+
+            if (probed % 20 == 0)
+            {
+                try { await _context.SaveChangesAsync(ct); }
+                catch (Exception dbEx) { _logger.LogError(dbEx, "Audio metadata backfill batch save failed."); }
+            }
+        }
+
+        try { await _context.SaveChangesAsync(ct); }
+        catch (Exception dbEx) { _logger.LogError(dbEx, "Audio metadata backfill final save failed."); }
+
+        _logger.LogInformation("Audio metadata backfill for source {SourceId}: probed {Probed}, updated {Updated}.", sourceId, probed, updated);
+        return new AudioMetadataBackfillResult(pending.Count, probed, updated);
     }
 
     // Overload for single file save (called by Controller)
@@ -711,3 +804,57 @@ public class ScannerService
         return false;
     }
 }
+
+/// <summary>
+/// Audio stream properties probed from a container via TagLib. Every member is optional:
+/// containers may expose no audio stream at all, or only a subset of the properties.
+/// </summary>
+public sealed record AudioStreamProbe(
+    string? Codec,
+    int? BitrateKbps,
+    int? SampleRateHz,
+    int? BitDepth,
+    int? Channels)
+{
+    /// <summary>Matches MediaFile.AudioCodec's MaxLength(32) constraint.</summary>
+    public const int MaxCodecLength = 32;
+
+    public static AudioStreamProbe? Read(TagLib.Properties properties)
+    {
+        if (properties == null) return null;
+
+        string? codec = null;
+        try
+        {
+            var codecs = properties.Codecs;
+            if (codecs != null)
+            {
+                var audioCodec = codecs.FirstOrDefault(c => c is TagLib.IAudioCodec) ?? codecs.FirstOrDefault();
+                codec = audioCodec?.Description;
+            }
+        }
+        catch
+        {
+            // Some containers throw while enumerating codecs; treat the codec as unknown.
+        }
+
+        if (string.IsNullOrWhiteSpace(codec)) codec = null;
+        if (codec != null && codec.Length > MaxCodecLength) codec = codec[..MaxCodecLength];
+
+        static int? Positive(int value) => value > 0 ? value : null;
+
+        var probe = new AudioStreamProbe(
+            codec,
+            Positive(properties.AudioBitrate),
+            Positive(properties.AudioSampleRate),
+            Positive(properties.BitsPerSample),
+            Positive(properties.AudioChannels));
+
+        var hasAny = probe.Codec != null || probe.BitrateKbps != null || probe.SampleRateHz != null
+            || probe.BitDepth != null || probe.Channels != null;
+
+        return hasAny ? probe : null;
+    }
+}
+
+public sealed record AudioMetadataBackfillResult(int Selected, int Probed, int Updated);

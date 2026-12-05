@@ -427,6 +427,7 @@ public class MediaController : ControllerBase
             .Select(m => new { 
                 m.Id, m.MediaItemId, m.Title, m.Artist, m.Album, m.Genre, m.Duration.TotalSeconds, m.Year, m.FilePath, m.CoverArt,
                 m.SizeBytes, m.FileHash,
+                m.Container, m.AudioCodec, m.BitrateKbps, m.SampleRateHz, m.BitDepth, m.Channels, m.AudioMetadataCheckedAt,
                 m.IsDeleted, m.DeletedAt,
                 isFavorite = _context.Favorites.Any(f => f.UserId == userId && ((m.MediaItemId != null && f.MediaItemId == m.MediaItemId) || f.MediaFileId == m.Id)),
                 mbCommunityScore = _context.MediaExternalSignals
@@ -465,6 +466,7 @@ public class MediaController : ControllerBase
         var resultFiles = files.Select(m => new { 
             m.Id, m.Title, m.Artist, m.Album, m.Genre, duration = m.TotalSeconds, totalSeconds = m.TotalSeconds, m.Year, m.FilePath, m.CoverArt,
             m.SizeBytes, m.FileHash,
+            m.Container, m.AudioCodec, m.BitrateKbps, m.SampleRateHz, m.BitDepth, m.Channels, m.AudioMetadataCheckedAt,
             m.IsDeleted, m.DeletedAt,
             m.isFavorite,
             playlists = playlistLinks

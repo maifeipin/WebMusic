@@ -41,6 +41,7 @@ export const getSources = () => api.get('/scan/sources');
 export const addSource = (data: any, force = false) => api.post(`/scan/sources?force=${force}`, data);
 export const deleteSource = (id: number) => api.delete(`/scan/sources/${id}`);
 export const startScan = (id: number) => api.post(`/scan/start/${id}`);
+export const backfillAudioMetadata = (id: number, maxFiles = 500) => api.post(`/scan/backfill-audio-metadata/${id}?maxFiles=${maxFiles}`);
 export const getScanStatus = () => api.get('/scan/status');
 
 export const getCredentials = () => api.get('/credentials');

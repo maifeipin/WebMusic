@@ -691,6 +691,9 @@ namespace WebMusic.Backend.Migrations
                     b.Property<string>("AudioFingerprint")
                         .HasColumnType("text");
 
+                    b.Property<DateTime?>("AudioMetadataCheckedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<int?>("BitDepth")
                         .HasColumnType("integer");
 
