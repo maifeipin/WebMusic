@@ -586,6 +586,75 @@ public class StorageReadRouterTests
         Assert.Equal("from-smb.flac", smbItems[0].Name);
     }
 
+    [Fact]
+    public void GlobalListContents_AllowsSameNamedSubdirInsideBaseDir_AndBlocksIntermediateSymlinkEscape()
+    {
+        using var mountRoot = new TempDir();
+        using var outsideDir = new TempDir();
+
+        // Create a legitimate subfolder named "media" INSIDE baseDir "media" -> DataSync/media/media/nested.flac
+        var nestedMediaDir = Path.Combine(mountRoot.Path, "media", "media");
+        Directory.CreateDirectory(nestedMediaDir);
+        File.WriteAllBytes(Path.Combine(nestedMediaDir, "nested.flac"), BuildValidFlacBytes());
+
+        // Also create a sibling outside the authorized baseDir ("private" inside mountRoot but outside media/)
+        var siblingPrivate = Path.Combine(mountRoot.Path, "private", "sub");
+        Directory.CreateDirectory(siblingPrivate);
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path) }
+        };
+
+        string? capturedSmbBrowsePath = null;
+        var fakeSmb = new FakeSmbService
+        {
+            OnListContents = (_, path) =>
+            {
+                capturedSmbBrowsePath = path;
+                return new List<BrowsableItem>();
+            }
+        };
+
+        var source = CreateSource22();
+
+        // 1. Local mount: browsing relativePath="media" must open media/media (NOT deduplicate back to media/)
+        var localRouter = new StorageReadRouter(options, new TrackingMountProbe(mountRoot.Path), NullLogger<StorageReadRouter>.Instance);
+        var nestedItems = localRouter.ListContents(source, "media", fakeSmb, out var localBackend);
+        Assert.Equal(StorageReadBackend.Local, localBackend);
+        Assert.Single(nestedItems);
+        Assert.Equal("nested.flac", nestedItems[0].Name);
+
+        // 2. SMB fallback: browsing relativePath="media" must pass "DataSync/media/media" (NOT "DataSync/media")
+        var smbOptions = new StorageReadOptions { Mode = StorageReadMode.Smb };
+        var smbRouter = new StorageReadRouter(smbOptions, new SystemMountProbe(smbOptions), NullLogger<StorageReadRouter>.Instance);
+        smbRouter.ListContents(source, "media", fakeSmb, out var smbBackend);
+        Assert.Equal(StorageReadBackend.Smb, smbBackend);
+        Assert.Equal("DataSync/media/media", capturedSmbBrowsePath);
+
+        // 3. Intermediate symlink escape check: link inside media/ pointing to ../private or outsideDir
+        //    must be rejected even when the final segment ("sub") is a normal directory!
+        var authorizedSourceRoot = Path.Combine(mountRoot.Path, "media");
+        var escapedToSibling = StorageReadRouter.ResolveDirectoryWalkingSegments(
+            authorizedSourceRoot,
+            "escape_link/sub",
+            authorizedSourceRoot,
+            resolveLinkTargetOverride: p => p.EndsWith("escape_link", StringComparison.OrdinalIgnoreCase)
+                ? Path.Combine(mountRoot.Path, "private")
+                : null);
+        Assert.Null(escapedToSibling);
+
+        var escapedOutside = StorageReadRouter.ResolveDirectoryWalkingSegments(
+            authorizedSourceRoot,
+            "escape_link/sub",
+            authorizedSourceRoot,
+            resolveLinkTargetOverride: p => p.EndsWith("escape_link", StringComparison.OrdinalIgnoreCase)
+                ? outsideDir.Path
+                : null);
+        Assert.Null(escapedOutside);
+    }
+
     // ---------------- Unified reconnect backoff ----------------
 
     [Fact]
