@@ -91,7 +91,7 @@ data class MediaFileDto(
             codecLower.contains("aac") || ext in setOf("m4a", "aac") -> "AAC"
             codecLower.contains("mp3") || codecLower.contains("mpeg") || ext == "mp3" -> "MP3"
             ext.isNotEmpty() -> ext.uppercase()
-            audioCodec?.isNotBlank() == true -> audioCodec.uppercase().take(6)
+            codecLower.isNotBlank() -> codecLower.uppercase().take(6)
             else -> return null
         }
 
