@@ -331,6 +331,10 @@ public sealed class AudioBackfillService
             reason = ex.Status.ToString();
             return ClassifyStatus(ex.Status);
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             // TagLib catches whatever the underlying stream throws and rethrows its own exception
@@ -588,8 +592,7 @@ public sealed class AudioBackfillService
         var snapshot = _run.Snapshot();
         var elapsed = snapshot.ElapsedSec;
         var rate = elapsed > 0 ? Counters.Processed / elapsed : 0;
-        var remaining = Math.Max(0, snapshot.PendingTotal - Counters.Processed);
-        var eta = rate > 0 ? remaining / rate : 0;
+        var eta = rate > 0 ? snapshot.Remaining / rate : 0;
 
         _logger.LogInformation(
             "Audio backfill progress source={SourceId} processed={Processed} ok={Ok} noAudio={NoAudio} " +

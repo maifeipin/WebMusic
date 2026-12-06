@@ -140,13 +140,14 @@ public sealed class SmbSessionStream : Stream
 
     public override long Seek(long offset, SeekOrigin origin)
     {
-        _position = origin switch
+        var next = origin switch
         {
             SeekOrigin.Begin => offset,
             SeekOrigin.Current => _position + offset,
             SeekOrigin.End => _length + offset,
             _ => throw new ArgumentOutOfRangeException(nameof(origin))
         };
+        _position = Math.Max(0, next);
         return _position;
     }
 

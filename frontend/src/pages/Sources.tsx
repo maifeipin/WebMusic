@@ -194,7 +194,7 @@ export default function Sources() {
 
     // Dedicated Polling Effect
     useEffect(() => {
-        const interval = setInterval(async () => {
+        const pollStatus = async () => {
             try {
                 const res = await getScanStatus();
                 setScanStatus(res.data);
@@ -215,7 +215,10 @@ export default function Sources() {
             } catch (e) {
                 console.error("Backfill poll failed", e);
             }
-        }, 2000);
+        };
+
+        pollStatus();
+        const interval = setInterval(pollStatus, 2000);
         return () => clearInterval(interval);
     }, []);
 

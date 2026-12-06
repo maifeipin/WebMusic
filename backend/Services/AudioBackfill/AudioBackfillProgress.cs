@@ -194,7 +194,8 @@ public sealed class AudioBackfillRun
         {
             var elapsed = _watch.Elapsed.TotalSeconds;
             var rate = elapsed > 0 ? Counters.Processed / elapsed : 0;
-            var remaining = Math.Max(0, _pendingTotal - Counters.Processed);
+            var accounted = Counters.Processed + Counters.SkippedDead + Counters.Filtered;
+            var remaining = Math.Max(0, _pendingTotal - accounted);
 
             return new AudioBackfillProgress
             {
