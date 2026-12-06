@@ -161,8 +161,14 @@ public sealed class SmbSessionStream : Stream
             _disposed = true;
             if (_handle != null)
             {
-                try { _store.CloseFile(_handle); }
-                catch { /* session teardown cleans up whatever is left */ }
+                // When an SMB RPC already failed (especially STATUS_IO_TIMEOUT), issuing CloseFile on
+                // the same stalled session triggers a second full timeout wait. Skip CloseFile and let
+                // the caller's session reconnect/teardown release server-side handles.
+                if (LastError == null)
+                {
+                    try { _store.CloseFile(_handle); }
+                    catch { /* session teardown cleans up whatever is left */ }
+                }
                 _handle = null;
             }
         }

@@ -301,9 +301,16 @@ public sealed class AudioBackfillService
             stream = new SmbSessionStream(_store, media.FilePath.Replace('/', '\\'));
             if (stream.CanSeek) stream.Seek(0, SeekOrigin.Begin);
 
-            var abstraction = new StreamFileAbstraction(media.FilePath, stream);
-            using var tfile = TagLib.File.Create(abstraction);
-            var audio = tfile.Properties != null ? AudioStreamProbe.Read(tfile.Properties) : null;
+            AudioStreamProbe? audio = null;
+            if (!AudioHeaderFastProbe.TryRead(stream, media.FilePath, out audio))
+            {
+                if (stream.CanSeek) stream.Seek(0, SeekOrigin.Begin);
+                // Buffer TagLib's many tiny 4B/18B reads into 64 KB SMB2 RPCs.
+                using var buffered = new BufferedStream(stream, 65536);
+                var abstraction = new StreamFileAbstraction(media.FilePath, buffered);
+                using var tfile = TagLib.File.Create(abstraction);
+                audio = tfile.Properties != null ? AudioStreamProbe.Read(tfile.Properties) : null;
+            }
 
             if (audio != null)
             {
@@ -486,7 +493,9 @@ public sealed class AudioBackfillService
     {
         Disconnect();
 
-        var delays = new[] { 0, 2000, 5000, 10000 };
+        var delays = why == "session suspect"
+            ? new[] { 1000, 3000, 5000, 10000 }
+            : new[] { 0, 2000, 5000, 10000 };
         for (var attempt = 0; attempt < delays.Length; attempt++)
         {
             if (delays[attempt] > 0)

@@ -20,6 +20,9 @@ public interface ISmbService
 
 public class SmbService : ISmbService
 {
+    public const string ResponseTimeoutEnvVar = "SMB_RESPONSE_TIMEOUT_MS";
+    public const int DefaultResponseTimeoutMs = 15_000;
+
     private readonly ILogger<SmbService> _logger;
 
     public SmbService(ILogger<SmbService> logger)
@@ -27,9 +30,19 @@ public class SmbService : ISmbService
         _logger = logger;
     }
 
+    internal static int ResolveResponseTimeoutMs()
+    {
+        var raw = Environment.GetEnvironmentVariable(ResponseTimeoutEnvVar);
+        if (int.TryParse(raw, out var parsed) && parsed > 0)
+        {
+            return Math.Clamp(parsed, 5_000, 60_000);
+        }
+        return DefaultResponseTimeoutMs;
+    }
+
     public bool TestCredentials(StorageCredential credential)
     {
-        var client = new SMB2Client();
+        var client = new SMB2Client(Math.Min(10_000, ResolveResponseTimeoutMs()));
         try
         {
             if (string.IsNullOrEmpty(credential.Host)) return false;
@@ -89,7 +102,7 @@ public class SmbService : ISmbService
 
     public bool Connect(StorageCredential? credential, string shareName, out ISMBClient client, out SMB2FileStore fileStore)
     {
-        client = new SMB2Client();
+        client = new SMB2Client(ResolveResponseTimeoutMs());
         fileStore = null!;
 
         try
@@ -164,7 +177,7 @@ public class SmbService : ISmbService
     public List<string> ListShares(StorageCredential credential)
     {
         var shares = new List<string>();
-        var client = new SMB2Client();
+        var client = new SMB2Client(ResolveResponseTimeoutMs());
         try 
         {
             string host = credential.Host;
@@ -631,8 +644,11 @@ public class SmbFileStream : Stream
          // Error says: cannot convert from 'ulong' to 'long'.
          // So signature expects LONG.
          var status = _store.ReadFile(out byte[] data, _handle, (long)_position, (int)count);
-         if (status != NTStatus.STATUS_SUCCESS && status != NTStatus.STATUS_END_OF_FILE) 
+         if (status != NTStatus.STATUS_SUCCESS && status != NTStatus.STATUS_END_OF_FILE)
+         {
+             if (status == NTStatus.STATUS_IO_TIMEOUT) _sessionTimedOut = true;
              throw new IOException("SMB Read failed: " + status);
+         }
              
          if (data == null || data.Length == 0) return 0;
          
@@ -672,14 +688,19 @@ public class SmbFileStream : Stream
         _position += written;
     }
 
+    private bool _sessionTimedOut;
+
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
         if (_handle != null)
         {
-            _store.CloseFile(_handle);
+            if (!_sessionTimedOut)
+            {
+                try { _store.CloseFile(_handle); } catch { /* session teardown follows */ }
+            }
             _handle = null;
         }
-        _client.Disconnect();
+        try { _client.Disconnect(); } catch { /* ignore teardown errors */ }
     }
 }
