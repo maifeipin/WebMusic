@@ -341,6 +341,20 @@ public sealed class StorageReadRouter : IStorageReadRouter
                     throw new LocalMountReadException("local mount mapping missing in session", invalidateMount: true);
                 }
 
+                // Re-check mount health via the TTL-cached probe before opening each local file so
+                // a mid-run CIFS unmount cannot silently read an underlying local file of the same name.
+                var liveProbe = _mountProbe.CheckMount(
+                    _mapping.MountRoot,
+                    _mapping.ExpectedHost,
+                    _mapping.ExpectedShare);
+                if (!liveProbe.IsAvailable || string.IsNullOrEmpty(liveProbe.CanonicalMountRoot))
+                {
+                    throw new LocalMountReadException(
+                        $"mount became unavailable during session ({liveProbe.Reason ?? "unknown"})",
+                        invalidateMount: true);
+                }
+                var activeCanonicalRoot = liveProbe.CanonicalMountRoot;
+
                 // Enforce StorageEndpointId binding:
                 // - If mapping is bound ONLY by StorageEndpointId (no ScanSourceId), require media to carry that exact StorageEndpointId.
                 // - If mapping has StorageEndpointId and media also has StorageEndpointId, require them to match.
@@ -360,7 +374,7 @@ public sealed class StorageReadRouter : IStorageReadRouter
                     }
                 }
 
-                var resolution = StoragePathMapper.ResolveLocalPath(_source, media, _mapping, _canonicalMountRoot);
+                var resolution = StoragePathMapper.ResolveLocalPath(_source, media, _mapping, activeCanonicalRoot);
                 if (!resolution.Success || string.IsNullOrEmpty(resolution.LocalFullPath))
                 {
                     throw new LocalMountReadException(

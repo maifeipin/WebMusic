@@ -87,6 +87,7 @@ public sealed class AudioBackfillService
     private IStorageReadSession? _session;
     private int _sinceReconnect;
     private int _sinceSave;
+    private bool _fallbackConnectFailed;
 
     private readonly Queue<bool> _window = new();
     private int _consecutiveTransient;
@@ -239,6 +240,14 @@ public sealed class AudioBackfillService
                 }
 
                 var outcome = ProcessWithRetry(media, out var reason);
+                if (_fallbackConnectFailed)
+                {
+                    if (!await FlushAsync()) return Abort("save failed", ExitFatal);
+                    _run.Finish("failed", "SMB connect failed", ExitConnectFailed);
+                    LogSummary("aborted: SMB connect failed");
+                    return ExitConnectFailed;
+                }
+
                 ApplyOutcome(media, outcome, reason);
 
                 Counters.Processed++;
@@ -306,7 +315,7 @@ public sealed class AudioBackfillService
     private Outcome ProcessWithRetry(MediaFile media, out string reason)
     {
         var outcome = ProcessOne(media, out reason);
-        if (outcome != Outcome.Transient || !_opt.RetryInRun) return outcome;
+        if (_fallbackConnectFailed || outcome != Outcome.Transient || !_opt.RetryInRun) return outcome;
 
         _logger.LogDebug("id={Id} retrying once in-run after: {Reason}", media.Id, reason);
         var isSessionFailure = _session != null && _session.IsSmbSessionSuspect;
@@ -356,6 +365,7 @@ public sealed class AudioBackfillService
 
             if (!_session.FallbackToSmb(fallbackReason, invalidateMount))
             {
+                _fallbackConnectFailed = true;
                 _run.SetBackend(_session.ActiveBackend, _session.FallbackReason);
                 SyncReconnects();
                 reason = $"local fallback SMB connect failed ({fallbackReason})";

@@ -757,6 +757,113 @@ public class StorageReadRouterTests
         }
     }
 
+    // ---------------- Final review regressions: fallback connect abort & mid-run unmount re-check ----------------
+
+    [Fact]
+    public async Task FallbackToSmb_ConnectExhausted_AbortsWithExitConnectFailed_WithoutProcessingNextFile()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path);
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path, storageEndpointId: 7) }
+        };
+
+        var fakeSmb = new FakeSmbService { OnConnect = () => false }; // SMB fallback connect always fails
+        var traces = new List<AudioBackfillFileTrace>();
+        var router = new StorageReadRouter(
+            options,
+            new TrackingMountProbe(mountRoot.Path),
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (_, _) => { },
+            localStreamFactory: _ => throw new IOException("simulated CIFS transport error"));
+
+        using var env = CreateSqliteTestEnv(withEndpointRecord: true);
+        var (exitCode, _) = await RunDryRunAsync(env, fakeSmb, router, allowLocalRouting: true, traces);
+
+        Assert.Equal(AudioBackfillService.ExitConnectFailed, exitCode);
+        // Must abort right after file 1's exhausted fallback connect; file 2 must NOT be processed.
+        Assert.Single(traces);
+        Assert.Equal(1001, traces[0].MediaId);
+        Assert.Equal(StorageReadRouter.NormalConnectBackoffMs.Length, fakeSmb.ConnectCount);
+    }
+
+    [Fact]
+    public async Task MidRunUnmount_ReverifiesMountProbe_FallsBackToSmb_WithoutReadingUnderlyingFile()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path); // Underlying directory still has BOTH files with identical names!
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path, storageEndpointId: 7) }
+        };
+
+        var checkCount = 0;
+        var probe = new DynamicMountProbe(
+            mountRoot.Path,
+            // Check 1 = OpenReadSession, Check 2 = File 1 OpenRead (mounted), Check 3+ = File 2 OpenRead (unmounted!)
+            isMounted: () => ++checkCount <= 2);
+
+        var localOpens = 0;
+        var fakeSmb = new FakeSmbService();
+        var traces = new List<AudioBackfillFileTrace>();
+        var router = new StorageReadRouter(
+            options,
+            probe,
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (_, _) => { },
+            localStreamFactory: fullPath =>
+            {
+                localOpens++;
+                return File.OpenRead(fullPath);
+            },
+            smbStreamFactory: (_, smbPath) => OpenFakeSmbPayload(smbPath));
+
+        using var env = CreateSqliteTestEnv(withEndpointRecord: true);
+        var (exitCode, service) = await RunDryRunAsync(env, fakeSmb, router, allowLocalRouting: true, traces);
+
+        Assert.Equal(AudioBackfillService.ExitFinished, exitCode);
+        Assert.Equal(StorageReadBackend.Smb, service.ActiveBackend);
+        // File 1 opened locally; File 2 detected unmount via live probe and NEVER opened the underlying local file!
+        Assert.Equal(1, localOpens);
+        Assert.Equal(1, probe.InvalidateCount);
+        Assert.Equal(1, fakeSmb.ConnectCount);
+
+        Assert.Equal(2, traces.Count);
+        Assert.Equal(StorageReadBackend.Local, traces[0].BackendUsed);
+        Assert.False(traces[0].FellBackToSmb);
+        Assert.Equal(StorageReadBackend.Smb, traces[1].BackendUsed);
+        Assert.True(traces[1].FellBackToSmb);
+        Assert.Contains("mount became unavailable", traces[1].FallbackReason, StringComparison.OrdinalIgnoreCase);
+
+        AssertParsedMetadata(traces);
+        await AssertZeroWritesAsync(env);
+    }
+
+    private sealed class DynamicMountProbe : IMountProbe
+    {
+        private readonly string _canonicalRoot;
+        private readonly Func<bool> _isMounted;
+        public int InvalidateCount { get; private set; }
+
+        public DynamicMountProbe(string canonicalRoot, Func<bool> isMounted)
+        {
+            _canonicalRoot = System.IO.Path.GetFullPath(canonicalRoot);
+            _isMounted = isMounted;
+        }
+
+        public MountProbeResult CheckMount(string mountRoot, string expectedHost, string expectedShare) =>
+            _isMounted()
+                ? new MountProbeResult(true, null, _canonicalRoot)
+                : new MountProbeResult(false, "mount point '/mnt' is not CIFS/SMB3 (fsType='ext4')", null);
+
+        public void InvalidateMount(string mountRoot, string reason) => InvalidateCount++;
+    }
+
     // ---------------- Helpers ----------------
 
     private static async Task<(int ExitCode, AudioBackfillService Service)> RunDryRunAsync(
