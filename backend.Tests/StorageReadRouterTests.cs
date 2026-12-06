@@ -350,19 +350,119 @@ public class StorageReadRouterTests
         var source = CreateSource22();
 
         // 1. Local mount traversal returns share-relative forward-slash paths matching SmbService
-        var localFiles = router.ListFiles(source, "", fakeSmb, out var backend1);
-        Assert.Equal(StorageReadBackend.Local, backend1);
+        var localRes = router.ListFiles(source, "", fakeSmb);
+        Assert.True(localRes.Succeeded);
+        Assert.Equal(StorageReadBackend.Local, localRes.BackendUsed);
         Assert.Equal(0, smbListCalls);
-        Assert.Contains("media/Artist/song.flac", localFiles);
-        Assert.Contains("media/Album/track.wav", localFiles);
-        Assert.Equal(2, localFiles.Count);
+        Assert.Contains("media/Artist/song.flac", localRes.Files);
+        Assert.Contains("media/Album/track.wav", localRes.Files);
+        Assert.Equal(2, localRes.Files.Count);
 
         // 2. Unmounted -> transparently falls back to SMB ListFiles
         mounted = false;
-        var smbFiles = router.ListFiles(source, "", fakeSmb, out var backend2);
-        Assert.Equal(StorageReadBackend.Smb, backend2);
+        var smbRes = router.ListFiles(source, "", fakeSmb);
+        Assert.True(smbRes.Succeeded);
+        Assert.Equal(StorageReadBackend.Smb, smbRes.BackendUsed);
         Assert.Equal(1, smbListCalls);
-        Assert.Single(smbFiles, "media/from-smb.mp3");
+        Assert.Single(smbRes.Files, "media/from-smb.mp3");
+    }
+
+    [Fact]
+    public void SystemMountProbe_LinuxPositiveCache_ImmediatelyDetectsUnmountInsideTtl()
+    {
+        using var mountRoot = new TempDir();
+        var canonicalMount = Path.GetFullPath(mountRoot.Path).Replace('\\', '/');
+        var currentProcMounts = $"//192.168.2.18/DataSync {canonicalMount} cifs rw,relatime 0 0\n";
+        var now = new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc);
+
+        var probe = new SystemMountProbe(
+            ttl: TimeSpan.FromMinutes(5),
+            utcNow: () => now,
+            isLinux: () => true,
+            readProcMounts: () => currentProcMounts);
+
+        var first = probe.CheckMount(mountRoot.Path, Source22Host, Source22Share);
+        Assert.True(first.IsAvailable);
+
+        // 1 second later (still inside 5-minute TTL), CIFS is unmounted and falls back to enclosing ext4 mount
+        now = now.AddSeconds(1);
+        var parentMount = Path.GetDirectoryName(mountRoot.Path)!.Replace('\\', '/').TrimEnd('/');
+        currentProcMounts = $"/dev/sda1 {parentMount} ext4 rw,relatime 0 0\n";
+
+        var afterUnmount = probe.CheckMount(mountRoot.Path, Source22Host, Source22Share);
+        Assert.False(afterUnmount.IsAvailable);
+        Assert.Contains("not CIFS/SMB3", afterUnmount.Reason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void GlobalListFiles_PreventsDirectorySymlinkLoopInsideMountRoot()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path);
+
+        // Create a symlink loop inside mountRoot/media pointing back to mountRoot/media (if OS permits)
+        var mediaDir = Path.Combine(mountRoot.Path, "media");
+        var loopLink = Path.Combine(mediaDir, "loop-back");
+        try
+        {
+            Directory.CreateSymbolicLink(loopLink, mediaDir);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        {
+            // On Windows without symlink privilege, directory junction still exercises reparse-point loop protection
+        }
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path) }
+        };
+        var router = new StorageReadRouter(options, new TrackingMountProbe(mountRoot.Path), NullLogger<StorageReadRouter>.Instance);
+
+        var res = router.ListFiles(CreateSource22(), "", new FakeSmbService());
+        Assert.True(res.Succeeded);
+        Assert.Equal(StorageReadBackend.Local, res.BackendUsed);
+        Assert.Equal(2, res.Files.Count);
+    }
+
+    [Fact]
+    public async Task ScannerService_EmptyOrFailedEnumeration_NeverMarksExistingOnlineFilesMissing()
+    {
+        using var env = CreateSqliteTestEnv(withEndpointRecord: true);
+        // Ensure both seeded rows are Online
+        foreach (var row in env.Db.MediaFiles)
+        {
+            row.FileStatus = "Online";
+        }
+        await env.Db.SaveChangesAsync();
+        env.Db.ChangeTracker.Clear();
+
+        var options = new StorageReadOptions { Mode = StorageReadMode.Smb };
+        var fakeSmb = new FakeSmbService
+        {
+            // Simulate offline/failed SMB ListFiles returning empty list
+            OnListFiles = (_, _) => Array.Empty<string>()
+        };
+        var router = new StorageReadRouter(options, new SystemMountProbe(options), NullLogger<StorageReadRouter>.Instance);
+
+        var services = new ServiceCollection();
+        using var sp = services.BuildServiceProvider();
+        var scanner = new ScannerService(
+            env.Db,
+            fakeSmb,
+            NullLogger<ScannerService>.Instance,
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            new ScanStateService(),
+            autoTagging: null,
+            readRouter: router);
+
+        var added = await scanner.ScanSourceAsync(22);
+        Assert.Equal(0, added);
+
+        env.Db.ChangeTracker.Clear();
+        var rows = await env.Db.MediaFiles.AsNoTracking().ToListAsync();
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, r => Assert.Equal("Online", r.FileStatus));
     }
 
     // ---------------- Unified reconnect backoff ----------------

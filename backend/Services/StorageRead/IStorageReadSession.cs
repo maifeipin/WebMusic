@@ -9,6 +9,12 @@ public sealed record StorageOpenResult(
     string ResolvedPath,
     bool UsedEndpointPath);
 
+public sealed record StorageListResult(
+    bool Succeeded,
+    List<string> Files,
+    string BackendUsed,
+    string? FailureReason = null);
+
 /// <summary>
 /// Disposable read-only storage session for a batch/run. Owns backend selection ("local" vs "smb"),
 /// SMB session lifecycle and backoff, and per-session fallback from local mount to SMB.
@@ -76,9 +82,10 @@ public interface IStorageReadRouter
     /// <summary>
     /// Lists supported media files under <paramref name="source"/> (used by ScannerService),
     /// preferring verified local mount traversal in auto mode and falling back to SMB on mount error.
-    /// Returns share-relative forward-slash paths matching <see cref="ISmbService.ListFiles"/>.
+    /// Returns share-relative forward-slash paths matching <see cref="ISmbService.ListFiles"/>,
+    /// along with whether enumeration completed reliably.
     /// </summary>
-    List<string> ListFiles(ScanSource source, string relativePath, ISmbService smb, out string backendUsed);
+    StorageListResult ListFiles(ScanSource source, string relativePath, ISmbService smb);
 }
 
 public sealed class StorageReadRouter : IStorageReadRouter
@@ -244,7 +251,7 @@ public sealed class StorageReadRouter : IStorageReadRouter
         return new StorageOpenResult(smbStream, StorageReadBackend.Smb, filePath.Replace('/', '\\'), UsedEndpointPath: false);
     }
 
-    public List<string> ListFiles(ScanSource source, string relativePath, ISmbService smb, out string backendUsed)
+    public StorageListResult ListFiles(ScanSource source, string relativePath, ISmbService smb)
     {
         if (TryGetVerifiedMount(source, out var mapping, out var canonicalMountRoot, out _))
         {
@@ -260,21 +267,41 @@ public sealed class StorageReadRouter : IStorageReadRouter
                     ? canonicalMountRoot!
                     : Path.GetFullPath(Path.Combine(canonicalMountRoot!, startShareRel.Replace('/', Path.DirectorySeparatorChar)));
 
-                if (StoragePathMapper.IsPathInsideRoot(startDir, canonicalMountRoot!) && Directory.Exists(startDir))
+                var canonicalStartDir = ResolveCanonicalDirectoryInsideRoot(startDir, canonicalMountRoot!);
+                if (canonicalStartDir != null && Directory.Exists(canonicalStartDir))
                 {
                     var results = new List<string>();
-                    EnumerateLocalMediaRecursive(canonicalMountRoot!, startDir, startShareRel, results);
-                    backendUsed = StorageReadBackend.Local;
-                    _logger.LogInformation(
-                        "Storage read ListFiles completed via local mount: source={SourceId} mountRoot={MountRoot} count={Count}",
-                        source.Id, canonicalMountRoot, results.Count);
-                    return results;
-                }
+                    var visitedDirs = new HashSet<string>(
+                        OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+                    {
+                        canonicalStartDir
+                    };
 
-                _mountProbe.InvalidateMount(mapping.MountRoot, $"list root directory missing or invalid: {startDir}");
-                _logger.LogWarning(
-                    "Storage read ListFiles falling back to smb: source={SourceId} reason=directory missing ({Dir})",
-                    source.Id, startDir);
+                    EnumerateLocalMediaRecursive(canonicalMountRoot!, startDir, startShareRel, visitedDirs, results);
+
+                    // Re-verify mount health after traversal so a mid-scan unmount never produces
+                    // a truncated listing that would mark healthy files as Missing.
+                    var postProbe = _mountProbe.CheckMount(mapping.MountRoot, mapping.ExpectedHost, mapping.ExpectedShare);
+                    if (postProbe.IsAvailable)
+                    {
+                        _logger.LogInformation(
+                            "Storage read ListFiles completed via local mount: source={SourceId} mountRoot={MountRoot} count={Count}",
+                            source.Id, canonicalMountRoot, results.Count);
+                        return new StorageListResult(true, results, StorageReadBackend.Local);
+                    }
+
+                    _mountProbe.InvalidateMount(mapping.MountRoot, $"mount lost during ListFiles ({postProbe.Reason ?? "unknown"})");
+                    _logger.LogWarning(
+                        "Storage read ListFiles falling back to smb: source={SourceId} reason=mount lost during traversal ({Reason})",
+                        source.Id, postProbe.Reason);
+                }
+                else
+                {
+                    _mountProbe.InvalidateMount(mapping.MountRoot, $"list root directory missing or invalid: {startDir}");
+                    _logger.LogWarning(
+                        "Storage read ListFiles falling back to smb: source={SourceId} reason=directory missing ({Dir})",
+                        source.Id, startDir);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -285,8 +312,16 @@ public sealed class StorageReadRouter : IStorageReadRouter
             }
         }
 
-        backendUsed = StorageReadBackend.Smb;
-        return smb.ListFiles(source, relativePath).ToList();
+        try
+        {
+            var smbFiles = smb.ListFiles(source, relativePath).ToList();
+            return new StorageListResult(true, smbFiles, StorageReadBackend.Smb);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Storage read ListFiles failed on SMB fallback: source={SourceId}", source.Id);
+            return new StorageListResult(false, new List<string>(), StorageReadBackend.Smb, ex.Message);
+        }
     }
 
     private bool TryOpenLocal(ScanSource source, MediaFile media, out StorageOpenResult? result)
@@ -385,10 +420,35 @@ public sealed class StorageReadRouter : IStorageReadRouter
         return true;
     }
 
+    private static string? ResolveCanonicalDirectoryInsideRoot(string dirPath, string canonicalMountRoot)
+    {
+        try
+        {
+            var full = Path.GetFullPath(dirPath);
+            if (!StoragePathMapper.IsPathInsideRoot(full, canonicalMountRoot)) return null;
+
+            var dirInfo = new DirectoryInfo(full);
+            if (dirInfo.LinkTarget != null)
+            {
+                var target = dirInfo.ResolveLinkTarget(returnFinalTarget: true);
+                if (target == null) return null;
+                full = Path.GetFullPath(target.FullName);
+                if (!StoragePathMapper.IsPathInsideRoot(full, canonicalMountRoot)) return null;
+            }
+
+            return full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static void EnumerateLocalMediaRecursive(
         string canonicalMountRoot,
         string currentDir,
         string shareRelativeDir,
+        HashSet<string> visitedDirs,
         List<string> results)
     {
         foreach (var entryPath in Directory.EnumerateFileSystemEntries(currentDir))
@@ -403,16 +463,16 @@ public sealed class StorageReadRouter : IStorageReadRouter
 
             if (Directory.Exists(entryPath))
             {
-                var dirInfo = new DirectoryInfo(entryPath);
-                if (dirInfo.LinkTarget != null)
+                var canonicalSubDir = ResolveCanonicalDirectoryInsideRoot(entryPath, canonicalMountRoot);
+                if (canonicalSubDir == null)
                 {
-                    var target = dirInfo.ResolveLinkTarget(returnFinalTarget: true);
-                    if (target == null || !StoragePathMapper.IsPathInsideRoot(target.FullName, canonicalMountRoot))
-                    {
-                        continue; // Skip symlinks escaping mount root
-                    }
+                    continue; // Skip symlinks escaping mount root or broken links
                 }
-                EnumerateLocalMediaRecursive(canonicalMountRoot, entryPath, shareRelPath, results);
+                if (!visitedDirs.Add(canonicalSubDir))
+                {
+                    continue; // Prevent symlink directory loops inside mount root
+                }
+                EnumerateLocalMediaRecursive(canonicalMountRoot, entryPath, shareRelPath, visitedDirs, results);
             }
             else if (MediaFileFilter.IsSupportedMediaFile(name))
             {

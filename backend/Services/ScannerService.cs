@@ -73,10 +73,26 @@ public class ScannerService
 
         try
         {
+            List<string> filePaths;
             string listBackend = StorageReadBackend.Smb;
-            var filePaths = _readRouter != null
-                ? _readRouter.ListFiles(source, "", _smbService, out listBackend)
-                : _smbService.ListFiles(source, "").ToList();
+            if (_readRouter != null)
+            {
+                var listResult = _readRouter.ListFiles(source, "", _smbService);
+                listBackend = listResult.BackendUsed;
+                if (!listResult.Succeeded)
+                {
+                    _logger.LogError(
+                        "Scan aborted for source={SourceId} because file enumeration failed via backend={Backend}: {Reason}",
+                        source.Id, listBackend, listResult.FailureReason);
+                    return 0;
+                }
+                filePaths = listResult.Files;
+            }
+            else
+            {
+                filePaths = _smbService.ListFiles(source, "").ToList();
+            }
+
             _logger.LogInformation("Scan listed {Count} files for source={SourceId} via backend={Backend}",
                 filePaths.Count, source.Id, listBackend);
             var currentSourcePaths = new HashSet<string>(filePaths, StringComparer.Ordinal);
@@ -122,16 +138,27 @@ public class ScannerService
                 }
             }
 
-            // Mark files on this source that are no longer present as Missing (never physically delete)
+            // Mark files on this source that are no longer present as Missing (never physically delete).
+            // Safety guard: if enumeration returned 0 files for a source that previously had Online files,
+            // treat it as a likely offline/failed enumeration and refuse to mass-mark the whole library Missing.
             var vanishedFiles = await _context.MediaFiles
                 .Where(m => m.ScanSourceId == source.Id && !m.IsDeleted && m.FileStatus == "Online")
                 .ToListAsync();
 
-            foreach (var vf in vanishedFiles)
+            if (currentSourcePaths.Count == 0 && vanishedFiles.Count > 0)
             {
-                if (!currentSourcePaths.Contains(vf.FilePath))
+                _logger.LogWarning(
+                    "Scan for source={SourceId} via backend={Backend} returned 0 files while {OnlineCount} rows are Online; skipping Missing sweep to avoid mass-marking on failed enumeration.",
+                    source.Id, listBackend, vanishedFiles.Count);
+            }
+            else
+            {
+                foreach (var vf in vanishedFiles)
                 {
-                    vf.FileStatus = "Missing";
+                    if (!currentSourcePaths.Contains(vf.FilePath))
+                    {
+                        vf.FileStatus = "Missing";
+                    }
                 }
             }
 

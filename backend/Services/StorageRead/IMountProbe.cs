@@ -72,6 +72,27 @@ public sealed class SystemMountProbe : IMountProbe
         var now = _utcNow();
         if (_cache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAtUtc > now)
         {
+            // Negative results can be served from TTL cache (cleared via InvalidateMount).
+            // Positive results on Linux MUST still re-verify /proc/mounts live so an in-flight
+            // CIFS unmount is detected immediately with zero stale-cache window.
+            if (!cached.Result.IsAvailable)
+            {
+                return cached.Result;
+            }
+
+            if (_isLinux())
+            {
+                var procMounts = _readProcMounts();
+                string? liveErr = null;
+                if (string.IsNullOrWhiteSpace(procMounts) ||
+                    !VerifyProcMounts(procMounts, cached.Result.CanonicalMountRoot ?? fullRoot, expectedHost, expectedShare, out liveErr))
+                {
+                    var unmounted = new MountProbeResult(false, liveErr ?? "/proc/mounts unavailable", null);
+                    _cache[cacheKey] = new CachedEntry(unmounted, now.Add(_ttl));
+                    return unmounted;
+                }
+            }
+
             return cached.Result;
         }
 
