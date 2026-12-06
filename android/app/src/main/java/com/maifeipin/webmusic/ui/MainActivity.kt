@@ -1092,6 +1092,7 @@ fun MainAppScreen(
 
     val updatedCoverUrls = remember { mutableStateMapOf<Int, String>() }
     val knownSongDetails = remember { mutableStateMapOf<Int, MediaFileDto>() }
+    var offlineSongs by remember { mutableStateOf<List<DownloadedSong>>(emptyList()) }
     val currentSongDto = remember(
         currentMediaItem,
         knownSongDetails.size,
@@ -1173,7 +1174,6 @@ fun MainAppScreen(
         containerColor = DarkBackground
     ) { padding ->
         var selectedTab by remember { mutableIntStateOf(0) } // 0: 最近播放, 1: 我的收藏, 2: 自建歌单, 3: 离线音乐, 4: 全部曲库, 5: MV视频
-        var offlineSongs by remember { mutableStateOf<List<DownloadedSong>>(emptyList()) }
 
         // 自动缓存有新曲目落盘后，刷新离线列表计数与内容
         val autoCachedIds by AutoOfflineCache.cachedSongIds.collectAsState()
