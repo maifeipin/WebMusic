@@ -9,8 +9,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -75,6 +77,7 @@ fun FullPlayerSheet(
     var showLyrics by remember { mutableStateOf(false) }
     var showEqualizerDialog by remember { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
+    var showInfoDialog by remember { mutableStateOf(false) }
 
     val rotation = remember { Animatable(0f) }
     LaunchedEffect(isPlaying) {
@@ -249,13 +252,45 @@ fun FullPlayerSheet(
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "${currentSong.artist ?: "未知艺术家"} • ${currentSong.album ?: "未知专辑"}",
-                            fontSize = 13.sp,
-                            color = Color.LightGray,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "${currentSong.artist ?: "未知艺术家"} • ${currentSong.album ?: "未知专辑"}",
+                                fontSize = 13.sp,
+                                color = Color.LightGray,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            val qualityBadge = currentSong.shortQualityBadge()
+                            val lossless = currentSong.isLosslessQuality()
+                            Surface(
+                                color = if (qualityBadge != null && lossless) GreenPrimary.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.clickable { showInfoDialog = true }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Info,
+                                        contentDescription = "音频信息",
+                                        tint = if (qualityBadge != null && lossless) GreenPrimary else Color.LightGray,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Text(
+                                        text = qualityBadge ?: "详情",
+                                        color = if (qualityBadge != null && lossless) GreenPrimary else Color.LightGray,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onToggleFavorite) {
@@ -405,6 +440,92 @@ fun FullPlayerSheet(
             },
             onRemoveIndex = onRemoveQueueIndex,
             onDismiss = { showQueueSheet = false }
+        )
+    }
+
+    if (showInfoDialog) {
+        AudioInfoDialog(
+            song = currentSong,
+            onDismiss = { showInfoDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun AudioInfoDialog(
+    song: MediaFileDto,
+    onDismiss: () -> Unit
+) {
+    val sizeText = song.sizeBytes?.takeIf { it > 0L }?.let { bytes ->
+        when {
+            bytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(bytes / (1024.0 * 1024.0 * 1024.0))
+            bytes >= 1024L * 1024L -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
+            else -> "%.0f KB".format(bytes / 1024.0)
+        }
+    }
+    val extText = song.extensionLower().takeIf { it.isNotEmpty() }?.uppercase()
+    val qualityDetail = song.formatDetailedQuality()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF1A1A1A),
+        titleContentColor = Color.White,
+        textContentColor = Color.LightGray,
+        title = {
+            Text(
+                text = "音频信息",
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AudioInfoRow("标题", song.title ?: "未知曲目")
+                AudioInfoRow("艺术家", song.artist ?: "未知艺术家")
+                AudioInfoRow("专辑", song.album ?: "未知专辑")
+                if (!qualityDetail.isNullOrBlank()) {
+                    AudioInfoRow("音质参数", qualityDetail, highlight = song.isLosslessQuality())
+                }
+                if (extText != null) {
+                    AudioInfoRow("封装格式", extText)
+                }
+                song.genre?.takeIf { it.isNotBlank() && it != "Unknown Genre" }?.let {
+                    AudioInfoRow("流派 / 标签", it)
+                }
+                song.year?.takeIf { it > 0 }?.let {
+                    AudioInfoRow("年份", it.toString())
+                }
+                if (sizeText != null) {
+                    AudioInfoRow("文件大小", sizeText)
+                }
+                song.filePath?.takeIf { it.isNotBlank() }?.let {
+                    AudioInfoRow("文件路径", it)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = GreenPrimary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun AudioInfoRow(
+    label: String,
+    value: String,
+    highlight: Boolean = false
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(text = label, color = Color.Gray, fontSize = 11.sp)
+        Text(
+            text = value,
+            color = if (highlight) GreenPrimary else Color.White,
+            fontSize = 13.sp
         )
     }
 }

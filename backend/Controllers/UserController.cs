@@ -90,7 +90,14 @@ public class UserController : ControllerBase
                     h.MediaFile.Genre,
                     Duration = h.MediaFile.Duration.TotalSeconds,
                     h.MediaFile.FilePath,
-                    h.MediaFile.CoverArt
+                    h.MediaFile.CoverArt,
+                    h.MediaFile.SizeBytes,
+                    h.MediaFile.Container,
+                    h.MediaFile.AudioCodec,
+                    h.MediaFile.BitrateKbps,
+                    h.MediaFile.SampleRateHz,
+                    h.MediaFile.BitDepth,
+                    h.MediaFile.Channels
                 }
             })
             .ToListAsync();
@@ -152,7 +159,14 @@ public class UserController : ControllerBase
                     f.MediaFile.Genre,
                     Duration = f.MediaFile.Duration.TotalSeconds,
                     f.MediaFile.FilePath,
-                    f.MediaFile.CoverArt
+                    f.MediaFile.CoverArt,
+                    f.MediaFile.SizeBytes,
+                    f.MediaFile.Container,
+                    f.MediaFile.AudioCodec,
+                    f.MediaFile.BitrateKbps,
+                    f.MediaFile.SampleRateHz,
+                    f.MediaFile.BitDepth,
+                    f.MediaFile.Channels
                 }
             })
             .ToListAsync();

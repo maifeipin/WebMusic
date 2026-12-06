@@ -673,6 +673,24 @@ fun MainAppScreen(
     var isDebouncingSearch by remember { mutableStateOf(false) }
     var queryVersion by remember { mutableLongStateOf(0L) }
 
+    // 音频库可收缩多条件筛选状态（与后端 criteria 协议对接）
+    var audioFilterExpanded by remember { mutableStateOf(false) }
+    var audioSelectedQuality by remember { mutableStateOf<String?>(null) } // "lossless" | "hires"
+    var audioSelectedFormat by remember { mutableStateOf<String?>(null) }  // ".flac" | ".mp3" | ...
+    var audioSelectedGenre by remember { mutableStateOf<String?>(null) }
+    var confirmedAudioCriteria by remember { mutableStateOf<List<String>?>(null) }
+
+    fun buildAudioCriteria(): List<String>? {
+        val list = buildList {
+            audioSelectedQuality?.let { add("quality:is:$it") }
+            audioSelectedFormat?.let { add("filename:endswith:$it") }
+            audioSelectedGenre?.let { add("genre:contains:$it") }
+        }
+        return list.ifEmpty { null }
+    }
+
+    val audioActiveFilterCount = listOfNotNull(audioSelectedQuality, audioSelectedFormat, audioSelectedGenre).size
+
     // MV 视频列表与状态
     val mvList = remember { mutableStateListOf<MediaFileDto>() }
     var currentMvPage by remember { mutableIntStateOf(1) }
@@ -961,15 +979,27 @@ fun MainAppScreen(
         }
     }
 
-    fun executeQuery(page: Int, search: String?, append: Boolean, targetVersion: Long) {
+    fun executeQuery(
+        page: Int,
+        search: String?,
+        append: Boolean,
+        targetVersion: Long,
+        criteriaOverride: List<String>? = buildAudioCriteria()
+    ) {
         if (tokenManager.token == null) return
         activeFetchJob?.cancel()
+        val criteria = criteriaOverride
         activeFetchJob = scope.launch {
             isLoading = true
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
                 val res = withContext(Dispatchers.IO) {
-                    api.getMediaFiles(page = page, pageSize = 40, search = search?.ifEmpty { null })
+                    api.getMediaFiles(
+                        page = page,
+                        pageSize = 40,
+                        search = search?.ifEmpty { null },
+                        criteria = criteria
+                    )
                 }
                 // 严格校验请求版本：过时的搜索响应或不同关键词的旧页响应直接作废
                 if (isActive && targetVersion == queryVersion) {
@@ -980,6 +1010,7 @@ fun MainAppScreen(
                     mediaList.addAll(res.files)
                     currentPage = page
                     confirmedQuery = search ?: ""
+                    confirmedAudioCriteria = criteria
                 }
             } catch (e: Exception) {
                 // 网络异常捕获
@@ -1060,21 +1091,49 @@ fun MainAppScreen(
     }
 
     val updatedCoverUrls = remember { mutableStateMapOf<Int, String>() }
-    val currentSongDto = remember(currentMediaItem) {
+    val knownSongDetails = remember { mutableStateMapOf<Int, MediaFileDto>() }
+    val currentSongDto = remember(
+        currentMediaItem,
+        knownSongDetails.size,
+        mediaList.size,
+        favoriteList.size,
+        historyList.size,
+        offlineSongs.size
+    ) {
         if (currentMediaItem == null) null
-        else MediaFileDto(
-            id = currentMediaItem.mediaId.toIntOrNull() ?: 0,
-            filePath = null,
-            title = currentMediaItem.mediaMetadata.title?.toString(),
-            artist = currentMediaItem.mediaMetadata.artist?.toString(),
-            album = currentMediaItem.mediaMetadata.albumTitle?.toString(),
-            genre = null,
-            year = null,
-            duration = null,
-            sizeBytes = null,
-            fileHash = null,
-            coverArt = currentMediaItem.mediaMetadata.artworkUri?.toString()
-        )
+        else {
+            val songId = currentMediaItem.mediaId.toIntOrNull() ?: 0
+            val rich = if (songId != 0) {
+                knownSongDetails[songId]
+                    ?: mediaList.firstOrNull { it.id == songId }
+                    ?: favoriteList.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
+                    ?: historyList.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
+                    ?: offlineSongs.firstOrNull { it.id == songId }?.toMediaFileDto()
+            } else {
+                null
+            }
+            MediaFileDto(
+                id = songId,
+                filePath = rich?.filePath,
+                title = currentMediaItem.mediaMetadata.title?.toString() ?: rich?.title,
+                artist = currentMediaItem.mediaMetadata.artist?.toString() ?: rich?.artist,
+                album = currentMediaItem.mediaMetadata.albumTitle?.toString() ?: rich?.album,
+                genre = rich?.genre,
+                year = rich?.year,
+                duration = rich?.duration,
+                sizeBytes = rich?.sizeBytes,
+                fileHash = rich?.fileHash,
+                totalSeconds = rich?.totalSeconds,
+                mediaType = rich?.mediaType,
+                coverArt = currentMediaItem.mediaMetadata.artworkUri?.toString() ?: rich?.coverArt,
+                container = rich?.container,
+                audioCodec = rich?.audioCodec,
+                bitrateKbps = rich?.bitrateKbps,
+                sampleRateHz = rich?.sampleRateHz,
+                bitDepth = rich?.bitDepth,
+                channels = rich?.channels
+            )
+        }
     }
     val currentCoverUrl = currentSongDto?.let { song ->
         updatedCoverUrls[song.id] ?: WebMusicNetwork.buildCoverUrl(tokenManager.activeServerUrl, song.coverArt)
@@ -1291,7 +1350,7 @@ fun MainAppScreen(
                     placeholder = {
                         Text(
                             when (selectedTab) {
-                                4 -> "搜索全库 $totalSongs 首音乐、歌手、专辑..."
+                                4 -> "搜索全库 $totalSongs 首音乐、歌手、专辑、流派..."
                                 5 -> "搜索 $totalMvs 部 MV 视频、歌手..."
                                 else -> "搜索 ${offlineSongs.size} 首本地离线音乐..."
                             }
@@ -1323,6 +1382,33 @@ fun MainAppScreen(
                                     }
                                 }) {
                                     Icon(Icons.Default.Close, contentDescription = "清空")
+                                }
+                            }
+                            if (selectedTab == 4) {
+                                IconButton(onClick = { audioFilterExpanded = !audioFilterExpanded }) {
+                                    Box(contentAlignment = Alignment.TopEnd) {
+                                        Icon(
+                                            imageVector = Icons.Default.Tune,
+                                            contentDescription = "展开筛选条件",
+                                            tint = if (audioFilterExpanded || audioActiveFilterCount > 0) GreenPrimary else Color.LightGray
+                                        )
+                                        if (audioActiveFilterCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(14.dp)
+                                                    .clip(CircleShape)
+                                                    .background(GreenPrimary),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = audioActiveFilterCount.toString(),
+                                                    color = Color.Black,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if (selectedTab == 5) {
@@ -1366,6 +1452,113 @@ fun MainAppScreen(
                     ),
                     singleLine = true
                 )
+
+                // 音频库可收缩多条件筛选区（音质 / 格式 / 流派标签）
+                if (selectedTab == 4 && audioFilterExpanded) {
+                    val triggerAudioFilterRefresh: () -> Unit = {
+                        activeFetchJob?.cancel()
+                        val version = ++queryVersion
+                        executeQuery(1, searchQuery, append = false, version)
+                    }
+                    val audioQualities = remember { listOf("无损" to "lossless", "Hi-Res" to "hires") }
+                    val audioFormats = remember {
+                        listOf("FLAC" to ".flac", "MP3" to ".mp3", "WAV" to ".wav", "M4A" to ".m4a", "OGG" to ".ogg", "OPUS" to ".opus")
+                    }
+                    val audioGenres = remember { listOf("Pop", "Rock", "DJ", "Live", "纯音乐") }
+
+                    Surface(
+                        color = DarkSurface,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, Color(0xFF2E2E2E)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                item { Text("音质", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
+                                item {
+                                    FilterChip(
+                                        selected = audioSelectedQuality == null,
+                                        onClick = {
+                                            audioSelectedQuality = null
+                                            triggerAudioFilterRefresh()
+                                        },
+                                        label = { Text("全部", fontSize = 11.sp) }
+                                    )
+                                }
+                                items(audioQualities) { (label, value) ->
+                                    FilterChip(
+                                        selected = audioSelectedQuality == value,
+                                        onClick = {
+                                            audioSelectedQuality = if (audioSelectedQuality == value) null else value
+                                            triggerAudioFilterRefresh()
+                                        },
+                                        label = { Text(label, fontSize = 11.sp) }
+                                    )
+                                }
+                                item { Text("格式", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp, end = 2.dp)) }
+                                items(audioFormats) { (label, ext) ->
+                                    FilterChip(
+                                        selected = audioSelectedFormat == ext,
+                                        onClick = {
+                                            audioSelectedFormat = if (audioSelectedFormat == ext) null else ext
+                                            triggerAudioFilterRefresh()
+                                        },
+                                        label = { Text(label, fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                item { Text("流派", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
+                                item {
+                                    FilterChip(
+                                        selected = audioSelectedGenre == null,
+                                        onClick = {
+                                            audioSelectedGenre = null
+                                            triggerAudioFilterRefresh()
+                                        },
+                                        label = { Text("全部", fontSize = 11.sp) }
+                                    )
+                                }
+                                items(audioGenres) { g ->
+                                    FilterChip(
+                                        selected = audioSelectedGenre == g,
+                                        onClick = {
+                                            audioSelectedGenre = if (audioSelectedGenre == g) null else g
+                                            triggerAudioFilterRefresh()
+                                        },
+                                        label = { Text(g, fontSize = 11.sp) }
+                                    )
+                                }
+                                if (audioActiveFilterCount > 0) {
+                                    item {
+                                        FilterChip(
+                                            selected = false,
+                                            onClick = {
+                                                audioSelectedQuality = null
+                                                audioSelectedFormat = null
+                                                audioSelectedGenre = null
+                                                triggerAudioFilterRefresh()
+                                            },
+                                            label = { Text("重置", fontSize = 11.sp, color = GreenPrimary) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // MV 可收缩多 Tag 筛选区（Material 3 FilterChip）
                 if (selectedTab == 5) {
@@ -1558,7 +1751,13 @@ fun MainAppScreen(
                     LaunchedEffect(shouldLoadMore.value) {
                         if (shouldLoadMore.value && !isDebouncingSearch) {
                             val version = queryVersion
-                            executeQuery(currentPage + 1, confirmedQuery, append = true, version)
+                            executeQuery(
+                                page = currentPage + 1,
+                                search = confirmedQuery,
+                                append = true,
+                                targetVersion = version,
+                                criteriaOverride = confirmedAudioCriteria
+                            )
                         }
                     }
 
@@ -1591,12 +1790,19 @@ fun MainAppScreen(
                                         )
                                     },
                                     supportingContent = {
-                                        Text(
-                                            text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
-                                            color = Color.Gray,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
+                                                color = Color.Gray,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            SongQualityBadge(song)
+                                        }
                                     },
                                     leadingContent = {
                                         Box(
@@ -1904,12 +2110,19 @@ fun MainAppScreen(
                                         )
                                     },
                                     supportingContent = {
-                                        Text(
-                                            text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
-                                            color = Color.Gray,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
+                                                color = Color.Gray,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            SongQualityBadge(song)
+                                        }
                                     },
                                     leadingContent = {
                                         Box(
@@ -2005,6 +2218,7 @@ fun MainAppScreen(
                                     openVideo(song, songs)
                                 } else {
                                     val audioList = songs.filter { !it.isVideo() }
+                                    audioList.forEach { knownSongDetails[it.id] = it }
                                     val audioIndex = audioList.indexOfFirst { it.id == song?.id }
                                     if (audioIndex >= 0) {
                                         onPlaySongFromList(audioList, audioIndex)
@@ -2208,12 +2422,19 @@ fun MainAppScreen(
                                         )
                                     },
                                     supportingContent = {
-                                        Text(
-                                            text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
-                                            color = Color.Gray,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
+                                                color = Color.Gray,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            SongQualityBadge(song)
+                                        }
                                     },
                                     leadingContent = {
                                         Box(
@@ -2461,12 +2682,19 @@ fun MainAppScreen(
                                         }
                                     },
                                     supportingContent = {
-                                        Text(
-                                            text = "${song.artist} • ${song.album} • ${"%.1f".format(sizeMb)} MB",
-                                            color = Color.Gray,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "${song.artist} • ${song.album} • ${"%.1f".format(sizeMb)} MB",
+                                                color = Color.Gray,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            SongQualityBadge(song.toMediaFileDto())
+                                        }
                                     },
                                     leadingContent = {
                                         Box(
@@ -2837,6 +3065,12 @@ fun MainAppScreen(
                 searchQuery = ""
                 confirmedQuery = ""
                 isDebouncingSearch = false
+                audioFilterExpanded = false
+                audioSelectedQuality = null
+                audioSelectedFormat = null
+                audioSelectedGenre = null
+                confirmedAudioCriteria = null
+                knownSongDetails.clear()
 
                 mvList.clear()
                 currentMvPage = 1
@@ -4122,4 +4356,27 @@ private fun Modifier.autofill(
                 }
             }
         }
+}
+
+@Composable
+internal fun SongQualityBadge(song: MediaFileDto) {
+    val badge = song.shortQualityBadge() ?: return
+    val lossless = song.isLosslessQuality()
+    Surface(
+        color = if (lossless) GreenPrimary.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.08f),
+        shape = RoundedCornerShape(4.dp),
+        border = BorderStroke(
+            0.5.dp,
+            if (lossless) GreenPrimary.copy(alpha = 0.45f) else Color.Gray.copy(alpha = 0.35f)
+        )
+    ) {
+        Text(
+            text = badge,
+            color = if (lossless) GreenPrimary else Color.LightGray,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+        )
+    }
 }

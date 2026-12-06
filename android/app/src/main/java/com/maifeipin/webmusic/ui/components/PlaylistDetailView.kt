@@ -160,12 +160,19 @@ fun PlaylistDetailView(
                             )
                         },
                         supportingContent = {
-                            Text(
-                                text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
-                                color = Color.Gray,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
+                                    color = Color.Gray,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                com.maifeipin.webmusic.ui.SongQualityBadge(song)
+                            }
                         },
                         leadingContent = {
                             Box(

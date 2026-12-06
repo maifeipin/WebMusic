@@ -104,7 +104,16 @@ public class PlaylistController : ControllerBase
                     ps.MediaFile.Title,
                     ps.MediaFile.Artist,
                     ps.MediaFile.Album,
+                    ps.MediaFile.Genre,
                     ps.MediaFile.FilePath,
+                    ps.MediaFile.CoverArt,
+                    ps.MediaFile.SizeBytes,
+                    ps.MediaFile.Container,
+                    ps.MediaFile.AudioCodec,
+                    ps.MediaFile.BitrateKbps,
+                    ps.MediaFile.SampleRateHz,
+                    ps.MediaFile.BitDepth,
+                    ps.MediaFile.Channels,
                     Duration = ps.MediaFile.Duration.TotalSeconds
                 },
                 ps.AddedAt

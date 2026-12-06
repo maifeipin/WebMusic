@@ -299,7 +299,8 @@ public class MediaController : ControllerBase
                 m.Title.ToLower().Contains(search) || 
                 m.Artist.ToLower().Contains(search) ||
                 m.Album.ToLower().Contains(search) ||
-                m.FilePath.ToLower().Contains(search));
+                m.FilePath.ToLower().Contains(search) ||
+                (m.Genre != null && m.Genre.ToLower().Contains(search)));
         }
 
         // Advanced Criteria Filtering
@@ -337,7 +338,61 @@ public class MediaController : ControllerBase
                     case "filename":
                          // FilePath match
                          if (op == "contains") query = query.Where(m => m.FilePath.ToLower().Contains(val));
+                         else if (op == "endswith") query = query.Where(m => m.FilePath.ToLower().EndsWith(val));
                          break;
+                    case "audiocodec":
+                        if (op == "contains") query = query.Where(m => m.AudioCodec != null && m.AudioCodec.ToLower().Contains(val));
+                        else if (op == "is") query = query.Where(m => m.AudioCodec != null && m.AudioCodec.ToLower() == val);
+                        break;
+                    case "tag":
+                        if (op == "contains" || op == "is")
+                        {
+                            query = query.Where(m => _context.MediaTags.Any(t =>
+                                t.Status == "approved" &&
+                                (t.MediaFileId == m.Id || (m.MediaItemId != null && t.MediaItemId == m.MediaItemId)) &&
+                                (op == "is" ? t.Value.ToLower() == val : t.Value.ToLower().Contains(val))));
+                        }
+                        break;
+                    case "quality":
+                        if (op == "is" && val == "lossless")
+                        {
+                            query = query.Where(m =>
+                                m.FilePath.ToLower().EndsWith(".flac") ||
+                                m.FilePath.ToLower().EndsWith(".wav") ||
+                                m.FilePath.ToLower().EndsWith(".ape") ||
+                                m.FilePath.ToLower().EndsWith(".dsf") ||
+                                m.FilePath.ToLower().EndsWith(".dff") ||
+                                m.FilePath.ToLower().EndsWith(".aiff") ||
+                                m.FilePath.ToLower().EndsWith(".aif") ||
+                                (m.AudioCodec != null && (
+                                    m.AudioCodec.ToLower().Contains("flac") ||
+                                    m.AudioCodec.ToLower().Contains("alac") ||
+                                    m.AudioCodec.ToLower().Contains("pcm") ||
+                                    m.AudioCodec.ToLower().Contains("ape") ||
+                                    m.AudioCodec.ToLower().Contains("dsd") ||
+                                    m.AudioCodec.ToLower().Contains("aiff"))));
+                        }
+                        else if (op == "is" && val == "hires")
+                        {
+                            query = query.Where(m =>
+                                ((m.SampleRateHz != null && m.SampleRateHz > 48000) ||
+                                 (m.BitDepth != null && m.BitDepth > 16)) &&
+                                (m.FilePath.ToLower().EndsWith(".flac") ||
+                                 m.FilePath.ToLower().EndsWith(".wav") ||
+                                 m.FilePath.ToLower().EndsWith(".ape") ||
+                                 m.FilePath.ToLower().EndsWith(".dsf") ||
+                                 m.FilePath.ToLower().EndsWith(".dff") ||
+                                 m.FilePath.ToLower().EndsWith(".aiff") ||
+                                 m.FilePath.ToLower().EndsWith(".aif") ||
+                                 (m.AudioCodec != null && (
+                                     m.AudioCodec.ToLower().Contains("flac") ||
+                                     m.AudioCodec.ToLower().Contains("alac") ||
+                                     m.AudioCodec.ToLower().Contains("pcm") ||
+                                     m.AudioCodec.ToLower().Contains("ape") ||
+                                     m.AudioCodec.ToLower().Contains("dsd") ||
+                                     m.AudioCodec.ToLower().Contains("aiff")))));
+                        }
+                        break;
                     case "encoding":
                         if (op == "is" && val == "mojibake")
                         {
