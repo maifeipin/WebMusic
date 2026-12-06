@@ -84,6 +84,33 @@ public static class StoragePathMapper
     }
 
     /// <summary>
+    /// Strips a leading <paramref name="share"/> prefix from <paramref name="basePath"/> when the
+    /// stored StorageEndpoint.BasePath includes the share name (e.g. ShareName="DataSync",
+    /// BasePath="DataSync/media" -> "media").
+    /// </summary>
+    public static string StripLeadingShareName(string? share, string? basePath)
+    {
+        var normShare = NormalizeShare(share);
+        var normBase = NormalizeRelativePath(basePath);
+        if (string.IsNullOrEmpty(normShare) || string.IsNullOrEmpty(normBase))
+        {
+            return normBase;
+        }
+
+        if (normBase.Equals(normShare, StringComparison.OrdinalIgnoreCase))
+        {
+            return string.Empty;
+        }
+
+        if (normBase.StartsWith(normShare + "/", StringComparison.OrdinalIgnoreCase))
+        {
+            return normBase.Substring(normShare.Length + 1);
+        }
+
+        return normBase;
+    }
+
+    /// <summary>
     /// Resolves host, share, baseDir and share-relative path for either a StorageEndpoint-backed
     /// record or a legacy ScanSource record.
     /// </summary>
@@ -99,7 +126,7 @@ public static class StoragePathMapper
         {
             var host = NormalizeHost(media.StorageEndpoint.Host);
             var share = NormalizeShare(media.StorageEndpoint.ShareName);
-            var baseDir = NormalizeRelativePath(media.StorageEndpoint.BasePath);
+            var baseDir = StripLeadingShareName(share, media.StorageEndpoint.BasePath);
             var shareRel = CombineWithoutDuplicateBaseDir(baseDir, media.RelativePath);
 
             if (string.IsNullOrEmpty(host) || string.IsNullOrEmpty(share))
@@ -184,7 +211,8 @@ public static class StoragePathMapper
                 return false;
             }
 
-            var combined = CombineWithoutDuplicateBaseDir(media.StorageEndpoint.BasePath, media.RelativePath);
+            var shareRelBase = StripLeadingShareName(epShare, media.StorageEndpoint.BasePath);
+            var combined = CombineWithoutDuplicateBaseDir(shareRelBase, media.RelativePath);
             if (string.IsNullOrEmpty(combined))
             {
                 smbPath = string.Empty;

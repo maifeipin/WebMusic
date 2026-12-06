@@ -93,6 +93,36 @@ public class StorageReadRouterTests
         Assert.Equal(
             Path.GetFullPath(Path.Combine(temp.Path, "media", "Album", "Track.wav")),
             res.LocalFullPath);
+
+        // Production DB shape: StorageEndpoint.BasePath includes ShareName ("DataSync/media")
+        // AND MediaFile.RelativePath already starts with "media/". Must resolve cleanly without duplication!
+        var prodEndpoint = new StorageEndpoint
+        {
+            Id = 21,
+            Name = "DSM918-Media",
+            Host = Source22Host,
+            ShareName = Source22Share,
+            BasePath = "DataSync/media"
+        };
+        var prodMedia = new MediaFile
+        {
+            Id = 202,
+            ScanSourceId = 22,
+            StorageEndpointId = 21,
+            StorageEndpoint = prodEndpoint,
+            RelativePath = "media/music/song.flac",
+            FilePath = "media/music/song.flac"
+        };
+        var prodMapping = CreateSource22Mapping(temp.Path);
+        var prodLocal = StoragePathMapper.ResolveLocalPath(source, prodMedia, prodMapping, temp.Path);
+        Assert.True(prodLocal.Success, prodLocal.FailureReason);
+        Assert.Equal(
+            Path.GetFullPath(Path.Combine(temp.Path, "media", "music", "song.flac")),
+            prodLocal.LocalFullPath);
+
+        Assert.True(StoragePathMapper.TryResolveSmbPath(source, prodMedia, out var prodSmbPath, out var usedEp, out var smbErr), smbErr);
+        Assert.True(usedEp);
+        Assert.Equal(@"media\music\song.flac", prodSmbPath);
     }
 
     [Fact]
