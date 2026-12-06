@@ -1,9 +1,15 @@
 using System.Buffers.Binary;
+using System.Security.Claims;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SMBLibrary;
 using SMBLibrary.Client;
+using WebMusic.Backend.Controllers;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Models;
 using WebMusic.Backend.Services;
@@ -187,6 +193,18 @@ public class StorageReadRouterTests
 
         Assert.False(SystemMountProbe.VerifyProcMounts(procMounts, "/mnt/other", Source22Host, Source22Share, out var missingErr));
         Assert.Contains("not found", missingErr, StringComparison.OrdinalIgnoreCase);
+
+        // Unmounted CIFS: /mnt/datasync falls through to enclosing /mnt (ext4) or / (overlay) -> MUST reject!
+        var unmountedProcMounts =
+            "overlay / overlay rw,relatime 0 0\n" +
+            "/dev/sda1 /mnt ext4 rw,relatime 0 0\n" +
+            "tmpfs /mnt/tmp tmpfs rw 0 0\n";
+        Assert.False(SystemMountProbe.VerifyProcMounts(unmountedProcMounts, "/mnt/datasync", Source22Host, Source22Share, out var unmountedErr));
+        Assert.Contains("not CIFS/SMB3", unmountedErr, StringComparison.OrdinalIgnoreCase);
+
+        var rootfsOnlyProcMounts = "overlay / overlay rw,relatime 0 0\n";
+        Assert.False(SystemMountProbe.VerifyProcMounts(rootfsOnlyProcMounts, "/mnt/datasync", Source22Host, Source22Share, out var rootfsErr));
+        Assert.Contains("not CIFS/SMB3", rootfsErr, StringComparison.OrdinalIgnoreCase);
 
         // Cache invalidation test
         var now = new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc);
@@ -507,6 +525,236 @@ public class StorageReadRouterTests
 
         AssertParsedMetadata(traces);
         await AssertZeroWritesAsync(env);
+    }
+
+    // ---------------- P1 regression: default SMB share safety & legacy path preservation ----------------
+
+    [Fact]
+    public async Task DefaultSmb_PreservesLegacyFilePathVerbatim_AndRejectsCrossShareEndpointWithoutStamping()
+    {
+        var openedSmbPaths = new List<string>();
+        var fakeSmb = new FakeSmbService();
+        var options = new StorageReadOptions { Mode = StorageReadMode.Smb };
+        var router = new StorageReadRouter(
+            options,
+            new SystemMountProbe(options),
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (_, _) => { },
+            smbStreamFactory: (_, smbPath) =>
+            {
+                openedSmbPaths.Add(smbPath);
+                return new MemoryStream(BuildValidFlacBytes());
+            });
+
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        var dbOpts = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(conn).Options;
+        using var db = new AppDbContext(dbOpts);
+        db.Database.EnsureCreated();
+
+        var cred = new StorageCredential { Id = 1, Name = "dsm918", Host = Source22Host, AuthData = "{}" };
+        var source = new ScanSource { Id = 22, Name = "DSM918-Media", Path = "DataSync/media", StorageCredentialId = 1, StorageCredential = cred };
+        var otherShareEndpoint = new StorageEndpoint
+        {
+            Id = 99,
+            Name = "OtherShareEndpoint",
+            Host = Source22Host,
+            ShareName = "DifferentShare",
+            BasePath = "music"
+        };
+        db.StorageCredentials.Add(cred);
+        db.ScanSources.Add(source);
+        db.StorageEndpoints.Add(otherShareEndpoint);
+
+        // Legacy row whose FilePath does NOT start with "media/" -> must open verbatim on SMB ("custom\track.flac")
+        db.MediaFiles.Add(new MediaFile
+        {
+            Id = 2001,
+            ScanSourceId = 22,
+            FilePath = "custom/track.flac",
+            MediaType = "audio"
+        });
+        // Row whose StorageEndpoint points to a DIFFERENT share -> must NOT open against DataSync and must NOT be stamped
+        db.MediaFiles.Add(new MediaFile
+        {
+            Id = 2002,
+            ScanSourceId = 22,
+            StorageEndpointId = 99,
+            RelativePath = "song.flac",
+            FilePath = "music/song.flac",
+            MediaType = "audio"
+        });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+
+        using var tempDir = new TempDir();
+        var loadedSource = db.ScanSources.Include(s => s.StorageCredential).Single(s => s.Id == 22);
+        var opt = new AudioBackfillOptions
+        {
+            SourceId = 22,
+            DryRun = false, // Real write mode to prove cross-share row is NOT stamped!
+            StateDirectory = tempDir.Path
+        };
+        var run = new AudioBackfillRun(22);
+        var journal = new AudioBackfillAttemptStore(opt.AttemptJournalPath);
+
+        var service = new AudioBackfillService(
+            opt, run, NullLogger<AudioBackfillService>.Instance,
+            db, fakeSmb, loadedSource, journal, CancellationToken.None,
+            router, allowLocalRouting: true);
+
+        var exitCode = await service.RunAsync();
+        Assert.Equal(AudioBackfillService.ExitFinished, exitCode);
+
+        // Legacy row opened verbatim without prepending "media\"
+        Assert.Single(openedSmbPaths);
+        Assert.Equal(@"custom\track.flac", openedSmbPaths[0]);
+
+        db.ChangeTracker.Clear();
+        var legacyRow = await db.MediaFiles.AsNoTracking().SingleAsync(m => m.Id == 2001);
+        var crossShareRow = await db.MediaFiles.AsNoTracking().SingleAsync(m => m.Id == 2002);
+
+        Assert.NotNull(legacyRow.AudioMetadataCheckedAt);
+        Assert.Equal("Flac Audio", legacyRow.AudioCodec);
+
+        // Cross-share endpoint row was NEVER read from DataSync and NEVER stamped
+        Assert.Null(crossShareRow.AudioMetadataCheckedAt);
+        Assert.Null(crossShareRow.AudioCodec);
+        Assert.Equal(1, run.Counters.Transient);
+    }
+
+    // ---------------- P2 regression: real ScanController + AudioBackfillHostedService dry-run entrypoint ----------------
+
+    [Theory]
+    [InlineData(true)]  // auto + mount available -> local
+    [InlineData(false)] // auto + mount missing -> fallback smb
+    public async Task ScanController_BackfillAudioMetadata_DryRun_RoutesSource22_AndWritesNothing(bool mountAvailable)
+    {
+        using var mountRoot = new TempDir();
+        using var stateDir = new TempDir();
+        if (mountAvailable) SeedMountFiles(mountRoot.Path);
+
+        var configuredMountPath = mountAvailable
+            ? mountRoot.Path
+            : Path.Combine(mountRoot.Path, "missing-cifs-mount");
+
+        using var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        var dbOpts = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(conn).Options;
+
+        using (var seedDb = new AppDbContext(dbOpts))
+        {
+            seedDb.Database.EnsureCreated();
+            var cred = new StorageCredential { Id = 1, Name = "dsm918", Host = Source22Host, AuthData = "{}" };
+            var source = new ScanSource { Id = 22, Name = "DSM918-Media", Path = "DataSync/media", StorageCredentialId = 1, StorageCredential = cred };
+            var endpoint = new StorageEndpoint { Id = 7, Name = "DSM918-DataSync", Host = Source22Host, ShareName = Source22Share, BasePath = Source22BaseDir };
+            seedDb.StorageCredentials.Add(cred);
+            seedDb.ScanSources.Add(source);
+            seedDb.StorageEndpoints.Add(endpoint);
+            seedDb.MediaFiles.Add(new MediaFile { Id = 1001, ScanSourceId = 22, FilePath = "media/Artist/song.flac", MediaType = "audio" });
+            seedDb.MediaFiles.Add(new MediaFile { Id = 1002, ScanSourceId = 22, StorageEndpointId = 7, RelativePath = "Album/track.wav", FilePath = "media/Album/track.wav", MediaType = "audio" });
+            seedDb.SaveChanges();
+        }
+
+        var fakeSmb = new FakeSmbService();
+        var readOptions = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(configuredMountPath, storageEndpointId: 7) }
+        };
+        var router = new StorageReadRouter(
+            readOptions,
+            new SystemMountProbe(readOptions),
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (_, _) => { },
+            smbStreamFactory: (_, smbPath) => OpenFakeSmbPayload(smbPath));
+
+        var services = new ServiceCollection();
+        services.AddScoped(_ => new AppDbContext(dbOpts));
+        services.AddScoped<ISmbService>(_ => fakeSmb);
+        using var sp = services.BuildServiceProvider();
+
+        var stateService = new AudioBackfillStateService();
+        var hostedService = new AudioBackfillHostedService(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            stateService,
+            router,
+            NullLoggerFactory.Instance,
+            NullLogger<AudioBackfillHostedService>.Instance);
+
+        var prevStateEnv = Environment.GetEnvironmentVariable(AudioBackfillOptions.StateDirectoryEnvVar);
+        Environment.SetEnvironmentVariable(AudioBackfillOptions.StateDirectoryEnvVar, stateDir.Path);
+        try
+        {
+            await hostedService.StartAsync(CancellationToken.None);
+
+            using var controllerDb = new AppDbContext(dbOpts);
+            var controller = new ScanController(
+                controllerDb,
+                new BackgroundTaskQueue(),
+                new ScanStateService(),
+                fakeSmb,
+                hostedService,
+                stateService);
+
+            controller.ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity(new[]
+                    {
+                        new Claim(ClaimTypes.NameIdentifier, "1"),
+                        new Claim(ClaimTypes.Role, "Admin")
+                    }, "TestAuth"))
+                }
+            };
+
+            var actionResult = await controller.BackfillAudioMetadata(id: 22, maxFiles: 10, dryRun: true);
+            Assert.IsType<AcceptedResult>(actionResult);
+
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            AudioBackfillProgress? progress = null;
+            while (DateTime.UtcNow < deadline)
+            {
+                progress = stateService.Snapshot(22);
+                if (progress != null && !progress.Active && progress.State != "idle") break;
+                await Task.Delay(25);
+            }
+
+            Assert.NotNull(progress);
+            Assert.Equal("finished", progress!.State);
+            Assert.Equal(AudioBackfillService.ExitFinished, progress.ExitCode);
+            Assert.True(progress.DryRun);
+            Assert.Equal(2, progress.Counters.Ok);
+            Assert.Equal(0, progress.Counters.Stamped);
+
+            if (mountAvailable)
+            {
+                Assert.Equal(StorageReadBackend.Local, progress.ActiveBackend);
+                Assert.Equal(0, fakeSmb.ConnectCount);
+            }
+            else
+            {
+                Assert.Equal(StorageReadBackend.Smb, progress.ActiveBackend);
+                Assert.Contains("mount unavailable", progress.FallbackReason, StringComparison.OrdinalIgnoreCase);
+                Assert.Equal(1, fakeSmb.ConnectCount);
+            }
+
+            using var verifyDb = new AppDbContext(dbOpts);
+            var rows = await verifyDb.MediaFiles.AsNoTracking().ToListAsync();
+            Assert.All(rows, r =>
+            {
+                Assert.Null(r.AudioMetadataCheckedAt);
+                Assert.Null(r.AudioCodec);
+            });
+            Assert.False(File.Exists(Path.Combine(stateDir.Path, "attempts-source22.jsonl")));
+
+            await hostedService.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(AudioBackfillOptions.StateDirectoryEnvVar, prevStateEnv);
+        }
     }
 
     // ---------------- Helpers ----------------

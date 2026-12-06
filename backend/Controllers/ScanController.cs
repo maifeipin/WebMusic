@@ -184,7 +184,8 @@ public class ScanController : ControllerBase
         [FromQuery] int maxAttempts = 3,
         [FromQuery] string? mediaType = null,
         [FromQuery] bool stampMissing = false,
-        [FromQuery] bool retryInRun = false)
+        [FromQuery] bool retryInRun = false,
+        [FromQuery] bool dryRun = false)
     {
         var userId = GetUserId();
         var source = await _context.ScanSources.FindAsync(id);
@@ -203,7 +204,8 @@ public class ScanController : ControllerBase
             MaxAttempts = maxAttempts,
             MediaType = mediaType,
             StampMissing = stampMissing,
-            RetryInRun = retryInRun
+            RetryInRun = retryInRun,
+            DryRun = dryRun
         };
 
         var started = _backfill.Start(options);
@@ -223,9 +225,12 @@ public class ScanController : ControllerBase
 
         return Accepted(new
         {
-            message = "Audio metadata backfill queued in background",
+            message = options.DryRun
+                ? "Audio metadata backfill dry-run queued in background"
+                : "Audio metadata backfill queued in background",
             sourceId = id,
             maxFiles = options.MaxFiles,
+            dryRun = options.DryRun,
             progress = _backfillState.Snapshot(id)
         });
     }

@@ -185,10 +185,13 @@ public sealed class SystemMountProbe : IMountProbe
             if (string.IsNullOrEmpty(mountPoint)) mountPoint = "/";
             var fsType = parts[2];
 
-            // Match exact mount point (or enclosing mount point, preferring the longest match).
+            // Match exact mount point or any enclosing mount point (including "/"),
+            // preferring the longest mount point so an unmounted CIFS target resolves to its
+            // underlying filesystem (e.g. ext4/overlay) and is rejected below.
             var exactMatch = string.Equals(normalizedTarget, mountPoint, StringComparison.Ordinal);
-            var parentMatch = mountPoint != "/" &&
-                              normalizedTarget.StartsWith(mountPoint + "/", StringComparison.Ordinal);
+            var parentMatch = mountPoint == "/"
+                ? normalizedTarget.StartsWith("/", StringComparison.Ordinal)
+                : normalizedTarget.StartsWith(mountPoint + "/", StringComparison.Ordinal);
             if (!exactMatch && !parentMatch) continue;
 
             if (bestMountPoint == null || mountPoint.Length > bestMountPoint.Length)
@@ -205,24 +208,28 @@ public sealed class SystemMountProbe : IMountProbe
             return false;
         }
 
-        // If the mount is CIFS/SMB3, verify the mounted //host/share matches expected host/share.
-        if (bestFsType.Equals("cifs", StringComparison.OrdinalIgnoreCase) ||
-            bestFsType.Equals("smb3", StringComparison.OrdinalIgnoreCase))
+        // Require an active CIFS/SMB3 mount; never accept an underlying local filesystem
+        // (such as ext4, overlay, or tmpfs) after a CIFS share has been unmounted.
+        if (!bestFsType.Equals("cifs", StringComparison.OrdinalIgnoreCase) &&
+            !bestFsType.Equals("smb3", StringComparison.OrdinalIgnoreCase))
         {
-            if (!TryParseUncHostShare(bestDevice, out var mountedHost, out var mountedShare))
-            {
-                error = $"unrecognized cifs mount device '{bestDevice}'";
-                return false;
-            }
+            error = $"mount point '{bestMountPoint}' for '{canonicalMountRoot}' is not CIFS/SMB3 (fsType='{bestFsType}')";
+            return false;
+        }
 
-            var normExpectedHost = StoragePathMapper.NormalizeHost(expectedHost);
-            var normExpectedShare = StoragePathMapper.NormalizeShare(expectedShare);
-            if (!string.Equals(mountedHost, normExpectedHost, StringComparison.OrdinalIgnoreCase) ||
-                !string.Equals(mountedShare, normExpectedShare, StringComparison.OrdinalIgnoreCase))
-            {
-                error = $"mount target mismatch: mounted={mountedHost}/{mountedShare} expected={normExpectedHost}/{normExpectedShare}";
-                return false;
-            }
+        if (!TryParseUncHostShare(bestDevice, out var mountedHost, out var mountedShare))
+        {
+            error = $"unrecognized cifs mount device '{bestDevice}'";
+            return false;
+        }
+
+        var normExpectedHost = StoragePathMapper.NormalizeHost(expectedHost);
+        var normExpectedShare = StoragePathMapper.NormalizeShare(expectedShare);
+        if (!string.Equals(mountedHost, normExpectedHost, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(mountedShare, normExpectedShare, StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"mount target mismatch: mounted={mountedHost}/{mountedShare} expected={normExpectedHost}/{normExpectedShare}";
+            return false;
         }
 
         error = null;

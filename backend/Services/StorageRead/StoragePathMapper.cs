@@ -143,24 +143,67 @@ public static class StoragePathMapper
     }
 
     /// <summary>
-    /// Resolves the SMB share-relative path (backslash-delimited) for opening via SmbSessionStream.
-    /// For legacy records without StorageEndpoint, preserves existing media.FilePath semantics while
-    /// also supporting StorageEndpoint BasePath + RelativePath records.
+    /// Resolves the SMB share-relative path (backslash-delimited) for opening via SmbSessionStream
+    /// on the share already connected for <paramref name="source"/>.
+    ///
+    /// - Legacy records (without StorageEndpoint + RelativePath) preserve the exact existing SMB
+    ///   behavior: <c>media.FilePath.Replace('/', '\\')</c> without altering prefixes.
+    /// - Endpoint-backed records verify that <c>StorageEndpoint.Host</c> and <c>ShareName</c> match
+    ///   <paramref name="source"/> before combining <c>BasePath + RelativePath</c>, preventing reads
+    ///   from the wrong share.
     /// </summary>
-    public static string ResolveSmbPath(ScanSource source, MediaFile media)
+    public static bool TryResolveSmbPath(
+        ScanSource source,
+        MediaFile media,
+        out string smbPath,
+        out bool usedEndpointPath,
+        out string? error)
     {
         if (media.StorageEndpoint != null && !string.IsNullOrWhiteSpace(media.RelativePath))
         {
+            SmbService.ParseSourcePath(source, out var srcServer, out var srcShare, out _);
+            var srcHost = NormalizeHost(srcServer);
+            var srcShareNorm = NormalizeShare(srcShare);
+            var epHost = NormalizeHost(media.StorageEndpoint.Host);
+            var epShare = NormalizeShare(media.StorageEndpoint.ShareName);
+
+            if (string.IsNullOrEmpty(epHost) || string.IsNullOrEmpty(epShare))
+            {
+                smbPath = string.Empty;
+                usedEndpointPath = true;
+                error = "storage endpoint missing host or share";
+                return false;
+            }
+
+            if (!string.Equals(epHost, srcHost, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(epShare, srcShareNorm, StringComparison.OrdinalIgnoreCase))
+            {
+                smbPath = string.Empty;
+                usedEndpointPath = true;
+                error = $"endpoint host/share mismatch with connected SMB source: endpoint={epHost}/{epShare} source={srcHost}/{srcShareNorm}";
+                return false;
+            }
+
             var combined = CombineWithoutDuplicateBaseDir(media.StorageEndpoint.BasePath, media.RelativePath);
-            return combined.Replace('/', '\\');
+            if (string.IsNullOrEmpty(combined))
+            {
+                smbPath = string.Empty;
+                usedEndpointPath = true;
+                error = "endpoint relative path is empty";
+                return false;
+            }
+
+            smbPath = combined.Replace('/', '\\');
+            usedEndpointPath = true;
+            error = null;
+            return true;
         }
 
-        if (TryResolveTargetIdentity(source, media, out var identity, out _) && identity != null)
-        {
-            return identity.ShareRelativePath.Replace('/', '\\');
-        }
-
-        return (media.FilePath ?? string.Empty).Replace('/', '\\');
+        // Legacy default SMB behavior: preserve media.FilePath verbatim (slashes normalized to '\').
+        smbPath = (media.FilePath ?? string.Empty).Replace('/', '\\');
+        usedEndpointPath = false;
+        error = null;
+        return true;
     }
 
     /// <summary>

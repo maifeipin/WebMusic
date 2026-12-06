@@ -177,6 +177,7 @@ public sealed class AudioBackfillService
         }
 
         _session = _readRouter.OpenReadSession(_source, _smb, _ct, _allowLocalRouting);
+        _run.SetBackend(_session.ActiveBackend, _session.FallbackReason);
         if (!EnsureSessionReady("initial", isSessionFailure: false))
         {
             _run.Finish("failed", "SMB connect failed", ExitConnectFailed);
@@ -355,6 +356,7 @@ public sealed class AudioBackfillService
 
             if (!_session.FallbackToSmb(fallbackReason, invalidateMount))
             {
+                _run.SetBackend(_session.ActiveBackend, _session.FallbackReason);
                 SyncReconnects();
                 reason = $"local fallback SMB connect failed ({fallbackReason})";
                 EmitTrace(media, StorageReadBackend.Smb, true, fallbackReason, localResolvedPath, localUsedEndpoint,
@@ -362,6 +364,7 @@ public sealed class AudioBackfillService
                 return Outcome.Transient;
             }
 
+            _run.SetBackend(_session.ActiveBackend, _session.FallbackReason);
             SyncReconnects();
             _sinceReconnect = 0;
         }

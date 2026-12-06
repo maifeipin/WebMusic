@@ -341,15 +341,23 @@ public sealed class StorageReadRouter : IStorageReadRouter
                     throw new LocalMountReadException("local mount mapping missing in session", invalidateMount: true);
                 }
 
-                // If the mapping is bound to a specific StorageEndpointId and the media record
-                // explicitly carries a different StorageEndpointId, reject local routing for it.
-                if (_mapping.StorageEndpointId.HasValue &&
-                    media.StorageEndpointId.HasValue &&
-                    media.StorageEndpointId.Value != _mapping.StorageEndpointId.Value)
+                // Enforce StorageEndpointId binding:
+                // - If mapping is bound ONLY by StorageEndpointId (no ScanSourceId), require media to carry that exact StorageEndpointId.
+                // - If mapping has StorageEndpointId and media also has StorageEndpointId, require them to match.
+                if (_mapping.StorageEndpointId.HasValue)
                 {
-                    throw new LocalMountReadException(
-                        $"endpoint id mismatch: media={media.StorageEndpointId.Value} mapping={_mapping.StorageEndpointId.Value}",
-                        invalidateMount: false);
+                    if (!_mapping.ScanSourceId.HasValue && media.StorageEndpointId != _mapping.StorageEndpointId.Value)
+                    {
+                        throw new LocalMountReadException(
+                            $"endpoint-only mapping requires StorageEndpointId={_mapping.StorageEndpointId.Value} (media has {media.StorageEndpointId?.ToString() ?? "null"})",
+                            invalidateMount: false);
+                    }
+                    if (media.StorageEndpointId.HasValue && media.StorageEndpointId.Value != _mapping.StorageEndpointId.Value)
+                    {
+                        throw new LocalMountReadException(
+                            $"endpoint id mismatch: media={media.StorageEndpointId.Value} mapping={_mapping.StorageEndpointId.Value}",
+                            invalidateMount: false);
+                    }
                 }
 
                 var resolution = StoragePathMapper.ResolveLocalPath(_source, media, _mapping, _canonicalMountRoot);
@@ -404,8 +412,11 @@ public sealed class StorageReadRouter : IStorageReadRouter
                 throw new InvalidOperationException("no SMB session");
             }
 
-            var smbPath = StoragePathMapper.ResolveSmbPath(_source, media);
-            var usedEndpoint = media.StorageEndpoint != null && !string.IsNullOrWhiteSpace(media.RelativePath);
+            if (!StoragePathMapper.TryResolveSmbPath(_source, media, out var smbPath, out var usedEndpoint, out var smbError))
+            {
+                throw new IOException(smbError ?? "unable to resolve SMB path");
+            }
+
             var smbStream = _smbStreamFactory(_store, smbPath);
             return new StorageOpenResult(smbStream, StorageReadBackend.Smb, smbPath, usedEndpoint);
         }

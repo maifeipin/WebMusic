@@ -28,6 +28,9 @@ public sealed class AudioBackfillProgress
     public bool Active { get; init; }
     public int MaxFiles { get; init; }
     public string? MediaType { get; init; }
+    public bool DryRun { get; init; }
+    public string? ActiveBackend { get; init; }
+    public string? FallbackReason { get; init; }
     public DateTime? StartedAt { get; init; }
     public DateTime UpdatedAt { get; init; }
     public DateTime? FinishedAt { get; init; }
@@ -71,6 +74,8 @@ public sealed class AudioBackfillRun
     private int _deadLettered;
     private string? _lastError;
     private string? _stopReason;
+    private string? _activeBackend;
+    private string? _fallbackReason;
     private int? _exitCode;
     private bool _finalized;
 
@@ -114,6 +119,8 @@ public sealed class AudioBackfillRun
             _stopReason = null;
             _exitCode = null;
             _lastError = null;
+            _activeBackend = null;
+            _fallbackReason = null;
             _pendingTotal = 0;
             _consecutiveTransient = 0;
             _deadLettered = 0;
@@ -136,6 +143,17 @@ public sealed class AudioBackfillRun
             _deadLettered = deadLettered;
             _updatedAt = DateTime.UtcNow;
             _watch.Restart();
+        }
+    }
+
+    /// <summary>Records the active storage read backend and any fallback reason (never credentials).</summary>
+    public void SetBackend(string? activeBackend, string? fallbackReason)
+    {
+        lock (_gate)
+        {
+            _activeBackend = activeBackend;
+            _fallbackReason = fallbackReason;
+            _updatedAt = DateTime.UtcNow;
         }
     }
 
@@ -204,6 +222,9 @@ public sealed class AudioBackfillRun
                 Active = ActiveStates.Contains(_state),
                 MaxFiles = _options?.MaxFiles ?? 0,
                 MediaType = _options?.MediaType,
+                DryRun = _options?.DryRun ?? false,
+                ActiveBackend = _activeBackend,
+                FallbackReason = _fallbackReason,
                 StartedAt = _startedAt,
                 UpdatedAt = _updatedAt,
                 FinishedAt = _finishedAt,
