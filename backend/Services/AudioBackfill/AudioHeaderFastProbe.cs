@@ -5,21 +5,23 @@ namespace WebMusic.Backend.Services;
 /// <summary>
 /// Fast, header-only audio stream probe for large lossless containers (.flac, .wav).
 ///
-/// Why this exists:
-///   TagLib.File.Create() parses full metadata including embedded album art (130-876 KB id3 chunks
-///   at the end of 45-77 MB WAVs, or PICTURE blocks + EOF ID3v1 seeks on 30-60 MB FLACs). Over SMB
-///   against spinning HDDs under contention, those 15-30+ synchronous RPCs and cold EOF seeks push
-///   latency over the SMB2 response timeout.
+/// Strict boundary validation is enforced:
+///   - FLAC: must start with "fLaC", and its FIRST metadata block must be STREAMINFO (type 0)
+///     with an exact declared length of 34 bytes, fully contained within both the read buffer and
+///     the underlying stream length.
+///   - WAV: must have valid "RIFF"/"WAVE" header whose declared RIFF bounds fit within actual
+///     stream length, and a "fmt " chunk whose declared bounds fit within both the RIFF payload,
+///     the read buffer, and the actual stream length.
 ///
-///   AudioBackfillService only needs stream properties (codec, bitrate, sample rate, bit depth,
-///   channels), which live in the first 4 KB of FLAC (STREAMINFO) and first 64 KB of WAV (fmt ).
-///   When the header is non-standard (e.g. ID3-prepended FLAC, compressed WAV, or fmt after 64 KB),
-///   this probe returns false and the caller seamlessly falls back to TagLib.
+/// Any truncated, malformed, or non-standard header returns false so the caller seamlessly falls
+/// back to TagLib.
 /// </summary>
 public static class AudioHeaderFastProbe
 {
     private const int FlacProbeBytes = 4096;
     private const int WavProbeBytes = 65536;
+    private const int FlacStreamInfoLength = 34;
+    private const int FlacMinHeaderBytes = 4 + 4 + FlacStreamInfoLength; // "fLaC" + block header + 34B STREAMINFO
 
     public static bool TryRead(Stream stream, string filePath, out AudioStreamProbe? probe)
     {
@@ -41,66 +43,62 @@ public static class AudioHeaderFastProbe
     private static bool TryReadFlac(Stream stream, out AudioStreamProbe? probe)
     {
         probe = null;
+        var fileLength = stream.Length;
+        if (fileLength < FlacMinHeaderBytes) return false;
+
         stream.Seek(0, SeekOrigin.Begin);
         var buf = new byte[FlacProbeBytes];
         var read = ReadUpTo(stream, buf, buf.Length);
-        if (read < 42) return false;
+        if (read < FlacMinHeaderBytes) return false;
 
         // Standard FLAC magic: "fLaC". If an ID3v2 header is prepended, fall back to TagLib.
         if (buf[0] != (byte)'f' || buf[1] != (byte)'L' || buf[2] != (byte)'a' || buf[3] != (byte)'C')
             return false;
 
-        var offset = 4;
-        while (offset + 4 <= read)
+        // Per FLAC spec, the FIRST metadata block MUST be STREAMINFO (type 0) of exact length 34.
+        var blockType = buf[4] & 0x7F;
+        var blockLen = (buf[5] << 16) | (buf[6] << 8) | buf[7];
+        if (blockType != 0 || blockLen != FlacStreamInfoLength)
+            return false;
+
+        const int offset = 8;
+        if (offset + FlacStreamInfoLength > read || offset + FlacStreamInfoLength > fileLength)
+            return false;
+
+        var sampleRate = (buf[offset + 10] << 12)
+                       | (buf[offset + 11] << 4)
+                       | (buf[offset + 12] >> 4);
+        var channels = ((buf[offset + 12] >> 1) & 0x07) + 1;
+        var bitDepth = (((buf[offset + 12] & 0x01) << 4) | (buf[offset + 13] >> 4)) + 1;
+        var totalSamples = ((long)(buf[offset + 13] & 0x0F) << 32)
+                         | ((long)buf[offset + 14] << 24)
+                         | ((long)buf[offset + 15] << 16)
+                         | ((long)buf[offset + 16] << 8)
+                         | buf[offset + 17];
+
+        if (sampleRate <= 0 || channels <= 0 || bitDepth <= 0) return false;
+
+        int? bitrateKbps = null;
+        if (totalSamples > 0 && fileLength > 0)
         {
-            var headerByte = buf[offset];
-            var isLast = (headerByte & 0x80) != 0;
-            var blockType = headerByte & 0x7F;
-            var blockLen = (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3];
-            offset += 4;
-
-            if (blockType == 0) // STREAMINFO
+            var durationSec = totalSamples / (double)sampleRate;
+            if (durationSec > 0)
             {
-                if (blockLen < 18 || offset + 18 > read) return false;
-
-                var sampleRate = (buf[offset + 10] << 12)
-                               | (buf[offset + 11] << 4)
-                               | (buf[offset + 12] >> 4);
-                var channels = ((buf[offset + 12] >> 1) & 0x07) + 1;
-                var bitDepth = (((buf[offset + 12] & 0x01) << 4) | (buf[offset + 13] >> 4)) + 1;
-                var totalSamples = ((long)(buf[offset + 13] & 0x0F) << 32)
-                                 | ((long)buf[offset + 14] << 24)
-                                 | ((long)buf[offset + 15] << 16)
-                                 | ((long)buf[offset + 16] << 8)
-                                 | buf[offset + 17];
-
-                if (sampleRate <= 0 || channels <= 0 || bitDepth <= 0) return false;
-
-                int? bitrateKbps = null;
-                if (totalSamples > 0 && stream.Length > 0)
-                {
-                    var durationSec = totalSamples / (double)sampleRate;
-                    if (durationSec > 0)
-                    {
-                        var kbps = (int)Math.Round(stream.Length * 8.0 / durationSec / 1000.0);
-                        if (kbps > 0) bitrateKbps = kbps;
-                    }
-                }
-
-                probe = new AudioStreamProbe("Flac Audio", bitrateKbps, sampleRate, bitDepth, channels);
-                return true;
+                var kbps = (int)Math.Round(fileLength * 8.0 / durationSec / 1000.0);
+                if (kbps > 0) bitrateKbps = kbps;
             }
-
-            if (isLast || blockLen < 0 || offset + blockLen > read) break;
-            offset += blockLen;
         }
 
-        return false;
+        probe = new AudioStreamProbe("Flac Audio", bitrateKbps, sampleRate, bitDepth, channels);
+        return true;
     }
 
     private static bool TryReadWav(Stream stream, out AudioStreamProbe? probe)
     {
         probe = null;
+        var fileLength = stream.Length;
+        if (fileLength < 36) return false;
+
         stream.Seek(0, SeekOrigin.Begin);
         var buf = new byte[WavProbeBytes];
         var read = ReadUpTo(stream, buf, buf.Length);
@@ -113,56 +111,65 @@ public static class AudioHeaderFastProbe
             return false;
         }
 
+        // Validate RIFF declared size against minimum WAVE size (28 = "WAVE" + 8B fmt header + 16B fmt body)
+        // and actual file length (reject truncated files where declared RIFF extends past EOF).
+        var riffPayloadSize = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(4, 4));
+        if (riffPayloadSize < 28) return false;
+        var riffEnd = 8L + riffPayloadSize;
+        if (riffEnd > fileLength) return false;
+
+        var scanLimit = (int)Math.Min(read, riffEnd);
         var offset = 12;
-        while (offset + 8 <= read)
+        while (offset + 8 <= scanLimit)
         {
             var isFmt = buf[offset] == (byte)'f'
                      && buf[offset + 1] == (byte)'m'
                      && buf[offset + 2] == (byte)'t'
                      && buf[offset + 3] == (byte)' ';
             var chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(offset + 4, 4));
-            offset += 8;
+            var chunkDataStart = (long)offset + 8;
+            var chunkDataEnd = chunkDataStart + chunkSize;
+
+            // Every chunk encountered must fit within the declared RIFF boundary and actual file length.
+            if (chunkDataEnd > riffEnd || chunkDataEnd > fileLength) return false;
 
             if (isFmt)
             {
-                if (chunkSize < 16 || offset + 16 > read) return false;
+                if (chunkSize < 16 || chunkDataEnd > scanLimit) return false;
 
-                var audioFormat = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(offset, 2));
+                var body = (int)chunkDataStart;
+                var audioFormat = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(body, 2));
                 // Fast-path standard uncompressed PCM (1) and IEEE Float (3); let TagLib handle exotic codecs.
                 if (audioFormat != 1 && audioFormat != 3) return false;
 
-                var channels = (int)BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(offset + 2, 2));
-                var sampleRate = (int)BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(offset + 4, 4));
-                var byteRate = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(offset + 8, 4));
-                var bitDepth = (int)BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(offset + 14, 2));
+                var channels = (int)BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(body + 2, 2));
+                var sampleRate = (int)BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(body + 4, 4));
+                var byteRate = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(body + 8, 4));
+                var bitDepth = (int)BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(body + 14, 2));
 
-                if (sampleRate <= 0 || channels <= 0) return false;
+                if (sampleRate <= 0 || channels <= 0 || bitDepth <= 0) return false;
 
                 int? bitrateKbps = null;
                 if (byteRate > 0)
                 {
                     bitrateKbps = (int)Math.Round(byteRate * 8.0 / 1000.0);
                 }
-                else if (bitDepth > 0)
+                else
                 {
                     bitrateKbps = (int)Math.Round(sampleRate * (double)channels * bitDepth / 1000.0);
                 }
                 if (bitrateKbps <= 0) bitrateKbps = null;
 
                 var codec = audioFormat == 3 ? "IEEE Float Audio" : "PCM Audio";
-                probe = new AudioStreamProbe(
-                    codec,
-                    bitrateKbps,
-                    sampleRate,
-                    bitDepth > 0 ? bitDepth : null,
-                    channels);
+                probe = new AudioStreamProbe(codec, bitrateKbps, sampleRate, bitDepth, channels);
                 return true;
             }
 
             // RIFF chunks are word-aligned (2-byte boundary).
             var advance = (long)chunkSize + (chunkSize & 1u);
-            if (advance <= 0 || offset + advance > read) break;
-            offset += (int)advance;
+            var nextOffset = chunkDataStart + advance;
+            if (nextOffset <= offset || nextOffset > scanLimit) break;
+            offset = (int)nextOffset;
         }
 
         return false;

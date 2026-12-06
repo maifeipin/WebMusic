@@ -66,6 +66,12 @@ public sealed class AudioBackfillOptions
     /// </summary>
     public string? MediaType { get; set; }
 
+    /// <summary>
+    /// Read-only verification mode: performs routing, file open, and audio metadata parsing without
+    /// mutating the database or writing to the attempt journal.
+    /// </summary>
+    public bool DryRun { get; set; }
+
     /// <summary>Directory holding the per-source attempt journal.</summary>
     public string StateDirectory { get; set; } = DefaultStateDirectory();
 
@@ -109,6 +115,7 @@ public sealed class AudioBackfillOptions
         RetryInRun = RetryInRun,
         StampMissing = StampMissing,
         MediaType = MediaType,
+        DryRun = DryRun,
         StateDirectory = StateDirectory
     };
 }

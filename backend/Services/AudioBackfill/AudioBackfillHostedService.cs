@@ -1,6 +1,7 @@
 using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using WebMusic.Backend.Data;
+using WebMusic.Backend.Services.StorageRead;
 
 namespace WebMusic.Backend.Services;
 
@@ -33,17 +34,20 @@ public sealed class AudioBackfillHostedService : BackgroundService
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly AudioBackfillStateService _state;
+    private readonly IStorageReadRouter _readRouter;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<AudioBackfillHostedService> _logger;
 
     public AudioBackfillHostedService(
         IServiceScopeFactory scopeFactory,
         AudioBackfillStateService state,
+        IStorageReadRouter readRouter,
         ILoggerFactory loggerFactory,
         ILogger<AudioBackfillHostedService> logger)
     {
         _scopeFactory = scopeFactory;
         _state = state;
+        _readRouter = readRouter;
         _loggerFactory = loggerFactory;
         _logger = logger;
     }
@@ -142,6 +146,9 @@ public sealed class AudioBackfillHostedService : BackgroundService
         // resumable rather than half-committed.
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, run.Token);
 
+        // V1 read-routing scope: only source 22 is eligible; source 19 and all others stay on SMB.
+        var allowLocalRouting = _readRouter.IsLocalRoutingEligible(source);
+
         var service = new AudioBackfillService(
             options,
             run,
@@ -150,7 +157,9 @@ public sealed class AudioBackfillHostedService : BackgroundService
             smb,
             source,
             journal,
-            linked.Token);
+            linked.Token,
+            _readRouter,
+            allowLocalRouting);
 
         var exitCode = await service.RunAsync();
         _logger.LogInformation("Audio backfill for source {SourceId} exited with code {ExitCode}.",

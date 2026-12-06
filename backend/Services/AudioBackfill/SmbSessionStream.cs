@@ -4,6 +4,29 @@ using SMBLibrary.Client;
 namespace WebMusic.Backend.Services;
 
 /// <summary>
+/// Shared classifier for SMB NTStatus codes so both SmbSessionStream (handle cleanup on dispose)
+/// and AudioBackfillService (session rebuild &amp; retry backoff) make identical decisions about
+/// whether the underlying SMB session is suspect and about to be discarded.
+/// </summary>
+public static class SmbSessionErrorClassifier
+{
+    private static readonly HashSet<string> SessionSuspectStatuses = new(StringComparer.Ordinal)
+    {
+        "STATUS_IO_TIMEOUT",
+        "STATUS_IO_DEVICE_ERROR",
+        "STATUS_BAD_NETWORK_PATH",
+        "STATUS_NETWORK_NAME_DELETED",
+        "STATUS_NETWORK_UNREACHABLE",
+        "STATUS_CONNECTION_DISCONNECTED",
+        "STATUS_USER_SESSION_DELETED",
+        "STATUS_UNEXPECTED_NETWORK_ERROR"
+    };
+
+    public static bool IsSessionSuspect(NTStatus status) =>
+        SessionSuspectStatuses.Contains(status.ToString());
+}
+
+/// <summary>
 /// An SMB operation returned a non-success NTStatus. The raw status is preserved so the caller can
 /// classify the failure as transient (retry on a later run) or permanent (stop retrying).
 /// </summary>
@@ -21,29 +44,18 @@ public sealed class SmbStatusException : IOException
 /// <summary>
 /// Read-only stream over a file on an ALREADY-ESTABLISHED SMB session.
 ///
-/// Why this type exists instead of <see cref="ISmbService.OpenFile"/>:
-///   OpenFile() builds a brand-new SMB session for every single file, and SmbFileStream.Dispose()
-///   calls client.Disconnect(). For a 137k-file backfill that means 137k TCP connects + protocol
-///   negotiation + session setup + tree connect. Measured cost was ~3 s per file, and the resulting
-///   session churn produced a 40-70% STATUS_IO_TIMEOUT rate on the NAS. Reusing one session per
-///   batch measured 2.8% on the same file set.
-///
 /// This stream deliberately does NOT disconnect on dispose: the session is owned by the backfill
-/// run and reused across a whole batch. Only the per-file handle is closed here, always.
-///
-/// ShareAccess.Read is kept (not None) for the same reason SmbFileStream uses it: the player and
-/// the "play and cache" downloader open the same file concurrently, and an exclusive handle turns
-/// into STATUS_SHARING_VIOLATION -> null -> HTTP 404.
+/// run and reused across a whole batch. Only the per-file handle is closed here — EXCEPT when the
+/// stream recorded a session-suspect error (shared with <see cref="SmbSessionErrorClassifier"/>),
+/// where the caller is discarding the stalled session anyway and calling CloseFile would incur a
+/// second full timeout. Normal file-level errors still close the handle cleanly.
 /// </summary>
 public sealed class SmbSessionStream : Stream
 {
-    /// <summary>
-    /// Cap on a single SMB ReadFile request. TagLib occasionally asks for very large spans; issuing
-    /// one huge read is both slower to recover from and more likely to hit a server-side timeout.
-    /// </summary>
     private const int MaxChunk = 65536;
 
-    private readonly SMB2FileStore _store;
+    private readonly Func<object, long, int, (NTStatus Status, byte[]? Data)> _readOp;
+    private readonly Action<object> _closeOp;
     private object? _handle;
     private long _position;
     private readonly long _length;
@@ -51,17 +63,12 @@ public sealed class SmbSessionStream : Stream
 
     /// <summary>
     /// Last NTStatus that made an operation fail, or null if none did.
-    ///
-    /// This exists because TagLib catches exceptions from the underlying stream and rethrows its own
-    /// (e.g. CorruptFileException). Without this flag a transient SMB timeout surfacing during a
-    /// TagLib parse would be misclassified as "file is corrupt" and permanently stamped as checked.
-    /// The caller always consults this before trusting the exception type it caught.
     /// </summary>
     public NTStatus? LastError { get; private set; }
 
     public SmbSessionStream(SMB2FileStore store, string uncPath)
     {
-        _store = store ?? throw new ArgumentNullException(nameof(store));
+        if (store == null) throw new ArgumentNullException(nameof(store));
 
         var status = store.CreateFile(
             out _handle, out _,
@@ -88,9 +95,28 @@ public sealed class SmbSessionStream : Stream
         }
         else
         {
-            // Length is only used for SeekOrigin.End; TagLib does not depend on it for header reads.
             _length = 0;
         }
+
+        _readOp = (handle, pos, want) =>
+        {
+            var st = store.ReadFile(out byte[] data, handle, pos, want);
+            return (st, data);
+        };
+        _closeOp = handle => store.CloseFile(handle);
+    }
+
+    /// <summary>Internal constructor for deterministic unit testing of Read/Dispose handle cleanup.</summary>
+    internal SmbSessionStream(
+        object handle,
+        long length,
+        Func<object, long, int, (NTStatus Status, byte[]? Data)> readOp,
+        Action<object> closeOp)
+    {
+        _handle = handle ?? throw new ArgumentNullException(nameof(handle));
+        _length = length;
+        _readOp = readOp ?? throw new ArgumentNullException(nameof(readOp));
+        _closeOp = closeOp ?? throw new ArgumentNullException(nameof(closeOp));
     }
 
     public override bool CanRead => true;
@@ -115,7 +141,7 @@ public sealed class SmbSessionStream : Stream
         while (total < count)
         {
             var want = Math.Min(count - total, MaxChunk);
-            var status = _store.ReadFile(out byte[] data, _handle, _position, want);
+            var (status, data) = _readOp(_handle, _position, want);
 
             if (status == NTStatus.STATUS_END_OF_FILE) break;
 
@@ -131,7 +157,6 @@ public sealed class SmbSessionStream : Stream
             total += data.Length;
             _position += data.Length;
 
-            // Short read: hand what we have back to the caller rather than spinning on the server.
             if (data.Length < want) break;
         }
 
@@ -161,12 +186,12 @@ public sealed class SmbSessionStream : Stream
             _disposed = true;
             if (_handle != null)
             {
-                // When an SMB RPC already failed (especially STATUS_IO_TIMEOUT), issuing CloseFile on
-                // the same stalled session triggers a second full timeout wait. Skip CloseFile and let
-                // the caller's session reconnect/teardown release server-side handles.
-                if (LastError == null)
+                // Skip CloseFile ONLY when the recorded error proves the SMB session itself is
+                // suspect and will be discarded. Normal file-level errors still close the handle.
+                var skipClose = LastError is NTStatus st && SmbSessionErrorClassifier.IsSessionSuspect(st);
+                if (!skipClose)
                 {
-                    try { _store.CloseFile(_handle); }
+                    try { _closeOp(_handle); }
                     catch { /* session teardown cleans up whatever is left */ }
                 }
                 _handle = null;

@@ -131,6 +131,12 @@ builder.Services.AddCors(options =>
 
 // Services
 builder.Services.AddScoped<WebMusic.Backend.Services.ISmbService, WebMusic.Backend.Services.SmbService>();
+builder.Services.AddSingleton(sp =>
+    WebMusic.Backend.Services.StorageRead.StorageReadOptions.LoadFromConfiguration(
+        sp.GetRequiredService<IConfiguration>(),
+        sp.GetRequiredService<ILoggerFactory>().CreateLogger("StorageReadOptions")));
+builder.Services.AddSingleton<WebMusic.Backend.Services.StorageRead.IMountProbe, WebMusic.Backend.Services.StorageRead.SystemMountProbe>();
+builder.Services.AddSingleton<WebMusic.Backend.Services.StorageRead.IStorageReadRouter, WebMusic.Backend.Services.StorageRead.StorageReadRouter>();
 builder.Services.AddMemoryCache();
 builder.Services.AddScoped<WebMusic.Backend.Services.ScannerService>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.BackgroundTaskQueue>();

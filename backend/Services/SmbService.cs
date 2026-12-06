@@ -338,7 +338,7 @@ public class SmbService : ISmbService
         return MediaFileFilter.IsSupportedMediaFile(fileName);
     }
 
-    private void ParseSourcePath(ScanSource source, out string server, out string share, out string baseDir)
+    public static void ParseSourcePath(ScanSource source, out string server, out string share, out string baseDir)
     {
         server = "";
         share = "";

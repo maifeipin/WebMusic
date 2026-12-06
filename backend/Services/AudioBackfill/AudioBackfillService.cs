@@ -1,11 +1,30 @@
-using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using SMBLibrary;
-using SMBLibrary.Client;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Models;
+using WebMusic.Backend.Services.StorageRead;
 
 namespace WebMusic.Backend.Services;
+
+/// <summary>
+/// Diagnostic trace emitted per processed file (used for read-only dry-run verification).
+/// </summary>
+public sealed record AudioBackfillFileTrace(
+    long MediaId,
+    string FilePath,
+    string BackendUsed,
+    bool FellBackToSmb,
+    string? FallbackReason,
+    string? ResolvedPath,
+    bool UsedEndpointPath,
+    string Outcome,
+    string Reason,
+    string? Codec,
+    int? SampleRateHz,
+    int? BitDepth,
+    int? Channels,
+    int? BitrateKbps);
 
 /// <summary>
 /// Resumable audio-metadata backfill for one scan source.
@@ -24,8 +43,9 @@ namespace WebMusic.Backend.Services;
 ///      MaxAttempts, so a permanently unreadable file cannot be retried forever.
 ///   4. CIRCUIT BREAKER - if the NAS is degraded (40-70% STATUS_IO_TIMEOUT was measured on a sick
 ///      NAS) the run aborts instead of grinding through 137k files and churning the NAS.
-///   5. ONE SMB SESSION PER BATCH - ISmbService.OpenFile() connects per file; that was ~3 s/file
-///      and a 40-70% timeout rate. Reusing one session measured 2.8% on the same file set.
+///   5. ONE READ SESSION PER RUN - the shared read-routing layer chooses local mount (when opted in
+///      via mode=auto with a verified mapping) or reuses a single SMB session, falling back from
+///      local to SMB on mount/read errors without duplicating parse logic.
 ///   6. A FAILED SAVE ABORTS THE RUN - SaveChanges is transactional, so a failure means nothing was
 ///      persisted. The loop keeps the tracked changes and returns non-zero. It must never report
 ///      completion after losing writes. The change tracker is cleared only at page boundaries:
@@ -52,21 +72,6 @@ public sealed class AudioBackfillService
         "STATUS_NO_SUCH_FILE"
     };
 
-    // Statuses where rebuilding the SMB session is worth trying before the next file.
-    // Compared by name rather than by enum member so this does not depend on which NTStatus
-    // members the pinned SMBLibrary version happens to expose.
-    private static readonly HashSet<string> SessionSuspectStatuses = new(StringComparer.Ordinal)
-    {
-        "STATUS_IO_TIMEOUT",
-        "STATUS_IO_DEVICE_ERROR",
-        "STATUS_BAD_NETWORK_PATH",
-        "STATUS_NETWORK_NAME_DELETED",
-        "STATUS_NETWORK_UNREACHABLE",
-        "STATUS_CONNECTION_DISCONNECTED",
-        "STATUS_USER_SESSION_DELETED",
-        "STATUS_UNEXPECTED_NETWORK_ERROR"
-    };
-
     private readonly AudioBackfillOptions _opt;
     private readonly AudioBackfillRun _run;
     private readonly ILogger<AudioBackfillService> _logger;
@@ -75,11 +80,12 @@ public sealed class AudioBackfillService
     private readonly ScanSource _source;
     private readonly AudioBackfillAttemptStore _state;
     private readonly CancellationToken _ct;
+    private readonly IStorageReadRouter _readRouter;
+    private readonly bool _allowLocalRouting;
+    private readonly Action<AudioBackfillFileTrace>? _onFileProcessed;
 
-    private ISMBClient? _client;
-    private SMB2FileStore? _store;
+    private IStorageReadSession? _session;
     private int _sinceReconnect;
-    private bool _sessionSuspect;
     private int _sinceSave;
 
     private readonly Queue<bool> _window = new();
@@ -91,6 +97,9 @@ public sealed class AudioBackfillService
 
     private AudioBackfillCounters Counters => _run.Counters;
 
+    public string? ActiveBackend => _session?.ActiveBackend;
+    public string? FallbackReason => _session?.FallbackReason;
+
     public AudioBackfillService(
         AudioBackfillOptions options,
         AudioBackfillRun run,
@@ -99,7 +108,10 @@ public sealed class AudioBackfillService
         ISmbService smb,
         ScanSource source,
         AudioBackfillAttemptStore state,
-        CancellationToken ct)
+        CancellationToken ct,
+        IStorageReadRouter? readRouter = null,
+        bool allowLocalRouting = false,
+        Action<AudioBackfillFileTrace>? onFileProcessed = null)
     {
         _opt = options;
         _run = run;
@@ -109,6 +121,18 @@ public sealed class AudioBackfillService
         _source = source;
         _state = state;
         _ct = ct;
+        _readRouter = readRouter ?? CreateDefaultSmbRouter();
+        _allowLocalRouting = allowLocalRouting;
+        _onFileProcessed = onFileProcessed;
+    }
+
+    private static IStorageReadRouter CreateDefaultSmbRouter()
+    {
+        var opts = new StorageReadOptions { Mode = StorageReadMode.Smb };
+        return new StorageReadRouter(
+            opts,
+            new SystemMountProbe(opts),
+            NullLogger<StorageReadRouter>.Instance);
     }
 
     public async Task<int> RunAsync()
@@ -119,9 +143,8 @@ public sealed class AudioBackfillService
         }
         finally
         {
-            // The SMB session is owned by this run, not by the scoped SmbService: leaving it open
-            // would leak a tree connect for the lifetime of the process.
-            Disconnect();
+            // The read session (and any SMB connection it owns) is scoped to this run.
+            _session?.Dispose();
         }
     }
 
@@ -135,11 +158,11 @@ public sealed class AudioBackfillService
             "maxFiles={MaxFiles} commitEvery={CommitEvery} maxAttempts={MaxAttempts} " +
             "failThreshold={FailThreshold}% window={Window} consecutiveFail={ConsecutiveFail} " +
             "reconnectEvery={ReconnectEvery} retryInRun={RetryInRun} stampMissing={StampMissing} " +
-            "mediaType={MediaType} journal={Journal}",
+            "mediaType={MediaType} dryRun={DryRun} journal={Journal}",
             _opt.SourceId, _source.Name, _source.StorageCredential?.Host, _source.Path, _opt.Batch,
             _opt.MaxFiles, _opt.CommitEvery, _opt.MaxAttempts, _opt.FailThresholdPct, _opt.WindowSize,
             _opt.ConsecutiveFail, _opt.ReconnectEvery, _opt.RetryInRun, _opt.StampMissing,
-            _opt.MediaType ?? "-", _opt.AttemptJournalPath);
+            _opt.MediaType ?? "-", _opt.DryRun, _opt.AttemptJournalPath);
 
         _logger.LogInformation(
             "Audio backfill pending rows (AudioMetadataCheckedAt IS NULL) = {Pending}; dead-lettered in journal = {Dead}",
@@ -153,7 +176,8 @@ public sealed class AudioBackfillService
                 "rows. The pending count above therefore overestimates for this run.");
         }
 
-        if (!ConnectWithRetry("initial"))
+        _session = _readRouter.OpenReadSession(_source, _smb, _ct, _allowLocalRouting);
+        if (!EnsureSessionReady("initial", isSessionFailure: false))
         {
             _run.Finish("failed", "SMB connect failed", ExitConnectFailed);
             return ExitConnectFailed;
@@ -199,9 +223,12 @@ public sealed class AudioBackfillService
                     continue;
                 }
 
-                if (_sessionSuspect || _sinceReconnect >= _opt.ReconnectEvery)
+                if (_session.ActiveBackend == StorageReadBackend.Smb &&
+                    (_session.IsSmbSessionSuspect || _sinceReconnect >= _opt.ReconnectEvery))
                 {
-                    if (!ConnectWithRetry(_sessionSuspect ? "session suspect" : "periodic"))
+                    var isSessionFailure = _session.IsSmbSessionSuspect;
+                    var why = isSessionFailure ? "session suspect" : "periodic";
+                    if (!EnsureSessionReady(why, isSessionFailure))
                     {
                         if (!await FlushAsync()) return Abort("save failed", ExitFatal);
                         _run.Finish("failed", "SMB connect failed", ExitConnectFailed);
@@ -260,6 +287,7 @@ public sealed class AudioBackfillService
 
     private Task<List<MediaFile>> FetchPageAsync(long afterId) =>
         _db.MediaFiles
+            .Include(m => m.StorageEndpoint)
             .Where(m => m.ScanSourceId == _opt.SourceId
                         && !m.IsDeleted
                         && m.AudioMetadataCheckedAt == null
@@ -280,7 +308,8 @@ public sealed class AudioBackfillService
         if (outcome != Outcome.Transient || !_opt.RetryInRun) return outcome;
 
         _logger.LogDebug("id={Id} retrying once in-run after: {Reason}", media.Id, reason);
-        if (!ConnectWithRetry("retry-in-run")) return outcome;
+        var isSessionFailure = _session != null && _session.IsSmbSessionSuspect;
+        if (!EnsureSessionReady("retry-in-run", isSessionFailure)) return outcome;
 
         var second = ProcessOne(media, out var reason2);
         if (second != Outcome.Transient) reason = reason2;
@@ -289,54 +318,152 @@ public sealed class AudioBackfillService
 
     private Outcome ProcessOne(MediaFile media, out string reason)
     {
-        SmbSessionStream? stream = null;
-        try
+        if (_session == null)
         {
-            if (_store == null)
+            reason = "no storage read session";
+            return Outcome.Transient;
+        }
+
+        var fellBackToSmb = false;
+        string? fallbackReason = null;
+
+        // If the session is currently on "local", try local first; on open or mid-read failure,
+        // dispose the local stream, switch the session to SMB, re-open the same file from offset 0,
+        // and re-parse through the shared probe pipeline.
+        if (_session.ActiveBackend == StorageReadBackend.Local)
+        {
+            var localResult = TryProcessOnCurrentBackend(
+                media,
+                out var localOutcome,
+                out var localReason,
+                out var localAudio,
+                out var localResolvedPath,
+                out var localUsedEndpoint,
+                out var localFailureReason,
+                out var invalidateMount);
+
+            if (localResult)
             {
-                reason = "no SMB session";
+                EmitTrace(media, StorageReadBackend.Local, false, null, localResolvedPath, localUsedEndpoint,
+                    localOutcome, localReason, localAudio);
+                reason = localReason;
+                return localOutcome;
+            }
+
+            fellBackToSmb = true;
+            fallbackReason = localFailureReason ?? "local read failed";
+
+            if (!_session.FallbackToSmb(fallbackReason, invalidateMount))
+            {
+                SyncReconnects();
+                reason = $"local fallback SMB connect failed ({fallbackReason})";
+                EmitTrace(media, StorageReadBackend.Smb, true, fallbackReason, localResolvedPath, localUsedEndpoint,
+                    Outcome.Transient, reason, null);
                 return Outcome.Transient;
             }
 
-            stream = new SmbSessionStream(_store, media.FilePath.Replace('/', '\\'));
-            if (stream.CanSeek) stream.Seek(0, SeekOrigin.Begin);
+            SyncReconnects();
+            _sinceReconnect = 0;
+        }
 
-            AudioStreamProbe? audio = null;
-            if (!AudioHeaderFastProbe.TryRead(stream, media.FilePath, out audio))
+        TryProcessOnCurrentBackend(
+            media,
+            out var smbOutcome,
+            out var smbReason,
+            out var smbAudio,
+            out var smbResolvedPath,
+            out var smbUsedEndpoint,
+            out _,
+            out _);
+
+        EmitTrace(media, _session.ActiveBackend, fellBackToSmb, fallbackReason ?? _session.FallbackReason,
+            smbResolvedPath, smbUsedEndpoint, smbOutcome, smbReason, smbAudio);
+        reason = smbReason;
+        return smbOutcome;
+    }
+
+    /// <summary>
+    /// Attempts to open and probe <paramref name="media"/> on the session's active backend.
+    /// Returns false ONLY when the active backend is "local" and a local open/read failure occurred
+    /// so the caller should dispose the local stream, fall back to SMB, and re-open from offset 0.
+    /// </summary>
+    private bool TryProcessOnCurrentBackend(
+        MediaFile media,
+        out Outcome outcome,
+        out string reason,
+        out AudioStreamProbe? parsedAudio,
+        out string? resolvedPath,
+        out bool usedEndpointPath,
+        out string? localFailureReason,
+        out bool invalidateMount)
+    {
+        outcome = Outcome.Transient;
+        reason = string.Empty;
+        parsedAudio = null;
+        resolvedPath = null;
+        usedEndpointPath = false;
+        localFailureReason = null;
+        invalidateMount = false;
+
+        var isLocal = _session!.ActiveBackend == StorageReadBackend.Local;
+        Stream? rawStream = null;
+        ErrorTrackingReadStream? trackingStream = null;
+
+        try
+        {
+            var opened = _session.OpenRead(media);
+            rawStream = opened.Stream;
+            resolvedPath = opened.ResolvedPath;
+            usedEndpointPath = opened.UsedEndpointPath;
+
+            Stream probeStream = rawStream;
+            if (isLocal)
             {
-                if (stream.CanSeek) stream.Seek(0, SeekOrigin.Begin);
-                // Buffer TagLib's many tiny 4B/18B reads into 64 KB SMB2 RPCs.
-                using var buffered = new BufferedStream(stream, 65536);
-                var abstraction = new StreamFileAbstraction(media.FilePath, buffered);
-                using var tfile = TagLib.File.Create(abstraction);
-                audio = tfile.Properties != null ? AudioStreamProbe.Read(tfile.Properties) : null;
+                trackingStream = new ErrorTrackingReadStream(rawStream);
+                probeStream = trackingStream;
             }
+
+            var audio = ProbeAudioStream(probeStream, media.FilePath);
+            parsedAudio = audio;
 
             if (audio != null)
             {
-                media.AudioCodec = audio.Codec;
-                if (audio.BitrateKbps.HasValue) media.BitrateKbps = audio.BitrateKbps;
-                if (audio.SampleRateHz.HasValue) media.SampleRateHz = audio.SampleRateHz;
-                if (audio.BitDepth.HasValue) media.BitDepth = audio.BitDepth;
-                if (audio.Channels.HasValue) media.Channels = audio.Channels;
+                if (!_opt.DryRun)
+                {
+                    media.AudioCodec = audio.Codec;
+                    if (audio.BitrateKbps.HasValue) media.BitrateKbps = audio.BitrateKbps;
+                    if (audio.SampleRateHz.HasValue) media.SampleRateHz = audio.SampleRateHz;
+                    if (audio.BitDepth.HasValue) media.BitDepth = audio.BitDepth;
+                    if (audio.Channels.HasValue) media.Channels = audio.Channels;
+                }
                 Stamp(media);
                 reason = audio.Codec ?? "audio";
-                _logger.LogDebug("id={Id} OK codec={Codec} br={Bitrate} sr={SampleRate} bd={BitDepth} ch={Channels}",
-                    media.Id, audio.Codec, audio.BitrateKbps, audio.SampleRateHz, audio.BitDepth, audio.Channels);
-                return Outcome.Ok;
+                _logger.LogDebug(
+                    "id={Id} OK backend={Backend} codec={Codec} br={Bitrate} sr={SampleRate} bd={BitDepth} ch={Channels}",
+                    media.Id, opened.Backend, audio.Codec, audio.BitrateKbps, audio.SampleRateHz, audio.BitDepth, audio.Channels);
+                outcome = Outcome.Ok;
+                return true;
             }
 
             // Parsed cleanly, the container simply exposes no audio stream. That is a definitive
             // answer, so stamp it - otherwise such files would be retried on every run forever.
             Stamp(media);
             reason = "no-audio-stream";
-            _logger.LogDebug("id={Id} NO_AUDIO", media.Id);
-            return Outcome.NoAudio;
+            _logger.LogDebug("id={Id} NO_AUDIO backend={Backend}", media.Id, opened.Backend);
+            outcome = Outcome.NoAudio;
+            return true;
+        }
+        catch (LocalMountReadException ex) when (isLocal)
+        {
+            localFailureReason = ex.Message;
+            invalidateMount = ex.InvalidateMount;
+            return false;
         }
         catch (SmbStatusException ex)
         {
             reason = ex.Status.ToString();
-            return ClassifyStatus(ex.Status);
+            outcome = ClassifyStatus(ex.Status);
+            return true;
         }
         catch (OperationCanceledException)
         {
@@ -344,13 +471,35 @@ public sealed class AudioBackfillService
         }
         catch (Exception ex)
         {
+            if (isLocal)
+            {
+                // If the underlying local stream threw an IO/access error mid-read (even if TagLib
+                // caught and wrapped it in CorruptFileException), trigger a clean SMB fallback
+                // from offset 0 and invalidate the mount cache.
+                if (trackingStream?.LastReadException != null)
+                {
+                    var ioEx = trackingStream.LastReadException;
+                    localFailureReason = $"local mid-read {ioEx.GetType().Name}: {ioEx.Message}";
+                    invalidateMount = true;
+                    return false;
+                }
+
+                if (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    localFailureReason = $"local read {ex.GetType().Name}: {ex.Message}";
+                    invalidateMount = true;
+                    return false;
+                }
+            }
+
             // TagLib catches whatever the underlying stream throws and rethrows its own exception
             // type, so a transient SMB timeout can arrive here disguised as CorruptFileException.
             // The stream's own record of an SMB error is authoritative and wins over the wrapper.
-            if (stream?.LastError is NTStatus st)
+            if (rawStream is SmbSessionStream smbStream && smbStream.LastError is NTStatus st)
             {
                 reason = st.ToString();
-                return ClassifyStatus(st);
+                outcome = ClassifyStatus(st);
+                return true;
             }
 
             if (ex is TagLib.CorruptFileException || ex is TagLib.UnsupportedFormatException)
@@ -359,34 +508,86 @@ public sealed class AudioBackfillService
                 Stamp(media);
                 reason = ex.GetType().Name;
                 _logger.LogWarning("id={Id} permanent: {Type}: {Message}", media.Id, ex.GetType().Name, ex.Message);
-                return Outcome.Permanent;
+                outcome = Outcome.Permanent;
+                return true;
             }
 
             reason = $"{ex.GetType().Name}: {ex.Message}";
             _logger.LogDebug("id={Id} transient: {Reason}", media.Id, reason);
-            return Outcome.Transient;
+            outcome = Outcome.Transient;
+            return true;
         }
         finally
         {
-            stream?.Dispose();
+            // Dispose wrapper (if any) and always close the underlying stream before any SMB fallback.
+            trackingStream?.Dispose();
+            rawStream?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Shared probe pipeline used identically by both local FileStream and SMB SmbSessionStream:
+    /// fast header-only WAV/FLAC probe first, falling back to buffered TagLib parsing.
+    /// </summary>
+    private static AudioStreamProbe? ProbeAudioStream(Stream stream, string filePath)
+    {
+        if (stream.CanSeek) stream.Seek(0, SeekOrigin.Begin);
+
+        if (AudioHeaderFastProbe.TryRead(stream, filePath, out var audio))
+        {
+            return audio;
+        }
+
+        if (stream.CanSeek) stream.Seek(0, SeekOrigin.Begin);
+        // Buffer TagLib's many tiny 4B/18B reads into 64 KB chunks (critical on SMB, cheap locally).
+        using var buffered = new BufferedStream(stream, 65536);
+        var abstraction = new StreamFileAbstraction(filePath, buffered);
+        using var tfile = TagLib.File.Create(abstraction);
+        return tfile.Properties != null ? AudioStreamProbe.Read(tfile.Properties) : null;
+    }
+
+    private void EmitTrace(
+        MediaFile media,
+        string backendUsed,
+        bool fellBackToSmb,
+        string? fallbackReason,
+        string? resolvedPath,
+        bool usedEndpointPath,
+        Outcome outcome,
+        string reason,
+        AudioStreamProbe? audio)
+    {
+        _onFileProcessed?.Invoke(new AudioBackfillFileTrace(
+            media.Id,
+            media.FilePath,
+            backendUsed,
+            fellBackToSmb,
+            fallbackReason,
+            resolvedPath,
+            usedEndpointPath,
+            outcome.ToString(),
+            reason,
+            audio?.Codec,
+            audio?.SampleRateHz,
+            audio?.BitDepth,
+            audio?.Channels,
+            audio?.BitrateKbps));
     }
 
     private Outcome ClassifyStatus(NTStatus status)
     {
-        var name = status.ToString();
-
-        if (SessionSuspectStatuses.Contains(name))
+        if (SmbSessionErrorClassifier.IsSessionSuspect(status))
         {
-            _sessionSuspect = true;
+            _session?.MarkSmbSessionSuspect();
             return Outcome.Transient;
         }
 
-        return MissingStatuses.Contains(name) ? Outcome.Missing : Outcome.Transient;
+        return MissingStatuses.Contains(status.ToString()) ? Outcome.Missing : Outcome.Transient;
     }
 
     private void Stamp(MediaFile media)
     {
+        if (_opt.DryRun) return;
         media.AudioMetadataCheckedAt = DateTime.UtcNow;
         Counters.Stamped++;
     }
@@ -397,19 +598,19 @@ public sealed class AudioBackfillService
         {
             case Outcome.Ok:
                 Counters.Ok++;
-                _state.Clear(media.Id, "ok");
+                if (!_opt.DryRun) _state.Clear(media.Id, "ok");
                 RecordHealth(false);
                 break;
 
             case Outcome.NoAudio:
                 Counters.NoAudio++;
-                _state.Clear(media.Id, "no-audio");
+                if (!_opt.DryRun) _state.Clear(media.Id, "no-audio");
                 RecordHealth(false);
                 break;
 
             case Outcome.Permanent:
                 Counters.Permanent++;
-                _state.Clear(media.Id, "permanent:" + reason);
+                if (!_opt.DryRun) _state.Clear(media.Id, "permanent:" + reason);
                 RecordHealth(false);
                 break;
 
@@ -418,7 +619,7 @@ public sealed class AudioBackfillService
                 if (_opt.StampMissing)
                 {
                     Stamp(media);
-                    _state.Clear(media.Id, "missing");
+                    if (!_opt.DryRun) _state.Clear(media.Id, "missing");
                 }
                 else
                 {
@@ -439,6 +640,7 @@ public sealed class AudioBackfillService
 
     private void BumpAttempts(MediaFile media, string reason)
     {
+        if (_opt.DryRun) return;
         var attempts = _state.Attempts(media.Id) + 1;
         var dead = attempts >= _opt.MaxAttempts;
         _state.Record(media.Id, attempts, dead, reason);
@@ -487,55 +689,23 @@ public sealed class AudioBackfillService
         return false;
     }
 
-    // ---------------- SMB session ----------------
+    // ---------------- read session ----------------
 
-    private bool ConnectWithRetry(string why)
+    private bool EnsureSessionReady(string why, bool isSessionFailure)
     {
-        Disconnect();
-
-        var delays = why == "session suspect"
-            ? new[] { 1000, 3000, 5000, 10000 }
-            : new[] { 0, 2000, 5000, 10000 };
-        for (var attempt = 0; attempt < delays.Length; attempt++)
-        {
-            if (delays[attempt] > 0)
-            {
-                _logger.LogWarning("SMB connect retry {Attempt}/{Total} in {Delay} ms ({Why})",
-                    attempt, delays.Length - 1, delays[attempt], why);
-                try { Task.Delay(delays[attempt], _ct).GetAwaiter().GetResult(); }
-                catch { return false; }
-            }
-
-            try
-            {
-                if (_smb.Connect(_source, out var client, out var store))
-                {
-                    _client = client;
-                    _store = store;
-                    _sinceReconnect = 0;
-                    _sessionSuspect = false;
-                    Counters.Reconnects++;
-                    _logger.LogInformation("SMB session established ({Why})", why);
-                    return true;
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning("SMB connect threw ({Why}): {Type}: {Message}", why, ex.GetType().Name, ex.Message);
-            }
-        }
-
-        _logger.LogError("SMB connect failed after {Attempts} attempts ({Why})", delays.Length, why);
-        return false;
+        if (_session == null) return false;
+        var ok = _session.EnsureReady(why, isSessionFailure);
+        SyncReconnects();
+        if (ok) _sinceReconnect = 0;
+        return ok;
     }
 
-    private void Disconnect()
+    private void SyncReconnects()
     {
-        if (_client == null) return;
-        try { _smb.Disconnect(_client); }
-        catch (Exception ex) { _logger.LogDebug("disconnect threw: {Message}", ex.Message); }
-        _client = null;
-        _store = null;
+        if (_session != null)
+        {
+            Counters.Reconnects = _session.ReconnectCount;
+        }
     }
 
     // ---------------- persistence ----------------
@@ -552,6 +722,11 @@ public sealed class AudioBackfillService
     private async Task<bool> FlushAsync()
     {
         _sinceSave = 0;
+
+        if (_opt.DryRun)
+        {
+            return true;
+        }
 
         try
         {
@@ -604,13 +779,13 @@ public sealed class AudioBackfillService
         var eta = rate > 0 ? snapshot.Remaining / rate : 0;
 
         _logger.LogInformation(
-            "Audio backfill progress source={SourceId} processed={Processed} ok={Ok} noAudio={NoAudio} " +
+            "Audio backfill progress source={SourceId} backend={Backend} processed={Processed} ok={Ok} noAudio={NoAudio} " +
             "permanent={Permanent} missing={Missing} transient={Transient} dead={Dead} " +
             "skippedDead={SkippedDead} filtered={Filtered} stamped={Stamped} reconnects={Reconnects} " +
             "rate={Rate:F2}/s elapsed={Elapsed:F0}s eta={Eta:F1}h",
-            _opt.SourceId, Counters.Processed, Counters.Ok, Counters.NoAudio, Counters.Permanent,
-            Counters.Missing, Counters.Transient, Counters.Dead, Counters.SkippedDead, Counters.Filtered,
-            Counters.Stamped, Counters.Reconnects, rate, elapsed, eta / 3600);
+            _opt.SourceId, _session?.ActiveBackend ?? "-", Counters.Processed, Counters.Ok, Counters.NoAudio,
+            Counters.Permanent, Counters.Missing, Counters.Transient, Counters.Dead, Counters.SkippedDead,
+            Counters.Filtered, Counters.Stamped, Counters.Reconnects, rate, elapsed, eta / 3600);
 
         _run.Touch(_consecutiveTransient, _state.DeadCount, _lastError);
     }
@@ -619,8 +794,8 @@ public sealed class AudioBackfillService
     {
         var snapshot = _run.Snapshot();
         _logger.LogInformation(
-            "Audio backfill SUMMARY ({How}) source={SourceId} elapsed={Elapsed:F0}s rate={Rate:F2}/s",
-            how, _opt.SourceId, snapshot.ElapsedSec, snapshot.RatePerSec);
+            "Audio backfill SUMMARY ({How}) source={SourceId} backend={Backend} fallbackReason={FallbackReason} elapsed={Elapsed:F0}s rate={Rate:F2}/s",
+            how, _opt.SourceId, _session?.ActiveBackend ?? "-", _session?.FallbackReason ?? "-", snapshot.ElapsedSec, snapshot.RatePerSec);
         _logger.LogInformation(
             "  selected={Selected} processed={Processed} stamped={Stamped} ok={Ok} noAudio={NoAudio} " +
             "permanent={Permanent} missing={Missing}",
@@ -631,7 +806,7 @@ public sealed class AudioBackfillService
             "reconnects={Reconnects}",
             Counters.Transient, Counters.Dead, Counters.SkippedDead, Counters.Filtered, Counters.Reconnects);
 
-        if (Counters.Transient > 0)
+        if (Counters.Transient > 0 && !_opt.DryRun)
         {
             _logger.LogInformation(
                 "  transient failures were NOT stamped and stay pending; journal={Journal}",
@@ -644,5 +819,61 @@ public sealed class AudioBackfillService
         }
 
         _run.Touch(_consecutiveTransient, _state.DeadCount, _lastError);
+    }
+
+    /// <summary>
+    /// Lightweight wrapper around a local Stream that records mid-read IO/access exceptions so
+    /// TagLib wrapping an IOException into CorruptFileException never masks a mount failure.
+    /// </summary>
+    private sealed class ErrorTrackingReadStream : Stream
+    {
+        private readonly Stream _inner;
+
+        public Exception? LastReadException { get; private set; }
+
+        public ErrorTrackingReadStream(Stream inner) => _inner = inner;
+
+        public override bool CanRead => _inner.CanRead;
+        public override bool CanSeek => _inner.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => _inner.Length;
+        public override long Position
+        {
+            get => _inner.Position;
+            set
+            {
+                try { _inner.Position = value; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    LastReadException ??= ex;
+                    throw;
+                }
+            }
+        }
+
+        public override void Flush() => _inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            try { return _inner.Read(buffer, offset, count); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LastReadException ??= ex;
+                throw;
+            }
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            try { return _inner.Seek(offset, origin); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                LastReadException ??= ex;
+                throw;
+            }
+        }
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

@@ -1,0 +1,865 @@
+using System.Buffers.Binary;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using SMBLibrary;
+using SMBLibrary.Client;
+using WebMusic.Backend.Data;
+using WebMusic.Backend.Models;
+using WebMusic.Backend.Services;
+using WebMusic.Backend.Services.StorageRead;
+using Xunit;
+
+namespace WebMusic.Backend.Tests;
+
+public class StorageReadRouterTests
+{
+    private const string Source22Host = "192.168.2.18";
+    private const string Source22Share = "DataSync";
+    private const string Source22BaseDir = "media";
+
+    // ---------------- Path mapping & security ----------------
+
+    [Fact]
+    public void ResolveLocalPath_DeduplicatesMediaPrefix_ForLegacySource22FilePath()
+    {
+        using var temp = new TempDir();
+        var source = CreateSource22();
+        var mapping = CreateSource22Mapping(temp.Path);
+
+        var withPrefix = new MediaFile
+        {
+            Id = 101,
+            ScanSourceId = 22,
+            FilePath = "media/Artist/Song.flac"
+        };
+        var withoutPrefix = new MediaFile
+        {
+            Id = 102,
+            ScanSourceId = 22,
+            FilePath = "Artist/Song.flac"
+        };
+
+        var res1 = StoragePathMapper.ResolveLocalPath(source, withPrefix, mapping, temp.Path);
+        var res2 = StoragePathMapper.ResolveLocalPath(source, withoutPrefix, mapping, temp.Path);
+
+        Assert.True(res1.Success, res1.FailureReason);
+        Assert.True(res2.Success, res2.FailureReason);
+        var expected = Path.GetFullPath(Path.Combine(temp.Path, "media", "Artist", "Song.flac"));
+        Assert.Equal(expected, res1.LocalFullPath);
+        Assert.Equal(expected, res2.LocalFullPath);
+        Assert.False(res1.Identity!.UsedEndpointPath);
+        Assert.DoesNotContain(
+            $"media{Path.DirectorySeparatorChar}media",
+            res1.LocalFullPath!,
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ResolveLocalPath_UsesEndpointBasePathAndRelativePath_WhenPresent()
+    {
+        using var temp = new TempDir();
+        var source = CreateSource22();
+        var mapping = CreateSource22Mapping(temp.Path, storageEndpointId: 7);
+
+        var endpoint = new StorageEndpoint
+        {
+            Id = 7,
+            Name = "DSM918-DataSync",
+            Host = Source22Host,
+            ShareName = Source22Share,
+            BasePath = Source22BaseDir
+        };
+
+        var media = new MediaFile
+        {
+            Id = 201,
+            ScanSourceId = 22,
+            StorageEndpointId = 7,
+            StorageEndpoint = endpoint,
+            RelativePath = "Album/Track.wav",
+            FilePath = "legacy/ignored.wav"
+        };
+
+        var res = StoragePathMapper.ResolveLocalPath(source, media, mapping, temp.Path);
+        Assert.True(res.Success, res.FailureReason);
+        Assert.True(res.Identity!.UsedEndpointPath);
+        Assert.Equal(
+            Path.GetFullPath(Path.Combine(temp.Path, "media", "Album", "Track.wav")),
+            res.LocalFullPath);
+    }
+
+    [Fact]
+    public void ResolveLocalPath_RejectsHostOrShareMismatch()
+    {
+        using var temp = new TempDir();
+        var source = CreateSource22();
+        var wrongMapping = new LocalMountMapping
+        {
+            ScanSourceId = 22,
+            ExpectedHost = "192.168.2.99",
+            ExpectedShare = Source22Share,
+            MountRoot = temp.Path
+        };
+        var media = new MediaFile { Id = 1, ScanSourceId = 22, FilePath = "media/a.flac" };
+
+        var res = StoragePathMapper.ResolveLocalPath(source, media, wrongMapping, temp.Path);
+
+        Assert.False(res.Success);
+        Assert.Contains("mismatch", res.FailureReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ResolveLocalPath_RejectsTraversalAndSymlinkEscape()
+    {
+        using var mountRoot = new TempDir();
+        using var outsideDir = new TempDir();
+        var outsideFile = Path.Combine(outsideDir.Path, "secret.flac");
+        File.WriteAllBytes(outsideFile, BuildValidFlacBytes());
+
+        var source = CreateSource22();
+        var mapping = CreateSource22Mapping(mountRoot.Path);
+
+        // 1. Explicit ".." traversal
+        var traversalMedia = new MediaFile { Id = 1, ScanSourceId = 22, FilePath = "media/../../secret.flac" };
+        var traversalRes = StoragePathMapper.ResolveLocalPath(source, traversalMedia, mapping, mountRoot.Path);
+        Assert.False(traversalRes.Success);
+        Assert.Contains("traversal", traversalRes.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        // 2. Symlink escape (directory symlink & file symlink pointing outside mountRoot)
+        var mediaDir = Path.Combine(mountRoot.Path, "media");
+        Directory.CreateDirectory(mediaDir);
+
+        var linkFile = Path.Combine(mediaDir, "escaped.flac");
+        var linkDir = Path.Combine(mediaDir, "escaped-dir");
+
+        bool symlinksSupported = true;
+        try
+        {
+            File.CreateSymbolicLink(linkFile, outsideFile);
+            Directory.CreateSymbolicLink(linkDir, outsideDir.Path);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        {
+            symlinksSupported = false;
+        }
+
+        if (symlinksSupported)
+        {
+            var fileLinkMedia = new MediaFile { Id = 2, ScanSourceId = 22, FilePath = "media/escaped.flac" };
+            var fileLinkRes = StoragePathMapper.ResolveLocalPath(source, fileLinkMedia, mapping, mountRoot.Path);
+            Assert.False(fileLinkRes.Success);
+            Assert.Contains("symlink", fileLinkRes.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+            var dirLinkMedia = new MediaFile { Id = 3, ScanSourceId = 22, FilePath = "media/escaped-dir/secret.flac" };
+            var dirLinkRes = StoragePathMapper.ResolveLocalPath(source, dirLinkMedia, mapping, mountRoot.Path);
+            Assert.False(dirLinkRes.Success);
+            Assert.Contains("symlink", dirLinkRes.FailureReason, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 3. Deterministic symlink-escape check (works regardless of OS symlink creation privileges)
+        var simDirMedia = new MediaFile { Id = 4, ScanSourceId = 22, FilePath = "media/linkdir/song.flac" };
+        var simDirRes = StoragePathMapper.ResolveLocalPath(
+            source, simDirMedia, mapping, mountRoot.Path,
+            resolveLinkTargetOverride: p => p.EndsWith("linkdir", StringComparison.OrdinalIgnoreCase) ? outsideDir.Path : null);
+        Assert.False(simDirRes.Success);
+        Assert.Contains("directory symlink escapes mount root", simDirRes.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+        var simFileMedia = new MediaFile { Id = 5, ScanSourceId = 22, FilePath = "media/linkfile.flac" };
+        var simFileRes = StoragePathMapper.ResolveLocalPath(
+            source, simFileMedia, mapping, mountRoot.Path,
+            resolveLinkTargetOverride: p => p.EndsWith("linkfile.flac", StringComparison.OrdinalIgnoreCase) ? outsideFile : null);
+        Assert.False(simFileRes.Success);
+        Assert.Contains("file symlink escapes mount root", simFileRes.FailureReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void SystemMountProbe_VerifiesProcMountsHostShare_AndSupportsCacheInvalidation()
+    {
+        using var mountRoot = new TempDir();
+        var procMounts = "//192.168.2.18/DataSync /mnt/datasync cifs rw,relatime 0 0\n";
+
+        Assert.True(SystemMountProbe.VerifyProcMounts(procMounts, "/mnt/datasync", Source22Host, Source22Share, out var okErr));
+        Assert.Null(okErr);
+
+        Assert.False(SystemMountProbe.VerifyProcMounts(procMounts, "/mnt/datasync", "192.168.2.99", Source22Share, out var mismatchErr));
+        Assert.Contains("mismatch", mismatchErr, StringComparison.OrdinalIgnoreCase);
+
+        Assert.False(SystemMountProbe.VerifyProcMounts(procMounts, "/mnt/other", Source22Host, Source22Share, out var missingErr));
+        Assert.Contains("not found", missingErr, StringComparison.OrdinalIgnoreCase);
+
+        // Cache invalidation test
+        var now = new DateTime(2026, 12, 6, 0, 0, 0, DateTimeKind.Utc);
+        var procReads = 0;
+        var probe = new SystemMountProbe(
+            ttl: TimeSpan.FromMinutes(5),
+            utcNow: () => now,
+            isLinux: () => false,
+            readProcMounts: () => { procReads++; return procMounts; });
+
+        var first = probe.CheckMount(mountRoot.Path, Source22Host, Source22Share);
+        Assert.True(first.IsAvailable);
+
+        // Delete dir while cached -> still cached as available until invalidated
+        Directory.Delete(mountRoot.Path, recursive: true);
+        var cached = probe.CheckMount(mountRoot.Path, Source22Host, Source22Share);
+        Assert.True(cached.IsAvailable);
+
+        probe.InvalidateMount(mountRoot.Path, "test mid-read IO error");
+        var afterInvalidate = probe.CheckMount(mountRoot.Path, Source22Host, Source22Share);
+        Assert.False(afterInvalidate.IsAvailable);
+    }
+
+    [Fact]
+    public void Router_ExcludesSource19_EvenInAutoModeWithMapping()
+    {
+        using var temp = new TempDir();
+        var source19 = new ScanSource
+        {
+            Id = 19,
+            Name = "ExcludedSource19",
+            Path = "DataSync/media",
+            StorageCredential = new StorageCredential { Id = 1, Name = "cred", Host = Source22Host, AuthData = "{}" }
+        };
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping>
+            {
+                new()
+                {
+                    ScanSourceId = 19,
+                    ExpectedHost = Source22Host,
+                    ExpectedShare = Source22Share,
+                    MountRoot = temp.Path
+                }
+            }
+        };
+
+        var router = new StorageReadRouter(options, new SystemMountProbe(options), NullLogger<StorageReadRouter>.Instance);
+        Assert.False(router.IsLocalRoutingEligible(source19));
+
+        using var session = router.OpenReadSession(source19, new FakeSmbService(), CancellationToken.None, allowLocalRouting: true);
+        Assert.Equal(StorageReadBackend.Smb, session.ActiveBackend);
+        Assert.Contains("excluded", session.FallbackReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ---------------- Unified reconnect backoff ----------------
+
+    [Fact]
+    public async Task AudioBackfillService_RetryInRun_UsesSessionFailureBackoff_WhenSessionSuspect()
+    {
+        var recordedDelays = new List<int>();
+        var smbConnectCalls = 0;
+
+        // First connect succeeds; second connect (retry-in-run after STATUS_IO_TIMEOUT) fails once then succeeds.
+        var fakeSmb = new FakeSmbService
+        {
+            OnConnect = () =>
+            {
+                smbConnectCalls++;
+                return smbConnectCalls != 2; // fail first retry attempt so we observe the retry delay
+            }
+        };
+
+        var openCalls = 0;
+        var flacBytes = BuildValidFlacBytes();
+        var options = new StorageReadOptions { Mode = StorageReadMode.Smb };
+        var router = new StorageReadRouter(
+            options,
+            new SystemMountProbe(options),
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (ms, _) => recordedDelays.Add(ms),
+            smbStreamFactory: (_, _) =>
+            {
+                openCalls++;
+                if (openCalls == 1)
+                {
+                    // Trigger session-suspect STATUS_IO_TIMEOUT on first read
+                    return new SmbSessionStream(
+                        new object(),
+                        1024,
+                        (_, _, _) => (NTStatus.STATUS_IO_TIMEOUT, Array.Empty<byte>()),
+                        _ => { });
+                }
+                return new MemoryStream(flacBytes);
+            });
+
+        using var env = CreateSqliteTestEnv(withEndpointRecord: false);
+        var run = new AudioBackfillRun(22);
+        var backfillOpt = new AudioBackfillOptions
+        {
+            SourceId = 22,
+            RetryInRun = true,
+            DryRun = true,
+            StateDirectory = env.TempDir.Path
+        };
+        var journal = new AudioBackfillAttemptStore(backfillOpt.AttemptJournalPath);
+
+        var service = new AudioBackfillService(
+            backfillOpt, run, NullLogger<AudioBackfillService>.Instance,
+            env.Db, fakeSmb, env.Source, journal, CancellationToken.None,
+            router, allowLocalRouting: false);
+
+        var exitCode = await service.RunAsync();
+
+        Assert.Equal(AudioBackfillService.ExitFinished, exitCode);
+        // RetryInRun triggered by STATUS_IO_TIMEOUT MUST use SessionFailureBackoffMs [1000, 3000, 5000, 10000]:
+        // attempt 0 waits 1000ms (fails), attempt 1 waits 3000ms (succeeds).
+        Assert.Equal(new[] { 1000, 3000 }, recordedDelays);
+    }
+
+    // ---------------- Read-only Dry-Run across all routing branches ----------------
+
+    [Fact]
+    public async Task DryRun_DefaultSmbMode_UsesSmb_ParsesLegacyAndEndpoint_AndWritesNothing()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path);
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Smb, // Global default
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path, storageEndpointId: 7) }
+        };
+
+        var fakeSmb = new FakeSmbService();
+        var traces = new List<AudioBackfillFileTrace>();
+        var router = new StorageReadRouter(
+            options,
+            new SystemMountProbe(options),
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (_, _) => { },
+            smbStreamFactory: (_, smbPath) => OpenFakeSmbPayload(smbPath));
+
+        using var env = CreateSqliteTestEnv(withEndpointRecord: true);
+        var (exitCode, service) = await RunDryRunAsync(env, fakeSmb, router, allowLocalRouting: true, traces);
+
+        Assert.Equal(AudioBackfillService.ExitFinished, exitCode);
+        Assert.Equal(StorageReadBackend.Smb, service.ActiveBackend);
+        Assert.Equal(1, fakeSmb.ConnectCount);
+        Assert.Equal(2, traces.Count);
+        Assert.All(traces, t =>
+        {
+            Assert.Equal(StorageReadBackend.Smb, t.BackendUsed);
+            Assert.False(t.FellBackToSmb);
+            Assert.Equal("Ok", t.Outcome);
+        });
+        AssertParsedMetadata(traces);
+        await AssertZeroWritesAsync(env);
+    }
+
+    [Fact]
+    public async Task DryRun_AutoMode_HitsLocalMount_ParsesLegacyAndEndpoint_AndWritesNothing()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path);
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path, storageEndpointId: 7) }
+        };
+
+        var fakeSmb = new FakeSmbService();
+        var traces = new List<AudioBackfillFileTrace>();
+        var router = new StorageReadRouter(
+            options,
+            new SystemMountProbe(options),
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (_, _) => { });
+
+        using var env = CreateSqliteTestEnv(withEndpointRecord: true);
+        var (exitCode, service) = await RunDryRunAsync(env, fakeSmb, router, allowLocalRouting: true, traces);
+
+        Assert.Equal(AudioBackfillService.ExitFinished, exitCode);
+        Assert.Equal(StorageReadBackend.Local, service.ActiveBackend);
+        Assert.Equal(0, fakeSmb.ConnectCount); // Never even touched SMB
+        Assert.Equal(2, traces.Count);
+        Assert.All(traces, t =>
+        {
+            Assert.Equal(StorageReadBackend.Local, t.BackendUsed);
+            Assert.False(t.FellBackToSmb);
+            Assert.Equal("Ok", t.Outcome);
+            Assert.DoesNotContain($"media{Path.DirectorySeparatorChar}media", t.ResolvedPath!, StringComparison.OrdinalIgnoreCase);
+        });
+        AssertParsedMetadata(traces);
+        await AssertZeroWritesAsync(env);
+    }
+
+    [Fact]
+    public async Task DryRun_AutoMode_UnconfiguredMapping_FallsBackToSmb_AndWritesNothing()
+    {
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping>() // No mapping configured
+        };
+
+        var fakeSmb = new FakeSmbService();
+        var traces = new List<AudioBackfillFileTrace>();
+        var router = new StorageReadRouter(
+            options,
+            new SystemMountProbe(options),
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (_, _) => { },
+            smbStreamFactory: (_, smbPath) => OpenFakeSmbPayload(smbPath));
+
+        using var env = CreateSqliteTestEnv(withEndpointRecord: true);
+        var (exitCode, service) = await RunDryRunAsync(env, fakeSmb, router, allowLocalRouting: true, traces);
+
+        Assert.Equal(AudioBackfillService.ExitFinished, exitCode);
+        Assert.Equal(StorageReadBackend.Smb, service.ActiveBackend);
+        Assert.Contains("no local mount mapping", service.FallbackReason, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, fakeSmb.ConnectCount);
+        Assert.Equal(2, traces.Count);
+        Assert.All(traces, t => Assert.Equal(StorageReadBackend.Smb, t.BackendUsed));
+        AssertParsedMetadata(traces);
+        await AssertZeroWritesAsync(env);
+    }
+
+    [Fact]
+    public async Task DryRun_AutoMode_MountUnavailable_FallsBackToSmb_AndWritesNothing()
+    {
+        var missingDir = Path.Combine(Path.GetTempPath(), "webmusic-nonexistent-mount-" + Guid.NewGuid().ToString("N"));
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(missingDir, storageEndpointId: 7) }
+        };
+
+        var fakeSmb = new FakeSmbService();
+        var traces = new List<AudioBackfillFileTrace>();
+        var router = new StorageReadRouter(
+            options,
+            new SystemMountProbe(options),
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (_, _) => { },
+            smbStreamFactory: (_, smbPath) => OpenFakeSmbPayload(smbPath));
+
+        using var env = CreateSqliteTestEnv(withEndpointRecord: true);
+        var (exitCode, service) = await RunDryRunAsync(env, fakeSmb, router, allowLocalRouting: true, traces);
+
+        Assert.Equal(AudioBackfillService.ExitFinished, exitCode);
+        Assert.Equal(StorageReadBackend.Smb, service.ActiveBackend);
+        Assert.Contains("mount unavailable", service.FallbackReason, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, fakeSmb.ConnectCount);
+        Assert.Equal(2, traces.Count);
+        Assert.All(traces, t => Assert.Equal(StorageReadBackend.Smb, t.BackendUsed));
+        AssertParsedMetadata(traces);
+        await AssertZeroWritesAsync(env);
+    }
+
+    [Fact]
+    public async Task DryRun_AutoMode_MidReadLocalFailure_DisposesLocalStream_InvalidatesCache_AndReopensViaSmbFromZero()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path);
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path, storageEndpointId: 7) }
+        };
+
+        var probe = new TrackingMountProbe(mountRoot.Path);
+        var fakeSmb = new FakeSmbService();
+        var traces = new List<AudioBackfillFileTrace>();
+        FaultInjectingMidReadStream? faultStream = null;
+        var smbReopenedPaths = new List<string>();
+
+        var router = new StorageReadRouter(
+            options,
+            probe,
+            NullLogger<StorageReadRouter>.Instance,
+            delayAction: (_, _) => { },
+            localStreamFactory: fullPath =>
+            {
+                // Fail mid-read on the first file after returning 8 bytes
+                faultStream = new FaultInjectingMidReadStream(File.ReadAllBytes(fullPath), failAfterBytes: 8);
+                return faultStream;
+            },
+            smbStreamFactory: (_, smbPath) =>
+            {
+                smbReopenedPaths.Add(smbPath);
+                return OpenFakeSmbPayload(smbPath);
+            });
+
+        using var env = CreateSqliteTestEnv(withEndpointRecord: true);
+        var (exitCode, service) = await RunDryRunAsync(env, fakeSmb, router, allowLocalRouting: true, traces);
+
+        Assert.Equal(AudioBackfillService.ExitFinished, exitCode);
+        Assert.Equal(StorageReadBackend.Smb, service.ActiveBackend);
+        Assert.NotNull(faultStream);
+        Assert.True(faultStream!.WasDisposed, "Failed local stream must be closed before SMB fallback.");
+        Assert.Equal(1, probe.InvalidateCount);
+        Assert.Equal(1, fakeSmb.ConnectCount);
+
+        Assert.Equal(2, traces.Count);
+        // First file triggered mid-read fallback -> re-opened from offset 0 via SMB and parsed cleanly
+        Assert.True(traces[0].FellBackToSmb);
+        Assert.Equal(StorageReadBackend.Smb, traces[0].BackendUsed);
+        Assert.Contains("mid-read", traces[0].FallbackReason, StringComparison.OrdinalIgnoreCase);
+        // Second file ran directly on SMB for the rest of the read session
+        Assert.Equal(StorageReadBackend.Smb, traces[1].BackendUsed);
+        Assert.Equal(2, smbReopenedPaths.Count);
+
+        AssertParsedMetadata(traces);
+        await AssertZeroWritesAsync(env);
+    }
+
+    // ---------------- Helpers ----------------
+
+    private static async Task<(int ExitCode, AudioBackfillService Service)> RunDryRunAsync(
+        SqliteTestEnv env,
+        FakeSmbService fakeSmb,
+        IStorageReadRouter router,
+        bool allowLocalRouting,
+        List<AudioBackfillFileTrace> traces)
+    {
+        var run = new AudioBackfillRun(22);
+        var opt = new AudioBackfillOptions
+        {
+            SourceId = 22,
+            DryRun = true,
+            StateDirectory = env.TempDir.Path
+        };
+        var journal = new AudioBackfillAttemptStore(opt.AttemptJournalPath);
+
+        var service = new AudioBackfillService(
+            opt, run, NullLogger<AudioBackfillService>.Instance,
+            env.Db, fakeSmb, env.Source, journal, CancellationToken.None,
+            router, allowLocalRouting, traces.Add);
+
+        var exitCode = await service.RunAsync();
+        return (exitCode, service);
+    }
+
+    private static void AssertParsedMetadata(List<AudioBackfillFileTrace> traces)
+    {
+        var flac = traces.Single(t => t.MediaId == 1001);
+        Assert.False(flac.UsedEndpointPath);
+        Assert.Equal("Flac Audio", flac.Codec);
+        Assert.Equal(96000, flac.SampleRateHz);
+        Assert.Equal(24, flac.BitDepth);
+        Assert.Equal(2, flac.Channels);
+
+        var wav = traces.Single(t => t.MediaId == 1002);
+        Assert.True(wav.UsedEndpointPath);
+        Assert.Equal("PCM Audio", wav.Codec);
+        Assert.Equal(44100, wav.SampleRateHz);
+        Assert.Equal(16, wav.BitDepth);
+        Assert.Equal(2, wav.Channels);
+    }
+
+    private static async Task AssertZeroWritesAsync(SqliteTestEnv env)
+    {
+        env.Db.ChangeTracker.Clear();
+        var rows = await env.Db.MediaFiles.AsNoTracking().OrderBy(m => m.Id).ToListAsync();
+        Assert.All(rows, r =>
+        {
+            Assert.Null(r.AudioMetadataCheckedAt);
+            Assert.Null(r.AudioCodec);
+            Assert.Null(r.SampleRateHz);
+            Assert.Null(r.BitDepth);
+            Assert.Null(r.Channels);
+        });
+
+        var journalPath = Path.Combine(env.TempDir.Path, "attempts-source22.jsonl");
+        Assert.False(File.Exists(journalPath), "Dry-run must not write the attempt journal.");
+    }
+
+    private static ScanSource CreateSource22() => new()
+    {
+        Id = 22,
+        Name = "DSM918-Media",
+        Path = "DataSync/media",
+        StorageCredentialId = 1,
+        StorageCredential = new StorageCredential
+        {
+            Id = 1,
+            Name = "dsm918",
+            Host = Source22Host,
+            AuthData = "{\"username\":\"u\",\"password\":\"super-secret\"}"
+        }
+    };
+
+    private static LocalMountMapping CreateSource22Mapping(string mountRoot, int? storageEndpointId = null) => new()
+    {
+        ScanSourceId = 22,
+        StorageEndpointId = storageEndpointId,
+        ExpectedHost = Source22Host,
+        ExpectedShare = Source22Share,
+        MountRoot = mountRoot,
+        SourceBaseDir = Source22BaseDir
+    };
+
+    private static void SeedMountFiles(string mountRoot)
+    {
+        var flacPath = Path.Combine(mountRoot, "media", "Artist", "song.flac");
+        var wavPath = Path.Combine(mountRoot, "media", "Album", "track.wav");
+        Directory.CreateDirectory(Path.GetDirectoryName(flacPath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(wavPath)!);
+        File.WriteAllBytes(flacPath, BuildValidFlacBytes());
+        File.WriteAllBytes(wavPath, BuildValidWavBytes());
+    }
+
+    private static Stream OpenFakeSmbPayload(string smbPath)
+    {
+        if (smbPath.EndsWith(".flac", StringComparison.OrdinalIgnoreCase))
+            return new MemoryStream(BuildValidFlacBytes());
+        if (smbPath.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+            return new MemoryStream(BuildValidWavBytes());
+        throw new FileNotFoundException(smbPath);
+    }
+
+    private static byte[] BuildValidFlacBytes()
+    {
+        var bytes = new byte[128];
+        "fLaC"u8.CopyTo(bytes.AsSpan(0, 4));
+        bytes[4] = 0x80; // last metadata block, type 0 (STREAMINFO)
+        bytes[7] = 34;
+
+        const int sampleRate = 96000;
+        const int channels = 2;
+        const int bitDepth = 24;
+        const long totalSamples = 960_000;
+        var o = 8;
+        bytes[o + 10] = (byte)(sampleRate >> 12);
+        bytes[o + 11] = (byte)((sampleRate >> 4) & 0xFF);
+        bytes[o + 12] = (byte)(((sampleRate & 0x0F) << 4) | (((channels - 1) & 0x07) << 1) | (((bitDepth - 1) >> 4) & 0x01));
+        bytes[o + 13] = (byte)((((bitDepth - 1) & 0x0F) << 4) | (int)((totalSamples >> 32) & 0x0F));
+        bytes[o + 14] = (byte)((totalSamples >> 24) & 0xFF);
+        bytes[o + 15] = (byte)((totalSamples >> 16) & 0xFF);
+        bytes[o + 16] = (byte)((totalSamples >> 8) & 0xFF);
+        bytes[o + 17] = (byte)(totalSamples & 0xFF);
+        return bytes;
+    }
+
+    private static byte[] BuildValidWavBytes()
+    {
+        var bytes = new byte[64];
+        "RIFF"u8.CopyTo(bytes.AsSpan(0, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4, 4), 56);
+        "WAVE"u8.CopyTo(bytes.AsSpan(8, 4));
+        "fmt "u8.CopyTo(bytes.AsSpan(12, 4));
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16, 4), 16);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(20, 2), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(22, 2), 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(24, 4), 44100);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(28, 4), 176400);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(32, 2), 4);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(34, 2), 16);
+        return bytes;
+    }
+
+    private static SqliteTestEnv CreateSqliteTestEnv(bool withEndpointRecord)
+    {
+        var conn = new SqliteConnection("DataSource=:memory:");
+        conn.Open();
+        var dbOpts = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(conn).Options;
+        var db = new AppDbContext(dbOpts);
+        db.Database.EnsureCreated();
+
+        var cred = new StorageCredential
+        {
+            Id = 1,
+            Name = "dsm918",
+            Host = Source22Host,
+            AuthData = "{\"username\":\"u\",\"password\":\"super-secret\"}"
+        };
+        var source = new ScanSource
+        {
+            Id = 22,
+            Name = "DSM918-Media",
+            Path = "DataSync/media",
+            StorageCredentialId = 1,
+            StorageCredential = cred
+        };
+        var endpoint = new StorageEndpoint
+        {
+            Id = 7,
+            Name = "DSM918-DataSync",
+            Host = Source22Host,
+            ShareName = Source22Share,
+            BasePath = Source22BaseDir
+        };
+
+        db.StorageCredentials.Add(cred);
+        db.ScanSources.Add(source);
+        db.StorageEndpoints.Add(endpoint);
+
+        // Record 1: Legacy ScanSource record whose FilePath ALREADY starts with "media/"
+        db.MediaFiles.Add(new MediaFile
+        {
+            Id = 1001,
+            ScanSourceId = 22,
+            FilePath = "media/Artist/song.flac",
+            MediaType = "audio"
+        });
+
+        if (withEndpointRecord)
+        {
+            // Record 2: Decoupled StorageEndpoint record with BasePath + RelativePath
+            db.MediaFiles.Add(new MediaFile
+            {
+                Id = 1002,
+                ScanSourceId = 22,
+                StorageEndpointId = 7,
+                RelativePath = "Album/track.wav",
+                FilePath = "media/Album/track.wav",
+                MediaType = "audio"
+            });
+        }
+
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+
+        var loadedSource = db.ScanSources.Include(s => s.StorageCredential).Single(s => s.Id == 22);
+        return new SqliteTestEnv(conn, db, loadedSource, new TempDir());
+    }
+
+    private sealed class SqliteTestEnv : IDisposable
+    {
+        public SqliteConnection Connection { get; }
+        public AppDbContext Db { get; }
+        public ScanSource Source { get; }
+        public TempDir TempDir { get; }
+
+        public SqliteTestEnv(SqliteConnection connection, AppDbContext db, ScanSource source, TempDir tempDir)
+        {
+            Connection = connection;
+            Db = db;
+            Source = source;
+            TempDir = tempDir;
+        }
+
+        public void Dispose()
+        {
+            Db.Dispose();
+            Connection.Dispose();
+            TempDir.Dispose();
+        }
+    }
+
+    private sealed class TempDir : IDisposable
+    {
+        public string Path { get; }
+
+        public TempDir()
+        {
+            Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "webmusic-storage-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path);
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                if (Directory.Exists(Path)) Directory.Delete(Path, recursive: true);
+            }
+            catch { }
+        }
+    }
+
+    private sealed class TrackingMountProbe : IMountProbe
+    {
+        private readonly string _canonicalRoot;
+        public int InvalidateCount { get; private set; }
+
+        public TrackingMountProbe(string canonicalRoot) => _canonicalRoot = System.IO.Path.GetFullPath(canonicalRoot);
+
+        public MountProbeResult CheckMount(string mountRoot, string expectedHost, string expectedShare) =>
+            new(true, null, _canonicalRoot);
+
+        public void InvalidateMount(string mountRoot, string reason) => InvalidateCount++;
+    }
+
+    private sealed class FaultInjectingMidReadStream : Stream
+    {
+        private readonly byte[] _data;
+        private readonly int _failAfterBytes;
+        private int _pos;
+        private int _bytesRead;
+
+        public bool WasDisposed { get; private set; }
+
+        public FaultInjectingMidReadStream(byte[] data, int failAfterBytes)
+        {
+            _data = data;
+            _failAfterBytes = failAfterBytes;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => _data.Length;
+        public override long Position { get => _pos; set => _pos = (int)value; }
+
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (_bytesRead >= _failAfterBytes)
+            {
+                throw new IOException("simulated CIFS mid-read stale handle");
+            }
+
+            var toCopy = Math.Min(count, Math.Min(_failAfterBytes - _bytesRead, _data.Length - _pos));
+            if (toCopy <= 0) return 0;
+
+            Buffer.BlockCopy(_data, _pos, buffer, offset, toCopy);
+            _pos += toCopy;
+            _bytesRead += toCopy;
+            return toCopy;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            _pos = origin switch
+            {
+                SeekOrigin.Begin => (int)offset,
+                SeekOrigin.Current => _pos + (int)offset,
+                SeekOrigin.End => _data.Length + (int)offset,
+                _ => _pos
+            };
+            return _pos;
+        }
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            WasDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class FakeSmbService : ISmbService
+    {
+        public int ConnectCount { get; private set; }
+        public Func<bool>? OnConnect { get; set; }
+
+        public bool Connect(ScanSource source, out ISMBClient client, out SMB2FileStore fileStore)
+        {
+            ConnectCount++;
+            client = new SMB2Client();
+            fileStore = (SMB2FileStore)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SMB2FileStore));
+            return OnConnect?.Invoke() ?? true;
+        }
+
+        public bool Connect(StorageCredential? credential, string shareName, out ISMBClient client, out SMB2FileStore fileStore)
+            => Connect((ScanSource)null!, out client, out fileStore);
+
+        public void Disconnect(ISMBClient client) { }
+        public IEnumerable<string> ListFiles(ScanSource source, string relativePath) => Array.Empty<string>();
+        public List<BrowsableItem> ListContents(StorageCredential credential, string path) => new();
+        public Stream? OpenFile(ScanSource source, string filePath) => null;
+        public Stream? OpenWriteFile(ScanSource source, string filePath) => null;
+        public bool CreateDirectory(ScanSource source, string dirPath) => false;
+        public bool Delete(ScanSource source, string path, bool isDirectory) => false;
+        public bool TestCredentials(StorageCredential credential) => true;
+    }
+}
