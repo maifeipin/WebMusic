@@ -73,10 +73,6 @@ public class JobWorker : BackgroundService
                 {
                     await ProcessScanJob(scope, scanJob);
                 }
-                else if (job is AudioMetadataBackfillJob backfillJob)
-                {
-                    await ProcessAudioMetadataBackfillJob(scope, backfillJob, stoppingToken);
-                }
                 else if (job is AiBatchJob aiJob)
                 {
                     await ProcessAiBatchJob(scope, aiJob, stoppingToken);
@@ -112,24 +108,6 @@ public class JobWorker : BackgroundService
         {
              _scanState.FailScan(ex.Message);
              throw;
-        }
-    }
-
-    private async Task ProcessAudioMetadataBackfillJob(IServiceScope scope, AudioMetadataBackfillJob job, CancellationToken ct)
-    {
-        var scanner = scope.ServiceProvider.GetRequiredService<ScannerService>();
-        _logger.LogInformation($"Processing audio metadata backfill for SourceId: {job.SourceId} (max {job.MaxFiles} files)");
-        _scanState.StartScan(job.SourceId);
-        try
-        {
-            var result = await scanner.BackfillAudioMetadataAsync(job.SourceId, job.MaxFiles, ct);
-            _scanState.FinishScan(result.Updated);
-            _logger.LogInformation($"Audio metadata backfill completed. Probed {result.Probed}, updated {result.Updated}.");
-        }
-        catch (Exception ex)
-        {
-            _scanState.FailScan(ex.Message);
-            throw;
         }
     }
 

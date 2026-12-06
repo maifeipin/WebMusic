@@ -17,13 +17,23 @@ public class ScanController : ControllerBase
     private readonly BackgroundTaskQueue _queue;
     private readonly ScanStateService _scanState;
     private readonly ISmbService _smbService;
+    private readonly AudioBackfillHostedService _backfill;
+    private readonly AudioBackfillStateService _backfillState;
 
-    public ScanController(AppDbContext context, BackgroundTaskQueue queue, ScanStateService scanState, ISmbService smbService)
+    public ScanController(
+        AppDbContext context,
+        BackgroundTaskQueue queue,
+        ScanStateService scanState,
+        ISmbService smbService,
+        AudioBackfillHostedService backfill,
+        AudioBackfillStateService backfillState)
     {
         _context = context;
         _queue = queue;
         _scanState = scanState;
         _smbService = smbService;
+        _backfill = backfill;
+        _backfillState = backfillState;
     }
 
     private int GetUserId()
@@ -151,11 +161,30 @@ public class ScanController : ControllerBase
     }
 
     /// <summary>
-    /// Queues a background re-probe of audio stream metadata (codec / bitrate / sample rate /
+    /// Queues a resumable re-probe of audio stream metadata (codec / bitrate / sample rate /
     /// bit depth / channels) for rows of a source that were never probed.
+    ///
+    /// Returns immediately. The run happens on a dedicated background service, not on this request,
+    /// so it is not bound by any HTTP timeout and cannot block the scan / AI / lyrics job queue.
+    /// Poll <c>GET backfill-audio-metadata/status/{id}</c> for progress.
+    ///
+    /// Behaviour differences from the endpoint this replaces:
+    ///   - a transient failure (e.g. STATUS_IO_TIMEOUT) does NOT stamp the row, so it stays pending
+    ///     and is retried on a later run instead of being permanently hidden;
+    ///   - a file is parked in a dead-letter set after <paramref name="maxAttempts"/> failures;
+    ///   - the run aborts on its own if the NAS failure rate trips the circuit breaker;
+    ///   - a second POST for the same source while a run is active returns 409.
     /// </summary>
-    [HttpPost("backfill-audio-metadata/{id}")]
-    public async Task<IActionResult> BackfillAudioMetadata(int id, [FromQuery] int maxFiles = 500)
+    [HttpPost("backfill-audio-metadata/{id:int}")]
+    public async Task<IActionResult> BackfillAudioMetadata(
+        int id,
+        [FromQuery] int maxFiles = 0,
+        [FromQuery] int batch = 200,
+        [FromQuery] int commitEvery = 50,
+        [FromQuery] int maxAttempts = 3,
+        [FromQuery] string? mediaType = null,
+        [FromQuery] bool stampMissing = false,
+        [FromQuery] bool retryInRun = false)
     {
         var userId = GetUserId();
         var source = await _context.ScanSources.FindAsync(id);
@@ -165,10 +194,97 @@ public class ScanController : ControllerBase
         if (source.UserId != null && source.UserId != userId) return Forbid();
         if (source.UserId == null && !User.IsInRole("Admin")) return Forbid();
 
-        var bounded = Math.Clamp(maxFiles, 1, 20000);
-        _queue.Enqueue(new AudioMetadataBackfillJob(id, bounded));
+        var options = new AudioBackfillOptions
+        {
+            SourceId = id,
+            MaxFiles = maxFiles,
+            Batch = batch,
+            CommitEvery = commitEvery,
+            MaxAttempts = maxAttempts,
+            MediaType = mediaType,
+            StampMissing = stampMissing,
+            RetryInRun = retryInRun
+        };
 
-        return Accepted(new { message = "Audio metadata backfill started in background", sourceId = id, maxFiles = bounded });
+        var started = _backfill.Start(options);
+        if (started == AudioBackfillStartResult.AlreadyRunning)
+        {
+            return Conflict(new
+            {
+                message = "An audio metadata backfill is already queued or running for this source.",
+                sourceId = id,
+                progress = _backfillState.Snapshot(id)
+            });
+        }
+        if (started == AudioBackfillStartResult.ShuttingDown)
+        {
+            return StatusCode(503, new { message = "Server is shutting down; backfill was not queued.", sourceId = id });
+        }
+
+        return Accepted(new
+        {
+            message = "Audio metadata backfill queued in background",
+            sourceId = id,
+            maxFiles = options.MaxFiles,
+            progress = _backfillState.Snapshot(id)
+        });
+    }
+
+    /// <summary>Progress of every backfill run the caller is allowed to see.</summary>
+    [HttpGet("backfill-audio-metadata/status")]
+    public async Task<IActionResult> GetBackfillStatus()
+    {
+        var userId = GetUserId();
+        var isAdmin = User.IsInRole("Admin");
+
+        // A public source (UserId == null) is admin-only, matching the per-source endpoints.
+        var accessible = await _context.ScanSources
+            .Where(s => s.UserId == userId || (s.UserId == null && isAdmin))
+            .Select(s => s.Id)
+            .ToListAsync();
+
+        var snapshots = _backfillState.Snapshot()
+            .Where(p => accessible.Contains(p.SourceId))
+            .ToList();
+
+        return Ok(snapshots);
+    }
+
+    /// <summary>Progress of one source's backfill run.</summary>
+    [HttpGet("backfill-audio-metadata/status/{id:int}")]
+    public async Task<IActionResult> GetBackfillStatus(int id)
+    {
+        var userId = GetUserId();
+        var source = await _context.ScanSources.FindAsync(id);
+        if (source == null) return NotFound();
+        if (source.UserId != null && source.UserId != userId) return Forbid();
+        if (source.UserId == null && !User.IsInRole("Admin")) return Forbid();
+
+        var progress = _backfillState.Snapshot(id);
+        if (progress == null) return Ok(new AudioBackfillProgress { SourceId = id, State = "idle" });
+        return Ok(progress);
+    }
+
+    /// <summary>
+    /// Asks a running backfill to stop. The run flushes what it has and exits resumably; nothing is
+    /// rolled back and no row is left half-written.
+    /// </summary>
+    [HttpPost("backfill-audio-metadata/cancel/{id:int}")]
+    public async Task<IActionResult> CancelBackfill(int id)
+    {
+        var userId = GetUserId();
+        var source = await _context.ScanSources.FindAsync(id);
+        if (source == null) return NotFound();
+        if (source.UserId != null && source.UserId != userId) return Forbid();
+        if (source.UserId == null && !User.IsInRole("Admin")) return Forbid();
+
+        var stopped = _backfill.RequestStop(id);
+        if (!stopped)
+        {
+            return Conflict(new { message = "No active backfill for this source.", sourceId = id });
+        }
+
+        return Accepted(new { message = "Stop requested; the run will flush and exit resumably.", sourceId = id });
     }
 
     [HttpGet("status")]

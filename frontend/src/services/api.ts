@@ -41,7 +41,30 @@ export const getSources = () => api.get('/scan/sources');
 export const addSource = (data: any, force = false) => api.post(`/scan/sources?force=${force}`, data);
 export const deleteSource = (id: number) => api.delete(`/scan/sources/${id}`);
 export const startScan = (id: number) => api.post(`/scan/start/${id}`);
-export const backfillAudioMetadata = (id: number, maxFiles = 500) => api.post(`/scan/backfill-audio-metadata/${id}?maxFiles=${maxFiles}`);
+
+export interface BackfillStartParams {
+    /** 0 = every pending row. */
+    maxFiles?: number;
+    batch?: number;
+    commitEvery?: number;
+    maxAttempts?: number;
+    mediaType?: string;
+    stampMissing?: boolean;
+    retryInRun?: boolean;
+}
+
+/**
+ * Queues a resumable audio-metadata backfill. Returns 202 immediately; the run happens on a
+ * dedicated background service and is not bound by the request timeout. A second call while a run
+ * is active for the same source returns 409.
+ */
+export const backfillAudioMetadata = (id: number, params: BackfillStartParams = {}) =>
+    api.post(`/scan/backfill-audio-metadata/${id}`, null, { params });
+
+export const getBackfillStatus = (id: number) => api.get(`/scan/backfill-audio-metadata/status/${id}`);
+export const getAllBackfillStatus = () => api.get('/scan/backfill-audio-metadata/status');
+export const cancelBackfill = (id: number) => api.post(`/scan/backfill-audio-metadata/cancel/${id}`);
+
 export const getScanStatus = () => api.get('/scan/status');
 
 export const getCredentials = () => api.get('/credentials');

@@ -1,7 +1,67 @@
 import React, { useEffect, useState } from 'react';
-import { getSources, addSource, deleteSource, startScan, backfillAudioMetadata, getCredentials, addCredential, deleteCredential, testCredential, getScanStatus } from '../services/api';
-import { Plus, Trash, Play, Key, Check, X, FolderSearch } from 'lucide-react';
+import { getSources, addSource, deleteSource, startScan, backfillAudioMetadata, getAllBackfillStatus, cancelBackfill, getCredentials, addCredential, deleteCredential, testCredential, getScanStatus } from '../services/api';
+import { Plus, Trash, Play, Key, Check, X, FolderSearch, Square } from 'lucide-react';
 import DirectoryBrowser from '../components/DirectoryBrowser';
+
+// Mirrors AudioBackfillProgress on the backend. Kept loose on purpose: the payload grows over time
+// and an unknown field must never break the page.
+interface BackfillProgress {
+    sourceId: number;
+    state: string;
+    active: boolean;
+    maxFiles: number;
+    mediaType?: string | null;
+    startedAt?: string | null;
+    updatedAt: string;
+    finishedAt?: string | null;
+    elapsedSec: number;
+    ratePerSec: number;
+    pendingTotal: number;
+    remaining: number;
+    etaSec?: number | null;
+    counters: {
+        selected: number;
+        processed: number;
+        ok: number;
+        noAudio: number;
+        permanent: number;
+        missing: number;
+        transient: number;
+        dead: number;
+        skippedDead: number;
+        filtered: number;
+        stamped: number;
+        reconnects: number;
+    };
+    consecutiveTransient: number;
+    deadLettered: number;
+    maxAttempts: number;
+    lastError?: string | null;
+    stopReason?: string | null;
+    exitCode?: number | null;
+}
+
+const formatDuration = (sec?: number | null): string => {
+    if (sec === null || sec === undefined || !isFinite(sec) || sec <= 0) return '-';
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${Math.round(sec % 60)}s`;
+    return `${Math.round(sec)}s`;
+};
+
+const stateLabel = (state: string): string => {
+    switch (state) {
+        case 'queued': return '排队中';
+        case 'running': return '运行中';
+        case 'stopping': return '正在停止';
+        case 'finished': return '已完成';
+        case 'stopped': return '已停止（可续跑）';
+        case 'aborted': return '已中止';
+        case 'failed': return '失败';
+        default: return '空闲';
+    }
+};
 
 export default function Sources() {
     const [sources, setSources] = useState<any[]>([]);
@@ -129,6 +189,9 @@ export default function Sources() {
     // Scan Status Polling
     const [scanStatus, setScanStatus] = useState<any>(null);
 
+    // Backfill progress, keyed by source id. The run lives on the server, so the page only reads it.
+    const [backfill, setBackfill] = useState<Record<number, BackfillProgress>>({});
+
     // Dedicated Polling Effect
     useEffect(() => {
         const interval = setInterval(async () => {
@@ -142,6 +205,15 @@ export default function Sources() {
                 }
             } catch (e) {
                 console.error("Poll failed", e);
+            }
+
+            try {
+                const res = await getAllBackfillStatus();
+                const map: Record<number, BackfillProgress> = {};
+                (res.data as BackfillProgress[]).forEach(p => { map[p.sourceId] = p; });
+                setBackfill(map);
+            } catch (e) {
+                console.error("Backfill poll failed", e);
             }
         }, 2000);
         return () => clearInterval(interval);
@@ -158,9 +230,25 @@ export default function Sources() {
 
     const handleBackfillAudio = async (id: number) => {
         try {
-            await backfillAudioMetadata(id, 2000);
-        } catch (error) {
-            alert('Failed to start audio metadata backfill');
+            // maxFiles 0 = every pending row. The run is resumable, reports progress and can be
+            // stopped from the row below, so it no longer needs a conservative per-click cap.
+            await backfillAudioMetadata(id, { maxFiles: 0, mediaType: 'audio' });
+        } catch (error: any) {
+            if (error?.response?.status === 409) {
+                alert('该来源已有音频质量回填在运行，请等待其完成或先停止。');
+            } else {
+                alert('启动音频质量回填失败');
+            }
+        }
+    };
+
+    const handleCancelBackfill = async (id: number) => {
+        try {
+            await cancelBackfill(id);
+        } catch (error: any) {
+            if (error?.response?.status !== 409) {
+                alert('停止回填失败');
+            }
         }
     };
 
@@ -316,8 +404,14 @@ export default function Sources() {
 
             {!showBrowser && (
                 <div className="grid gap-4">
-                    {sources.map(source => (
-                        <div key={source.id} className="bg-gray-800 p-4 rounded-xl flex items-center justify-between">
+                    {sources.map(source => {
+                        const bf = backfill[source.id];
+                        const bfActive = !!bf?.active;
+                        const total = bf ? Math.max(bf.pendingTotal, bf.counters.processed) : 0;
+                        const pct = total > 0 ? Math.min(100, (bf!.counters.processed / total) * 100) : 0;
+                        return (
+                        <div key={source.id} className="bg-gray-800 p-4 rounded-xl">
+                            <div className="flex items-center justify-between">
                             <div>
                                 <h3 className="font-bold text-lg">{source.name}</h3>
                                 <p className="text-gray-400 font-mono text-sm">{source.path}</p>
@@ -342,18 +436,70 @@ export default function Sources() {
                                 </button>
                                 <button
                                     onClick={() => handleBackfillAudio(source.id)}
-                                    disabled={scanning === source.id}
-                                    title="为已入库但尚未采集音频质量（编码/码率/采样率/位深）的文件补采元数据"
-                                    className={`p-2 rounded flex items-center gap-2 px-3 text-sm ${scanning === source.id ? 'bg-gray-600' : 'bg-gray-700 hover:bg-gray-600'}`}
+                                    disabled={bfActive}
+                                    title="为已入库但尚未采集音频质量（编码/码率/采样率/位深）的文件补采元数据。后台执行、可续跑、失败不误标，可随时停止。"
+                                    className={`p-2 rounded flex items-center gap-2 px-3 text-sm ${bfActive ? 'bg-gray-600 cursor-not-allowed' : 'bg-gray-700 hover:bg-gray-600'}`}
                                 >
-                                    采集音频质量
+                                    {bfActive ? '回填中...' : '采集音频质量'}
                                 </button>
+                                {bfActive && (
+                                    <button
+                                        onClick={() => handleCancelBackfill(source.id)}
+                                        title="请求停止：会先落库已处理部分再退出，之后可重新启动续跑"
+                                        className="bg-amber-600 hover:bg-amber-500 p-2 rounded flex items-center gap-1 px-3 text-sm"
+                                    >
+                                        <Square size={14} /> 停止
+                                    </button>
+                                )}
                                 <button onClick={() => handleDelete(source.id)} className="bg-red-600 hover:bg-red-500 p-2 rounded">
                                     <Trash size={16} />
                                 </button>
                             </div>
+                            </div>
+
+                            {bf && bf.state !== 'idle' && (
+                                <div className="mt-3 pt-3 border-t border-gray-700 text-xs">
+                                    <div className="flex items-center justify-between mb-1">
+                                        <span className="text-gray-300">
+                                            音频质量回填：<span className={bfActive ? 'text-blue-300' : 'text-gray-400'}>{stateLabel(bf.state)}</span>
+                                            {bf.mediaType ? ` · 仅 ${bf.mediaType}` : ''}
+                                            {bf.maxFiles > 0 ? ` · 上限 ${bf.maxFiles}` : ''}
+                                        </span>
+                                        <span className="text-gray-400">
+                                            {bf.counters.processed.toLocaleString()} / {total.toLocaleString()}
+                                            {bf.ratePerSec > 0 ? ` · ${bf.ratePerSec.toFixed(2)}/s` : ''}
+                                            {bf.active && bf.etaSec ? ` · 剩余约 ${formatDuration(bf.etaSec)}` : ''}
+                                        </span>
+                                    </div>
+                                    <div className="w-full h-1.5 bg-gray-700 rounded overflow-hidden">
+                                        <div className="h-full bg-blue-500 transition-all" style={{ width: `${pct}%` }} />
+                                    </div>
+                                    <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-gray-400">
+                                        <span>已落库 <b className="text-green-300">{bf.counters.stamped.toLocaleString()}</b></span>
+                                        <span>成功 {bf.counters.ok.toLocaleString()}</span>
+                                        <span>无音频流 {bf.counters.noAudio.toLocaleString()}</span>
+                                        <span>格式损坏 {bf.counters.permanent.toLocaleString()}</span>
+                                        <span>文件缺失 {bf.counters.missing.toLocaleString()}</span>
+                                        <span title="超时等临时失败：不会打戳，保持待处理，下次运行重试">
+                                            临时失败 <b className={bf.counters.transient > 0 ? 'text-amber-300' : ''}>{bf.counters.transient.toLocaleString()}</b>
+                                        </span>
+                                        <span title="重试次数耗尽，已停止重试；清除日志记录后可恢复">死信 {bf.deadLettered.toLocaleString()}</span>
+                                        <span title="本次运行中新进入死信的文件">本次新增死信 {bf.counters.dead.toLocaleString()}</span>
+                                        <span>已跳过死信 {bf.counters.skippedDead.toLocaleString()}</span>
+                                        <span>类型不符跳过 {bf.counters.filtered.toLocaleString()}</span>
+                                        <span>SMB 重连 {bf.counters.reconnects.toLocaleString()}</span>
+                                    </div>
+                                    {bf.stopReason && !bf.active && (
+                                        <div className="mt-1 text-gray-500">结束原因：{bf.stopReason}{bf.exitCode !== null && bf.exitCode !== undefined ? `（退出码 ${bf.exitCode}）` : ''}</div>
+                                    )}
+                                    {bf.lastError && (
+                                        <div className="mt-1 text-amber-400 break-all">最近错误：{bf.lastError}</div>
+                                    )}
+                                </div>
+                            )}
                         </div>
-                    ))}
+                        );
+                    })}
                     {sources.length === 0 && <p className="text-gray-500">No sources configured.</p>}
                 </div>
             )}

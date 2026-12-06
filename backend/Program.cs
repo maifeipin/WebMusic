@@ -135,6 +135,11 @@ builder.Services.AddMemoryCache();
 builder.Services.AddScoped<WebMusic.Backend.Services.ScannerService>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.BackgroundTaskQueue>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.ScanStateService>();
+// Audio metadata backfill: singleton state registry + a dedicated hosted service. Registered as a
+// singleton first so the controller can inject the same instance the host runs.
+builder.Services.AddSingleton<WebMusic.Backend.Services.AudioBackfillStateService>();
+builder.Services.AddSingleton<WebMusic.Backend.Services.AudioBackfillHostedService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<WebMusic.Backend.Services.AudioBackfillHostedService>());
 builder.Services.AddScoped<WebMusic.Backend.Services.TagService>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.PathResolver>(); // Centralized path resolution
 builder.Services.AddSingleton<WebMusic.Backend.Services.AppReleaseStore>(); // In-app update APK manifest

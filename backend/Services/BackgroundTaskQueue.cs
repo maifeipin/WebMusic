@@ -8,9 +8,6 @@ public interface IJobPayload { }
 
 public record ScanJob(int SourceId, bool Force) : IJobPayload;
 
-/// Re-probes audio stream metadata (codec/bitrate/sample rate/bit depth) for already indexed rows.
-public record AudioMetadataBackfillJob(int SourceId, int MaxFiles) : IJobPayload;
-
 public record AiBatchJob(
     string BatchId, 
     List<int> SongIds, 

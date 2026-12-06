@@ -420,80 +420,6 @@ public class ScannerService
         return true;
     }
 
-    /// <summary>
-    /// Re-probes audio stream properties (codec / bitrate / sample rate / bit depth / channels) for
-    /// already indexed rows that were never probed. Each row is probed at most once:
-    /// <see cref="MediaFile.AudioMetadataCheckedAt"/> is stamped even when probing fails, so a
-    /// broken or unreadable file cannot make the backfill loop forever.
-    /// </summary>
-    public async Task<AudioMetadataBackfillResult> BackfillAudioMetadataAsync(int sourceId, int maxFiles = 500, CancellationToken ct = default)
-    {
-        var source = await _context.ScanSources
-            .Include(s => s.StorageCredential)
-            .FirstOrDefaultAsync(s => s.Id == sourceId, ct);
-
-        if (source == null) return new AudioMetadataBackfillResult(0, 0, 0);
-
-        var pending = await _context.MediaFiles
-            .Where(m => m.ScanSourceId == sourceId && !m.IsDeleted && m.AudioMetadataCheckedAt == null)
-            .OrderBy(m => m.Id)
-            .Take(maxFiles)
-            .ToListAsync(ct);
-
-        int probed = 0;
-        int updated = 0;
-
-        foreach (var media in pending)
-        {
-            if (ct.IsCancellationRequested) break;
-
-            try
-            {
-                using var stream = _smbService.OpenFile(source, media.FilePath);
-                if (stream != null)
-                {
-                    if (stream.CanSeek) stream.Seek(0, SeekOrigin.Begin);
-                    var fileAbstraction = new StreamFileAbstraction(media.FilePath, stream);
-                    using var tfile = TagLib.File.Create(fileAbstraction);
-                    var audio = tfile.Properties != null ? AudioStreamProbe.Read(tfile.Properties) : null;
-                    if (audio != null)
-                    {
-                        media.AudioCodec = audio.Codec;
-                        if (audio.BitrateKbps.HasValue) media.BitrateKbps = audio.BitrateKbps;
-                        if (audio.SampleRateHz.HasValue) media.SampleRateHz = audio.SampleRateHz;
-                        if (audio.BitDepth.HasValue) media.BitDepth = audio.BitDepth;
-                        if (audio.Channels.HasValue) media.Channels = audio.Channels;
-                        updated++;
-                    }
-                }
-                else
-                {
-                    _logger.LogWarning("Audio metadata backfill could not open {Path}.", media.FilePath);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Audio metadata backfill failed for {Path}.", media.FilePath);
-            }
-
-            media.AudioMetadataCheckedAt = DateTime.UtcNow;
-            probed++;
-            _scanState.UpdateProgress(probed);
-
-            if (probed % 20 == 0)
-            {
-                try { await _context.SaveChangesAsync(ct); }
-                catch (Exception dbEx) { _logger.LogError(dbEx, "Audio metadata backfill batch save failed."); }
-            }
-        }
-
-        try { await _context.SaveChangesAsync(ct); }
-        catch (Exception dbEx) { _logger.LogError(dbEx, "Audio metadata backfill final save failed."); }
-
-        _logger.LogInformation("Audio metadata backfill for source {SourceId}: probed {Probed}, updated {Updated}.", sourceId, probed, updated);
-        return new AudioMetadataBackfillResult(pending.Count, probed, updated);
-    }
-
     // Overload for single file save (called by Controller)
     public async Task IndexSingleFileAsync(int sourceId, string path)
     {
@@ -857,4 +783,3 @@ public sealed record AudioStreamProbe(
     }
 }
 
-public sealed record AudioMetadataBackfillResult(int Selected, int Probed, int Updated);
