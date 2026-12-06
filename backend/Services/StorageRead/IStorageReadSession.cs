@@ -86,6 +86,12 @@ public interface IStorageReadRouter
     /// along with whether enumeration completed reliably.
     /// </summary>
     StorageListResult ListFiles(ScanSource source, string relativePath, ISmbService smb);
+
+    /// <summary>
+    /// Lists one directory level under <paramref name="source"/> for the file browser (FilesController),
+    /// preferring verified local mount in auto mode and falling back to SMB on mount error.
+    /// </summary>
+    List<BrowsableItem> ListContents(ScanSource source, string relativePath, ISmbService smb, out string backendUsed);
 }
 
 public sealed class StorageReadRouter : IStorageReadRouter
@@ -324,6 +330,106 @@ public sealed class StorageReadRouter : IStorageReadRouter
         }
     }
 
+    public List<BrowsableItem> ListContents(ScanSource source, string relativePath, ISmbService smb, out string backendUsed)
+    {
+        var normRel = StoragePathMapper.NormalizeRelativePath(relativePath);
+        var hasTraversal = normRel.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Any(seg => seg == "." || seg == "..");
+
+        if (!hasTraversal && TryGetVerifiedMount(source, out var mapping, out var canonicalMountRoot, out _))
+        {
+            try
+            {
+                SmbService.ParseSourcePath(source, out _, out var share, out var baseDir);
+                var effectiveBase = !string.IsNullOrWhiteSpace(mapping!.SourceBaseDir)
+                    ? StoragePathMapper.CombineWithoutDuplicateBaseDir(mapping.SourceBaseDir, baseDir)
+                    : StoragePathMapper.NormalizeRelativePath(baseDir);
+
+                var targetShareRel = StoragePathMapper.CombineWithoutDuplicateBaseDir(effectiveBase, normRel);
+                var targetDir = string.IsNullOrEmpty(targetShareRel)
+                    ? canonicalMountRoot!
+                    : Path.GetFullPath(Path.Combine(canonicalMountRoot!, targetShareRel.Replace('/', Path.DirectorySeparatorChar)));
+
+                var canonicalTarget = ResolveCanonicalDirectoryInsideRoot(targetDir, canonicalMountRoot!);
+                if (canonicalTarget != null && Directory.Exists(canonicalTarget))
+                {
+                    var sharePrefix = StoragePathMapper.NormalizeShare(share);
+                    var browseBase = string.IsNullOrEmpty(targetShareRel)
+                        ? sharePrefix
+                        : $"{sharePrefix}/{targetShareRel}";
+
+                    var items = new List<BrowsableItem>();
+                    foreach (var entryPath in Directory.EnumerateFileSystemEntries(canonicalTarget))
+                    {
+                        var name = Path.GetFileName(entryPath);
+                        if (string.IsNullOrEmpty(name) || name == "." || name == ".." || MediaFileFilter.IsIgnoredSystemFile(name))
+                        {
+                            continue;
+                        }
+
+                        var isDir = Directory.Exists(entryPath);
+                        if (isDir)
+                        {
+                            if (ResolveCanonicalDirectoryInsideRoot(entryPath, canonicalMountRoot!) == null)
+                            {
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            var fileInfo = new FileInfo(entryPath);
+                            if (fileInfo.LinkTarget != null)
+                            {
+                                var target = fileInfo.ResolveLinkTarget(returnFinalTarget: true);
+                                if (target == null || !StoragePathMapper.IsPathInsideRoot(target.FullName, canonicalMountRoot!))
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        items.Add(new BrowsableItem
+                        {
+                            Name = name,
+                            Type = isDir ? "Directory" : "File",
+                            Path = $"{browseBase}/{name}"
+                        });
+                    }
+
+                    var postProbe = _mountProbe.CheckMount(mapping.MountRoot, mapping.ExpectedHost, mapping.ExpectedShare);
+                    if (postProbe.IsAvailable)
+                    {
+                        backendUsed = StorageReadBackend.Local;
+                        return items
+                            .OrderByDescending(x => x.Type == "Directory")
+                            .ThenBy(x => x.Name)
+                            .ToList();
+                    }
+
+                    _mountProbe.InvalidateMount(mapping.MountRoot, $"mount lost during ListContents ({postProbe.Reason ?? "unknown"})");
+                }
+                else
+                {
+                    _mountProbe.InvalidateMount(mapping.MountRoot, $"ListContents directory missing or invalid: {targetDir}");
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _mountProbe.InvalidateMount(mapping!.MountRoot, $"local ListContents failed: {ex.Message}");
+                _logger.LogWarning(
+                    "Storage read ListContents falling back to smb: source={SourceId} reason={Error}",
+                    source.Id, ex.Message);
+            }
+        }
+
+        backendUsed = StorageReadBackend.Smb;
+        SmbService.ParseSourcePath(source, out _, out var smbShare, out var smbBaseDir);
+        var smbShareNorm = StoragePathMapper.NormalizeShare(smbShare);
+        var smbRel = StoragePathMapper.CombineWithoutDuplicateBaseDir(smbBaseDir, normRel);
+        var fullSmbPath = string.IsNullOrEmpty(smbRel) ? smbShareNorm : $"{smbShareNorm}/{smbRel}";
+        return smb.ListContents(source.StorageCredential!, fullSmbPath);
+    }
+
     private bool TryOpenLocal(ScanSource source, MediaFile media, out StorageOpenResult? result)
     {
         result = null;
@@ -463,14 +569,22 @@ public sealed class StorageReadRouter : IStorageReadRouter
 
             if (Directory.Exists(entryPath))
             {
+                // Skip directory symlinks during recursive scan: prevents both infinite loops
+                // and symlink aliases from hijacking a real directory's canonical scan path.
+                var dirInfo = new DirectoryInfo(entryPath);
+                if (dirInfo.LinkTarget != null)
+                {
+                    continue;
+                }
+
                 var canonicalSubDir = ResolveCanonicalDirectoryInsideRoot(entryPath, canonicalMountRoot);
                 if (canonicalSubDir == null)
                 {
-                    continue; // Skip symlinks escaping mount root or broken links
+                    continue;
                 }
                 if (!visitedDirs.Add(canonicalSubDir))
                 {
-                    continue; // Prevent symlink directory loops inside mount root
+                    continue;
                 }
                 EnumerateLocalMediaRecursive(canonicalMountRoot, entryPath, shareRelPath, visitedDirs, results);
             }

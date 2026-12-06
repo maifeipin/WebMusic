@@ -465,6 +465,127 @@ public class StorageReadRouterTests
         Assert.All(rows, r => Assert.Equal("Online", r.FileStatus));
     }
 
+    [Fact]
+    public async Task ScannerService_SmbListFilesThrowsOnPartialSubdirFailure_AbortsWithoutMarkingOnlineFilesMissing()
+    {
+        using var env = CreateSqliteTestEnv(withEndpointRecord: true);
+        foreach (var row in env.Db.MediaFiles)
+        {
+            row.FileStatus = "Online";
+        }
+        await env.Db.SaveChangesAsync();
+        env.Db.ChangeTracker.Clear();
+
+        var options = new StorageReadOptions { Mode = StorageReadMode.Smb };
+        var fakeSmb = new FakeSmbService
+        {
+            OnListFiles = (_, _) => throw new IOException("SMB QueryDirectory failed while listing directory 'media/Artist': STATUS_IO_TIMEOUT")
+        };
+        var router = new StorageReadRouter(options, new SystemMountProbe(options), NullLogger<StorageReadRouter>.Instance);
+
+        var services = new ServiceCollection();
+        using var sp = services.BuildServiceProvider();
+        var scanner = new ScannerService(
+            env.Db,
+            fakeSmb,
+            NullLogger<ScannerService>.Instance,
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            new ScanStateService(),
+            autoTagging: null,
+            readRouter: router);
+
+        var added = await scanner.ScanSourceAsync(22);
+        Assert.Equal(0, added);
+
+        env.Db.ChangeTracker.Clear();
+        var rows = await env.Db.MediaFiles.AsNoTracking().ToListAsync();
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, r => Assert.Equal("Online", r.FileStatus));
+    }
+
+    [Fact]
+    public void GlobalListFiles_SkipsDirectorySymlinkAlias_PreservingRealDirectoryPath()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path);
+
+        var mediaDir = Path.Combine(mountRoot.Path, "media");
+        var realArtistDir = Path.Combine(mediaDir, "Artist");
+        var aliasDir = Path.Combine(mediaDir, "000_Alias");
+        try
+        {
+            Directory.CreateSymbolicLink(aliasDir, realArtistDir);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        {
+            // Skip symlink creation if Windows privilege is unavailable; test still verifies real traversal.
+        }
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path) }
+        };
+        var router = new StorageReadRouter(options, new TrackingMountProbe(mountRoot.Path), NullLogger<StorageReadRouter>.Instance);
+
+        var res = router.ListFiles(CreateSource22(), "", new FakeSmbService());
+        Assert.True(res.Succeeded);
+        Assert.Contains("media/Artist/song.flac", res.Files);
+        Assert.DoesNotContain("media/000_Alias/song.flac", res.Files);
+    }
+
+    [Fact]
+    public void GlobalListContents_ListsLocalMount_AndFallsBackToSmbWhenUnmounted()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path);
+        File.WriteAllText(Path.Combine(mountRoot.Path, "media", ".DS_Store"), "x");
+        File.WriteAllText(Path.Combine(mountRoot.Path, "media", "notes.txt"), "hi");
+
+        var mounted = true;
+        var probe = new DynamicMountProbe(mountRoot.Path, () => mounted);
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path) }
+        };
+
+        var smbListContentCalls = 0;
+        var fakeSmb = new FakeSmbService
+        {
+            OnListContents = (_, path) =>
+            {
+                smbListContentCalls++;
+                return new List<BrowsableItem>
+                {
+                    new() { Name = "from-smb.flac", Type = "File", Path = $"{path}/from-smb.flac" }
+                };
+            }
+        };
+        var router = new StorageReadRouter(options, probe, NullLogger<StorageReadRouter>.Instance);
+        var source = CreateSource22();
+
+        // 1. Mounted -> local listing (Directories first, sorted by name, ignores .DS_Store)
+        var localItems = router.ListContents(source, "", fakeSmb, out var backend1);
+        Assert.Equal(StorageReadBackend.Local, backend1);
+        Assert.Equal(0, smbListContentCalls);
+        Assert.Equal(3, localItems.Count);
+        Assert.Equal("Album", localItems[0].Name);
+        Assert.Equal("Directory", localItems[0].Type);
+        Assert.Equal("Artist", localItems[1].Name);
+        Assert.Equal("Directory", localItems[1].Type);
+        Assert.Equal("notes.txt", localItems[2].Name);
+        Assert.Equal("File", localItems[2].Type);
+
+        // 2. Unmounted -> seamlessly falls back to SMB ListContents
+        mounted = false;
+        var smbItems = router.ListContents(source, "", fakeSmb, out var backend2);
+        Assert.Equal(StorageReadBackend.Smb, backend2);
+        Assert.Equal(1, smbListContentCalls);
+        Assert.Single(smbItems);
+        Assert.Equal("from-smb.flac", smbItems[0].Name);
+    }
+
     // ---------------- Unified reconnect backoff ----------------
 
     [Fact]
@@ -1400,6 +1521,7 @@ public class StorageReadRouterTests
         public Func<bool>? OnConnect { get; set; }
         public Func<ScanSource, string, Stream?>? OnOpenFile { get; set; }
         public Func<ScanSource, string, IEnumerable<string>>? OnListFiles { get; set; }
+        public Func<StorageCredential, string, List<BrowsableItem>>? OnListContents { get; set; }
 
         public bool Connect(ScanSource source, out ISMBClient client, out SMB2FileStore fileStore)
         {
@@ -1415,7 +1537,8 @@ public class StorageReadRouterTests
         public void Disconnect(ISMBClient client) { }
         public IEnumerable<string> ListFiles(ScanSource source, string relativePath) =>
             OnListFiles?.Invoke(source, relativePath) ?? Array.Empty<string>();
-        public List<BrowsableItem> ListContents(StorageCredential credential, string path) => new();
+        public List<BrowsableItem> ListContents(StorageCredential credential, string path) =>
+            OnListContents?.Invoke(credential, path) ?? new List<BrowsableItem>();
         public Stream? OpenFile(ScanSource source, string filePath) =>
             OnOpenFile?.Invoke(source, filePath);
         public Stream? OpenWriteFile(ScanSource source, string filePath) => null;

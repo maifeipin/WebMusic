@@ -112,9 +112,18 @@ public class FilesController : ControllerBase
             // We need to pass the FULL path (BaseDir + RelativePath) to ListContents?
             // No, ListContents takes (Credential, Path). Path = Share/Base/Rel.
             
-            // Hacky solution: Construct full path
-            string fullPath = GetFullPath(source, path);
-            var items = _smbService.ListContents(source.StorageCredential!, fullPath);
+            List<BrowsableItem> items;
+            string backend = StorageReadBackend.Smb;
+            if (_readRouter != null)
+            {
+                items = _readRouter.ListContents(source, path, _smbService, out backend);
+            }
+            else
+            {
+                string fullPath = GetFullPath(source, path);
+                items = _smbService.ListContents(source.StorageCredential!, fullPath);
+            }
+            Response.Headers["X-WebMusic-Storage-Backend"] = backend;
             
             return Ok(items.Select(i => new {
                 i.Name,

@@ -298,34 +298,46 @@ public class SmbService : ISmbService
         // Ensure SMB uses backslashes for querying
         string queryPath = path.Replace('/', '\\');
         NTStatus status = fileStore.CreateFile(out handle, out _, queryPath, AccessMask.GENERIC_READ, SMBLibrary.FileAttributes.Directory, ShareAccess.Read, CreateDisposition.FILE_OPEN, CreateOptions.FILE_DIRECTORY_FILE, null);
-        
-        if (status == NTStatus.STATUS_SUCCESS)
+        if (status != NTStatus.STATUS_SUCCESS)
         {
-            List<QueryDirectoryFileInformation> fileList;
+            throw new IOException($"SMB CreateFile failed while listing directory '{path}': {status}");
+        }
+
+        List<QueryDirectoryFileInformation> fileList;
+        try
+        {
             status = fileStore.QueryDirectory(out fileList, handle, "*", FileInformationClass.FileDirectoryInformation);
-            fileStore.CloseFile(handle);
+        }
+        finally
+        {
+            try { fileStore.CloseFile(handle); } catch { /* ignore teardown error */ }
+        }
 
-            if (fileList != null)
+        if (status != NTStatus.STATUS_SUCCESS && status != NTStatus.STATUS_NO_MORE_FILES)
+        {
+            throw new IOException($"SMB QueryDirectory failed while listing directory '{path}': {status}");
+        }
+
+        if (fileList != null)
+        {
+            foreach (var item in fileList)
             {
-                foreach (var item in fileList)
+                if (item is FileDirectoryInformation fileInfo)
                 {
-                    if (item is FileDirectoryInformation fileInfo)
+                    if (fileInfo.FileName == "." || fileInfo.FileName == ".." || MediaFileFilter.IsIgnoredSystemFile(fileInfo.FileName)) continue;
+
+                    // Use forward slash for internal representation (works on Mac/Linux/Windows .NET)
+                    string fullPath = string.IsNullOrEmpty(path) ? fileInfo.FileName : path + "/" + fileInfo.FileName;
+
+                    if ((fileInfo.FileAttributes & SMBLibrary.FileAttributes.Directory) == SMBLibrary.FileAttributes.Directory)
                     {
-                        if (fileInfo.FileName == "." || fileInfo.FileName == ".." || MediaFileFilter.IsIgnoredSystemFile(fileInfo.FileName)) continue;
-
-                        // Use forward slash for internal representation (works on Mac/Linux/Windows .NET)
-                        string fullPath = string.IsNullOrEmpty(path) ? fileInfo.FileName : path + "/" + fileInfo.FileName;
-
-                        if ((fileInfo.FileAttributes & SMBLibrary.FileAttributes.Directory) == SMBLibrary.FileAttributes.Directory)
+                        ListFilesRecursive(fileStore, fullPath, results);
+                    }
+                    else
+                    {
+                        if (GenericMediaFilter(fileInfo.FileName))
                         {
-                            ListFilesRecursive(fileStore, fullPath, results);
-                        }
-                        else
-                        {
-                            if (GenericMediaFilter(fileInfo.FileName))
-                            {
-                                results.Add(fullPath);
-                            }
+                            results.Add(fullPath);
                         }
                     }
                 }
@@ -403,27 +415,30 @@ public class SmbService : ISmbService
     public IEnumerable<string> ListFiles(ScanSource source, string relativePath)
     {
         var files = new List<string>();
-        if (Connect(source, out var client, out var fileStore))
+        if (!Connect(source, out var client, out var fileStore))
         {
-            try 
-            {
-                ParseSourcePath(source, out _, out _, out string baseDir);
-                
-                // Combine config baseDir + requested relativePath
-                string startPath = baseDir;
-                if (!string.IsNullOrEmpty(relativePath))
-                {
-                    if (string.IsNullOrEmpty(startPath)) startPath = relativePath.Replace('\\', '/');
-                    else startPath = startPath + "/" + relativePath.Replace('\\', '/');
-                }
-
-                ListFilesRecursive(fileStore, startPath, files);
-            }
-            finally
-            {
-                Disconnect(client);
-            }
+            throw new IOException($"SMB Connect failed while listing files for source {source.Id}");
         }
+
+        try
+        {
+            ParseSourcePath(source, out _, out _, out string baseDir);
+
+            // Combine config baseDir + requested relativePath
+            string startPath = baseDir;
+            if (!string.IsNullOrEmpty(relativePath))
+            {
+                if (string.IsNullOrEmpty(startPath)) startPath = relativePath.Replace('\\', '/');
+                else startPath = startPath + "/" + relativePath.Replace('\\', '/');
+            }
+
+            ListFilesRecursive(fileStore, startPath, files);
+        }
+        finally
+        {
+            Disconnect(client);
+        }
+
         return files;
     }
 
