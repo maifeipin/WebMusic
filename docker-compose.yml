@@ -35,6 +35,9 @@ services:
       - MusicBrainz__LocalBaseUrl=${MUSICBRAINZ_LOCAL_BASE_URL:-http://192.168.2.18:5050}
       - MusicBrainz__MirrorVersion=${MUSICBRAINZ_MIRROR_VERSION:-}
       - Enrichment__PriorityScoringEnabled=${ENRICHMENT_PRIORITY_SCORING_ENABLED:-false}
+      # Storage read routing (default: smb; set auto + STORAGE_LOCAL_MOUNTS_JSON in host .env to enable local CIFS mount reads)
+      - STORAGE_READ_MODE=${STORAGE_READ_MODE:-smb}
+      - STORAGE_LOCAL_MOUNTS_JSON=${STORAGE_LOCAL_MOUNTS_JSON:-}
     ports:
       - "5080:8080"
     volumes:
