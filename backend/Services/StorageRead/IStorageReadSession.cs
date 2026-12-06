@@ -49,23 +49,40 @@ public interface IStorageReadSession : IDisposable
 public interface IStorageReadRouter
 {
     /// <summary>
-    /// V1 eligibility guard: only source 22 is eligible for local read routing; source 19 and all
-    /// other sources are explicitly excluded and always stay on SMB.
+    /// Returns true when the source has a configured local mount mapping in auto mode.
+    /// Unmapped sources automatically stay on SMB without hardcoding source IDs.
     /// </summary>
     bool IsLocalRoutingEligible(ScanSource source);
 
+    /// <summary>Opens a reusable read session (used by batch jobs such as AudioBackfillService).</summary>
     IStorageReadSession OpenReadSession(
         ScanSource source,
         ISmbService smb,
         CancellationToken ct,
-        bool allowLocalRouting = false);
+        bool allowLocalRouting = true);
+
+    /// <summary>
+    /// Opens a single readable stream for a MediaFile (used by streaming, download, etc.),
+    /// preferring verified local mount in auto mode and transparently falling back to SMB.
+    /// </summary>
+    StorageOpenResult? OpenFile(ScanSource source, MediaFile media, ISmbService smb);
+
+    /// <summary>
+    /// Opens a single readable stream by share-relative path (used by scanner, file download, SMB image),
+    /// preferring verified local mount in auto mode and transparently falling back to SMB.
+    /// </summary>
+    StorageOpenResult? OpenFile(ScanSource source, string filePath, ISmbService smb);
+
+    /// <summary>
+    /// Lists supported media files under <paramref name="source"/> (used by ScannerService),
+    /// preferring verified local mount traversal in auto mode and falling back to SMB on mount error.
+    /// Returns share-relative forward-slash paths matching <see cref="ISmbService.ListFiles"/>.
+    /// </summary>
+    List<string> ListFiles(ScanSource source, string relativePath, ISmbService smb, out string backendUsed);
 }
 
 public sealed class StorageReadRouter : IStorageReadRouter
 {
-    public const int V1EligibleSourceId = 22;
-    public const int ExplicitlyExcludedSourceId = 19;
-
     internal static readonly int[] SessionFailureBackoffMs = { 1000, 3000, 5000, 10000 };
     internal static readonly int[] NormalConnectBackoffMs = { 0, 2000, 5000, 10000 };
 
@@ -107,13 +124,13 @@ public sealed class StorageReadRouter : IStorageReadRouter
     }
 
     public bool IsLocalRoutingEligible(ScanSource source) =>
-        source.Id == V1EligibleSourceId && source.Id != ExplicitlyExcludedSourceId;
+        _options.IsAutoMode && FindMapping(source) != null;
 
     public IStorageReadSession OpenReadSession(
         ScanSource source,
         ISmbService smb,
         CancellationToken ct,
-        bool allowLocalRouting = false)
+        bool allowLocalRouting = true)
     {
         string initialBackend = StorageReadBackend.Smb;
         string? fallbackReason = null;
@@ -123,10 +140,6 @@ public sealed class StorageReadRouter : IStorageReadRouter
         if (!allowLocalRouting)
         {
             fallbackReason = "local routing not enabled for caller";
-        }
-        else if (!IsLocalRoutingEligible(source))
-        {
-            fallbackReason = $"source {source.Id} excluded from v1 local routing";
         }
         else if (!_options.IsAutoMode)
         {
@@ -191,6 +204,230 @@ public sealed class StorageReadRouter : IStorageReadRouter
             _delayAction,
             _localStreamFactory,
             _smbStreamFactory);
+    }
+
+    public StorageOpenResult? OpenFile(ScanSource source, MediaFile media, ISmbService smb)
+    {
+        if (TryOpenLocal(source, media, out var localResult))
+        {
+            return localResult;
+        }
+
+        if (!StoragePathMapper.TryResolveSmbPath(source, media, out var smbPath, out var usedEndpoint, out var smbError))
+        {
+            _logger.LogWarning(
+                "Storage read OpenFile rejected SMB fallback: source={SourceId} media={MediaId} reason={Reason}",
+                source.Id, media.Id, smbError);
+            return null;
+        }
+
+        var smbStream = smb.OpenFile(source, smbPath);
+        if (smbStream == null) return null;
+        return new StorageOpenResult(smbStream, StorageReadBackend.Smb, smbPath, usedEndpoint);
+    }
+
+    public StorageOpenResult? OpenFile(ScanSource source, string filePath, ISmbService smb)
+    {
+        var synthetic = new MediaFile
+        {
+            ScanSourceId = source.Id,
+            FilePath = filePath
+        };
+
+        if (TryOpenLocal(source, synthetic, out var localResult))
+        {
+            return localResult;
+        }
+
+        var smbStream = smb.OpenFile(source, filePath);
+        if (smbStream == null) return null;
+        return new StorageOpenResult(smbStream, StorageReadBackend.Smb, filePath.Replace('/', '\\'), UsedEndpointPath: false);
+    }
+
+    public List<string> ListFiles(ScanSource source, string relativePath, ISmbService smb, out string backendUsed)
+    {
+        if (TryGetVerifiedMount(source, out var mapping, out var canonicalMountRoot, out _))
+        {
+            try
+            {
+                SmbService.ParseSourcePath(source, out _, out _, out var baseDir);
+                var effectiveBase = !string.IsNullOrWhiteSpace(mapping!.SourceBaseDir)
+                    ? StoragePathMapper.CombineWithoutDuplicateBaseDir(mapping.SourceBaseDir, baseDir)
+                    : StoragePathMapper.NormalizeRelativePath(baseDir);
+
+                var startShareRel = StoragePathMapper.CombineWithoutDuplicateBaseDir(effectiveBase, relativePath);
+                var startDir = string.IsNullOrEmpty(startShareRel)
+                    ? canonicalMountRoot!
+                    : Path.GetFullPath(Path.Combine(canonicalMountRoot!, startShareRel.Replace('/', Path.DirectorySeparatorChar)));
+
+                if (StoragePathMapper.IsPathInsideRoot(startDir, canonicalMountRoot!) && Directory.Exists(startDir))
+                {
+                    var results = new List<string>();
+                    EnumerateLocalMediaRecursive(canonicalMountRoot!, startDir, startShareRel, results);
+                    backendUsed = StorageReadBackend.Local;
+                    _logger.LogInformation(
+                        "Storage read ListFiles completed via local mount: source={SourceId} mountRoot={MountRoot} count={Count}",
+                        source.Id, canonicalMountRoot, results.Count);
+                    return results;
+                }
+
+                _mountProbe.InvalidateMount(mapping.MountRoot, $"list root directory missing or invalid: {startDir}");
+                _logger.LogWarning(
+                    "Storage read ListFiles falling back to smb: source={SourceId} reason=directory missing ({Dir})",
+                    source.Id, startDir);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _mountProbe.InvalidateMount(mapping!.MountRoot, $"local ListFiles failed: {ex.Message}");
+                _logger.LogWarning(
+                    "Storage read ListFiles falling back to smb: source={SourceId} reason={Error}",
+                    source.Id, ex.Message);
+            }
+        }
+
+        backendUsed = StorageReadBackend.Smb;
+        return smb.ListFiles(source, relativePath).ToList();
+    }
+
+    private bool TryOpenLocal(ScanSource source, MediaFile media, out StorageOpenResult? result)
+    {
+        result = null;
+        if (!TryGetVerifiedMount(source, out var mapping, out var canonicalMountRoot, out _))
+        {
+            return false;
+        }
+
+        // Enforce StorageEndpointId binding when configured on the mapping.
+        if (mapping!.StorageEndpointId.HasValue)
+        {
+            if (!mapping.ScanSourceId.HasValue && media.StorageEndpointId != mapping.StorageEndpointId.Value)
+            {
+                return false;
+            }
+            if (media.StorageEndpointId.HasValue && media.StorageEndpointId.Value != mapping.StorageEndpointId.Value)
+            {
+                return false;
+            }
+        }
+
+        var resolution = StoragePathMapper.ResolveLocalPath(source, media, mapping, canonicalMountRoot!);
+        if (!resolution.Success || string.IsNullOrEmpty(resolution.LocalFullPath))
+        {
+            _logger.LogDebug(
+                "Storage read OpenFile skipping local mount: source={SourceId} reason={Reason}",
+                source.Id, resolution.FailureReason);
+            return false;
+        }
+
+        try
+        {
+            var stream = _localStreamFactory(resolution.LocalFullPath);
+            result = new StorageOpenResult(
+                stream,
+                StorageReadBackend.Local,
+                resolution.LocalFullPath,
+                resolution.Identity?.UsedEndpointPath ?? false);
+            return true;
+        }
+        catch (FileNotFoundException)
+        {
+            // Confirm against authoritative SMB before returning 404.
+            return false;
+        }
+        catch (Exception ex) when (ex is DirectoryNotFoundException or IOException or UnauthorizedAccessException)
+        {
+            _mountProbe.InvalidateMount(mapping.MountRoot, $"local OpenFile failed: {ex.Message}");
+            _logger.LogWarning(
+                "Storage read OpenFile falling back to smb: source={SourceId} reason={Error}",
+                source.Id, ex.Message);
+            return false;
+        }
+    }
+
+    private bool TryGetVerifiedMount(
+        ScanSource source,
+        out LocalMountMapping? mapping,
+        out string? canonicalMountRoot,
+        out string? reason)
+    {
+        mapping = null;
+        canonicalMountRoot = null;
+
+        if (!_options.IsAutoMode)
+        {
+            reason = $"storage read mode is '{_options.NormalizedMode}'";
+            return false;
+        }
+
+        mapping = FindMapping(source);
+        if (mapping == null)
+        {
+            reason = $"no local mount mapping configured for source {source.Id}";
+            return false;
+        }
+
+        if (!VerifySourceMatchesMapping(source, mapping, out var mismatchReason))
+        {
+            mapping = null;
+            reason = mismatchReason;
+            return false;
+        }
+
+        var probe = _mountProbe.CheckMount(mapping.MountRoot, mapping.ExpectedHost, mapping.ExpectedShare);
+        if (!probe.IsAvailable || string.IsNullOrEmpty(probe.CanonicalMountRoot))
+        {
+            reason = $"mount unavailable ({probe.Reason ?? "unknown"})";
+            return false;
+        }
+
+        canonicalMountRoot = probe.CanonicalMountRoot;
+        reason = null;
+        return true;
+    }
+
+    private static void EnumerateLocalMediaRecursive(
+        string canonicalMountRoot,
+        string currentDir,
+        string shareRelativeDir,
+        List<string> results)
+    {
+        foreach (var entryPath in Directory.EnumerateFileSystemEntries(currentDir))
+        {
+            var name = Path.GetFileName(entryPath);
+            if (string.IsNullOrEmpty(name) || name == "." || name == ".." || MediaFileFilter.IsIgnoredSystemFile(name))
+            {
+                continue;
+            }
+
+            var shareRelPath = string.IsNullOrEmpty(shareRelativeDir) ? name : $"{shareRelativeDir}/{name}";
+
+            if (Directory.Exists(entryPath))
+            {
+                var dirInfo = new DirectoryInfo(entryPath);
+                if (dirInfo.LinkTarget != null)
+                {
+                    var target = dirInfo.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target == null || !StoragePathMapper.IsPathInsideRoot(target.FullName, canonicalMountRoot))
+                    {
+                        continue; // Skip symlinks escaping mount root
+                    }
+                }
+                EnumerateLocalMediaRecursive(canonicalMountRoot, entryPath, shareRelPath, results);
+            }
+            else if (MediaFileFilter.IsSupportedMediaFile(name))
+            {
+                var fileInfo = new FileInfo(entryPath);
+                if (fileInfo.LinkTarget != null)
+                {
+                    var target = fileInfo.ResolveLinkTarget(returnFinalTarget: true);
+                    if (target == null || !StoragePathMapper.IsPathInsideRoot(target.FullName, canonicalMountRoot))
+                    {
+                        continue; // Skip symlinks escaping mount root
+                    }
+                }
+                results.Add(shareRelPath);
+            }
+        }
     }
 
     private LocalMountMapping? FindMapping(ScanSource source)

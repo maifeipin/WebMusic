@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Services;
+using WebMusic.Backend.Services.StorageRead;
 using WebMusic.Backend.Models;
 using System.IO;
 using System.Security.Cryptography;
@@ -30,19 +31,22 @@ public class FilesController : ControllerBase
     private readonly ScannerService _scannerService;
     private readonly ILogger<FilesController> _logger;
     private readonly IDataProtector _shareProtector;
+    private readonly IStorageReadRouter? _readRouter;
 
     public FilesController(
         AppDbContext context,
         ISmbService smbService,
         ScannerService scannerService,
         ILogger<FilesController> logger,
-        IDataProtectionProvider dataProtectionProvider)
+        IDataProtectionProvider dataProtectionProvider,
+        IStorageReadRouter? readRouter = null)
     {
         _context = context;
         _smbService = smbService;
         _scannerService = scannerService;
         _logger = logger;
         _shareProtector = dataProtectionProvider.CreateProtector("WebMusic.FileShare.v1");
+        _readRouter = readRouter;
     }
 
     private int GetUserId() => int.TryParse(User.FindFirst("sub")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var userId) ? userId : 0;
@@ -178,9 +182,21 @@ public class FilesController : ControllerBase
             _logger.LogInformation($"Download Request - Source: {source.Name}, Path: {path}");
             
             string properPath = GetRelativePathToShare(source, path);
-            var stream = _smbService.OpenFile(source, properPath);
+            Stream? stream;
+            string backend = StorageReadBackend.Smb;
+            if (_readRouter != null)
+            {
+                var opened = _readRouter.OpenFile(source, properPath, _smbService);
+                stream = opened?.Stream;
+                if (opened != null) backend = opened.Backend;
+            }
+            else
+            {
+                stream = _smbService.OpenFile(source, properPath);
+            }
             
             if (stream == null) return NotFound("File not found or access denied");
+            Response.Headers["X-WebMusic-Storage-Backend"] = backend;
 
             string fileName = Path.GetFileName(path);
             string contentType = MediaFileFilter.GetMimeType(fileName);

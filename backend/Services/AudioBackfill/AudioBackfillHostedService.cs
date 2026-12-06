@@ -146,9 +146,8 @@ public sealed class AudioBackfillHostedService : BackgroundService
         // resumable rather than half-committed.
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, run.Token);
 
-        // V1 read-routing scope: only source 22 is eligible; source 19 and all others stay on SMB.
-        var allowLocalRouting = _readRouter.IsLocalRoutingEligible(source);
-
+        // Global config-driven read routing: any source with a verified mount mapping in auto mode
+        // uses local mount; unmapped sources stay on SMB automatically.
         var service = new AudioBackfillService(
             options,
             run,
@@ -159,7 +158,7 @@ public sealed class AudioBackfillHostedService : BackgroundService
             journal,
             linked.Token,
             _readRouter,
-            allowLocalRouting);
+            allowLocalRouting: true);
 
         var exitCode = await service.RunAsync();
         _logger.LogInformation("Audio backfill for source {SourceId} exited with code {ExitCode}.",

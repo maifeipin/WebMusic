@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Services;
+using WebMusic.Backend.Services.StorageRead;
 using WebMusic.Backend.Models;
 using System.Security.Claims;
 using System.IO;
@@ -20,6 +21,7 @@ public class MediaController : ControllerBase
     private readonly DataManagementService _dataService;
     private readonly IShareAccessService _shareAccess;
     private readonly IMediaReplicaSelectorService _replicaSelector;
+    private readonly IStorageReadRouter? _readRouter;
 
     public MediaController(
         AppDbContext context,
@@ -27,7 +29,8 @@ public class MediaController : ControllerBase
         PathResolver pathResolver,
         DataManagementService dataService,
         IShareAccessService shareAccess,
-        IMediaReplicaSelectorService? replicaSelector = null)
+        IMediaReplicaSelectorService? replicaSelector = null,
+        IStorageReadRouter? readRouter = null)
     {
         _context = context;
         _smbService = smbService;
@@ -35,6 +38,18 @@ public class MediaController : ControllerBase
         _dataService = dataService;
         _shareAccess = shareAccess;
         _replicaSelector = replicaSelector ?? new MediaReplicaSelectorService(context);
+        _readRouter = readRouter;
+    }
+
+    private (Stream? Stream, string Backend) OpenMediaStream(ScanSource source, MediaFile media)
+    {
+        if (_readRouter != null)
+        {
+            var opened = _readRouter.OpenFile(source, media, _smbService);
+            return opened != null ? (opened.Stream, opened.Backend) : (null, StorageReadBackend.Smb);
+        }
+
+        return (_smbService.OpenFile(source, media.FilePath), StorageReadBackend.Smb);
     }
 
     private bool CanAccess(ScanSource source) => source.UserId == null || source.UserId == GetUserId() || User.IsInRole("Admin");
@@ -792,11 +807,12 @@ public class MediaController : ControllerBase
 
         MediaFile? resolvedMedia = null;
         Stream? stream = null;
+        string storageBackend = StorageReadBackend.Smb;
 
         // 1. Try the requested replica directly when it is online and backed by a ScanSource.
         if (MediaReplicaSelectorService.IsReplicaOnlineAndAccessible(media, userId, isAdmin) && media.ScanSource != null)
         {
-            stream = _smbService.OpenFile(media.ScanSource, media.FilePath);
+            (stream, storageBackend) = OpenMediaStream(media.ScanSource, media);
             if (stream != null)
             {
                 resolvedMedia = media;
@@ -815,26 +831,28 @@ public class MediaController : ControllerBase
             foreach (var candidate in fallbackReplicas)
             {
                 if (candidate.Id == media.Id || candidate.ScanSource == null) continue;
-                var candidateStream = _smbService.OpenFile(candidate.ScanSource, candidate.FilePath);
+                var (candidateStream, candidateBackend) = OpenMediaStream(candidate.ScanSource, candidate);
                 if (candidateStream != null)
                 {
                     stream = candidateStream;
+                    storageBackend = candidateBackend;
                     resolvedMedia = candidate;
                     break;
                 }
             }
         }
 
-        if (stream == null || resolvedMedia == null) return NotFound("File not found on SMB share");
+        if (stream == null || resolvedMedia == null) return NotFound("File not found on storage");
 
         var resolvedHost = resolvedMedia.StorageEndpoint?.Host
             ?? resolvedMedia.ScanSource?.StorageCredential?.Host
             ?? "unknown";
         var usedFallback = resolvedMedia.Id != media.Id;
         Response.Headers["X-WebMusic-Storage-Host"] = resolvedHost;
+        Response.Headers["X-WebMusic-Storage-Backend"] = storageBackend;
         Response.Headers["X-WebMusic-Replica-Id"] = resolvedMedia.Id.ToString();
         Response.Headers["X-WebMusic-Fallback"] = usedFallback ? "true" : "false";
-        Console.WriteLine($"[Stream] MediaFileId={resolvedMedia.Id} (Requested={media.Id}, Fallback={usedFallback}) Host={resolvedHost} Path={resolvedMedia.FilePath}");
+        Console.WriteLine($"[Stream] MediaFileId={resolvedMedia.Id} (Requested={media.Id}, Fallback={usedFallback}, Backend={storageBackend}) Host={resolvedHost} Path={resolvedMedia.FilePath}");
 
         string contentType = MediaFileFilter.GetMimeType(resolvedMedia.FilePath);
 
@@ -871,9 +889,10 @@ public class MediaController : ControllerBase
         foreach (var candidate in replicas)
         {
             if (candidate.ScanSource == null) continue;
-            var stream = _smbService.OpenFile(candidate.ScanSource, candidate.FilePath);
+            var (stream, backend) = OpenMediaStream(candidate.ScanSource, candidate);
             if (stream == null) continue;
 
+            Response.Headers["X-WebMusic-Storage-Backend"] = backend;
             var contentType = MediaFileFilter.GetMimeType(candidate.FilePath);
             if (transcode)
             {
@@ -916,14 +935,17 @@ public class MediaController : ControllerBase
         var media = await _context.MediaFiles
             .Include(m => m.ScanSource)
             .ThenInclude(s => s!.StorageCredential)
+            .Include(m => m.StorageEndpoint)
             .FirstOrDefaultAsync(m => m.Id == songId);
 
         if (media == null || media.ScanSource == null)
             return NotFound("Song not found");
 
-        var stream = _smbService.OpenFile(media.ScanSource, media.FilePath);
+        var (stream, backend) = OpenMediaStream(media.ScanSource, media);
         if (stream == null)
             return NotFound("File not available");
+
+        Response.Headers["X-WebMusic-Storage-Backend"] = backend;
 
         string contentType = MediaFileFilter.GetMimeType(media.FilePath);
 
@@ -1387,11 +1409,30 @@ public class MediaController : ControllerBase
         if (matchedSource?.StorageCredential == null)
             return NotFound("No accessible storage source matches this image path.");
 
+        // Prefer verified local mount when configured in auto mode, falling back to direct SMB.
+        var ext = Path.GetExtension(path).ToLower();
+        var mime = ext switch
+        {
+            ".png" => "image/png",
+            ".webp" => "image/webp",
+            ".gif" => "image/gif",
+            ".bmp" => "image/bmp",
+            _ => "image/jpeg"
+        };
+
+        if (_readRouter != null)
+        {
+            var opened = _readRouter.OpenFile(matchedSource, relativePath, _smbService);
+            if (opened != null)
+            {
+                Response.Headers["X-WebMusic-Storage-Backend"] = opened.Backend;
+                return File(opened.Stream, mime);
+            }
+        }
+
         // Attempt to open the file via SMB service using SmbService helper
         try
         {
-            // Create a temporary ScanSource-like structure for OpenFile
-            // We need to use the Connect method with credential and share
             var smbService = (WebMusic.Backend.Services.SmbService)_smbService;
             
             if (!smbService.Connect(matchedSource.StorageCredential, shareName, out var client, out var fileStore))
@@ -1401,21 +1442,9 @@ public class MediaController : ControllerBase
 
             try
             {
-                // Convert path to backslash for SMB and open file
                 var smbFilePath = relativePath.Replace('/', '\\');
                 var stream = new WebMusic.Backend.Services.SmbFileStream(client, fileStore, smbFilePath);
-
-                // Determine content type
-                var ext = Path.GetExtension(path).ToLower();
-                var mime = ext switch
-                {
-                    ".png" => "image/png",
-                    ".webp" => "image/webp",
-                    ".gif" => "image/gif",
-                    ".bmp" => "image/bmp",
-                    _ => "image/jpeg"
-                };
-
+                Response.Headers["X-WebMusic-Storage-Backend"] = StorageReadBackend.Smb;
                 return File(stream, mime);
             }
             catch (Exception ex)

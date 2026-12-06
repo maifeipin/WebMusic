@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using TagLib;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Models;
+using WebMusic.Backend.Services.StorageRead;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -32,6 +33,7 @@ public class ScannerService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ScanStateService _scanState;
     private readonly IMediaAutoTaggingService _autoTagging;
+    private readonly IStorageReadRouter? _readRouter;
 
     public ISmbService SmbService => _smbService;
 
@@ -41,7 +43,8 @@ public class ScannerService
         ILogger<ScannerService> logger,
         IServiceScopeFactory scopeFactory,
         ScanStateService scanState,
-        IMediaAutoTaggingService? autoTagging = null)
+        IMediaAutoTaggingService? autoTagging = null,
+        IStorageReadRouter? readRouter = null)
     {
         _context = context;
         _smbService = smbService;
@@ -49,7 +52,13 @@ public class ScannerService
         _scopeFactory = scopeFactory;
         _scanState = scanState;
         _autoTagging = autoTagging ?? new MediaAutoTaggingService(context);
+        _readRouter = readRouter;
     }
+
+    private Stream? OpenReadStream(ScanSource source, string path) =>
+        _readRouter != null
+            ? _readRouter.OpenFile(source, path, _smbService)?.Stream
+            : _smbService.OpenFile(source, path);
 
     public async Task<int> ScanSourceAsync(int sourceId)
     {
@@ -64,7 +73,12 @@ public class ScannerService
 
         try
         {
-            var filePaths = _smbService.ListFiles(source, "").ToList();
+            string listBackend = StorageReadBackend.Smb;
+            var filePaths = _readRouter != null
+                ? _readRouter.ListFiles(source, "", _smbService, out listBackend)
+                : _smbService.ListFiles(source, "").ToList();
+            _logger.LogInformation("Scan listed {Count} files for source={SourceId} via backend={Backend}",
+                filePaths.Count, source.Id, listBackend);
             var currentSourcePaths = new HashSet<string>(filePaths, StringComparer.Ordinal);
 
             // Pre-fetch existing paths for this Source/Credential to avoid N+1 DB calls
@@ -149,7 +163,7 @@ public class ScannerService
         if (!MediaFileFilter.IsSupportedMediaFile(path)) return false;
         if (existingPaths != null && existingPaths.Contains(path)) return false;
 
-        using var stream = _smbService.OpenFile(source, path);
+        using var stream = OpenReadStream(source, path);
         if (stream == null) return false;
 
         string normalizedPath = path.Replace('\\', '/');
@@ -534,7 +548,7 @@ public class ScannerService
 
         try
         {
-            using var probe = _smbService.OpenFile(source, existing.FilePath);
+            using var probe = OpenReadStream(source, existing.FilePath);
             return probe == null;
         }
         catch (Exception ex) when (!IsTransientIoException(ex))

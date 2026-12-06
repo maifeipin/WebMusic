@@ -229,13 +229,20 @@ public class StorageReadRouterTests
     }
 
     [Fact]
-    public void Router_ExcludesSource19_EvenInAutoModeWithMapping()
+    public void Router_KeepsUnmappedSourceOnSmb_AndRoutesAnyConfiguredMappedSourceToLocal()
     {
         using var temp = new TempDir();
         var source19 = new ScanSource
         {
             Id = 19,
-            Name = "ExcludedSource19",
+            Name = "UnmappedSource19",
+            Path = "DataSync/media",
+            StorageCredential = new StorageCredential { Id = 1, Name = "cred", Host = Source22Host, AuthData = "{}" }
+        };
+        var source25 = new ScanSource
+        {
+            Id = 25,
+            Name = "MappedSource25",
             Path = "DataSync/media",
             StorageCredential = new StorageCredential { Id = 1, Name = "cred", Host = Source22Host, AuthData = "{}" }
         };
@@ -247,7 +254,7 @@ public class StorageReadRouterTests
             {
                 new()
                 {
-                    ScanSourceId = 19,
+                    ScanSourceId = 25,
                     ExpectedHost = Source22Host,
                     ExpectedShare = Source22Share,
                     MountRoot = temp.Path
@@ -256,11 +263,106 @@ public class StorageReadRouterTests
         };
 
         var router = new StorageReadRouter(options, new SystemMountProbe(options), NullLogger<StorageReadRouter>.Instance);
-        Assert.False(router.IsLocalRoutingEligible(source19));
 
-        using var session = router.OpenReadSession(source19, new FakeSmbService(), CancellationToken.None, allowLocalRouting: true);
-        Assert.Equal(StorageReadBackend.Smb, session.ActiveBackend);
-        Assert.Contains("excluded", session.FallbackReason, StringComparison.OrdinalIgnoreCase);
+        // Unmapped source 19 stays on SMB automatically
+        Assert.False(router.IsLocalRoutingEligible(source19));
+        using var session19 = router.OpenReadSession(source19, new FakeSmbService(), CancellationToken.None, allowLocalRouting: true);
+        Assert.Equal(StorageReadBackend.Smb, session19.ActiveBackend);
+        Assert.Contains("no local mount mapping", session19.FallbackReason, StringComparison.OrdinalIgnoreCase);
+
+        // Any source with a verified mapping (not just source 22) routes to local in auto mode
+        Assert.True(router.IsLocalRoutingEligible(source25));
+        using var session25 = router.OpenReadSession(source25, new FakeSmbService(), CancellationToken.None, allowLocalRouting: true);
+        Assert.Equal(StorageReadBackend.Local, session25.ActiveBackend);
+    }
+
+    [Fact]
+    public void GlobalOpenFile_UsesLocalMountWhenHealthy_AndFallsBackToSmbOnUnmount()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path);
+
+        var mounted = true;
+        var probe = new DynamicMountProbe(mountRoot.Path, () => mounted);
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path, storageEndpointId: 7) }
+        };
+
+        var smbOpens = 0;
+        var fakeSmb = new FakeSmbService
+        {
+            OnOpenFile = (_, path) =>
+            {
+                smbOpens++;
+                return OpenFakeSmbPayload(path);
+            }
+        };
+        var router = new StorageReadRouter(options, probe, NullLogger<StorageReadRouter>.Instance);
+        var source = CreateSource22();
+        var media = new MediaFile { Id = 1, ScanSourceId = 22, FilePath = "media/Artist/song.flac" };
+
+        // 1. Mount healthy -> opens via local FileStream (0 SMB calls)
+        using (var localRes = router.OpenFile(source, media, fakeSmb)?.Stream)
+        {
+            Assert.NotNull(localRes);
+            Assert.IsType<FileStream>(localRes);
+            Assert.Equal(0, smbOpens);
+        }
+
+        // 2. Mount unmounted -> falls back seamlessly to SMB
+        mounted = false;
+        var smbRes = router.OpenFile(source, media, fakeSmb);
+        Assert.NotNull(smbRes);
+        Assert.Equal(StorageReadBackend.Smb, smbRes!.Backend);
+        Assert.Equal(1, smbOpens);
+        smbRes.Stream.Dispose();
+    }
+
+    [Fact]
+    public void GlobalListFiles_ListsLocalMountShareRelativePaths_AndFallsBackToSmbWhenUnmounted()
+    {
+        using var mountRoot = new TempDir();
+        SeedMountFiles(mountRoot.Path);
+        // Add an ignored system file and non-media file to verify filtering matches SmbService.ListFiles
+        File.WriteAllText(Path.Combine(mountRoot.Path, "media", ".DS_Store"), "x");
+        File.WriteAllText(Path.Combine(mountRoot.Path, "media", "readme.txt"), "x");
+
+        var mounted = true;
+        var probe = new DynamicMountProbe(mountRoot.Path, () => mounted);
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path) }
+        };
+
+        var smbListCalls = 0;
+        var fakeSmb = new FakeSmbService
+        {
+            OnListFiles = (_, _) =>
+            {
+                smbListCalls++;
+                return new[] { "media/from-smb.mp3" };
+            }
+        };
+        var router = new StorageReadRouter(options, probe, NullLogger<StorageReadRouter>.Instance);
+        var source = CreateSource22();
+
+        // 1. Local mount traversal returns share-relative forward-slash paths matching SmbService
+        var localFiles = router.ListFiles(source, "", fakeSmb, out var backend1);
+        Assert.Equal(StorageReadBackend.Local, backend1);
+        Assert.Equal(0, smbListCalls);
+        Assert.Contains("media/Artist/song.flac", localFiles);
+        Assert.Contains("media/Album/track.wav", localFiles);
+        Assert.Equal(2, localFiles.Count);
+
+        // 2. Unmounted -> transparently falls back to SMB ListFiles
+        mounted = false;
+        var smbFiles = router.ListFiles(source, "", fakeSmb, out var backend2);
+        Assert.Equal(StorageReadBackend.Smb, backend2);
+        Assert.Equal(1, smbListCalls);
+        Assert.Single(smbFiles, "media/from-smb.mp3");
     }
 
     // ---------------- Unified reconnect backoff ----------------
@@ -1196,6 +1298,8 @@ public class StorageReadRouterTests
     {
         public int ConnectCount { get; private set; }
         public Func<bool>? OnConnect { get; set; }
+        public Func<ScanSource, string, Stream?>? OnOpenFile { get; set; }
+        public Func<ScanSource, string, IEnumerable<string>>? OnListFiles { get; set; }
 
         public bool Connect(ScanSource source, out ISMBClient client, out SMB2FileStore fileStore)
         {
@@ -1209,9 +1313,11 @@ public class StorageReadRouterTests
             => Connect((ScanSource)null!, out client, out fileStore);
 
         public void Disconnect(ISMBClient client) { }
-        public IEnumerable<string> ListFiles(ScanSource source, string relativePath) => Array.Empty<string>();
+        public IEnumerable<string> ListFiles(ScanSource source, string relativePath) =>
+            OnListFiles?.Invoke(source, relativePath) ?? Array.Empty<string>();
         public List<BrowsableItem> ListContents(StorageCredential credential, string path) => new();
-        public Stream? OpenFile(ScanSource source, string filePath) => null;
+        public Stream? OpenFile(ScanSource source, string filePath) =>
+            OnOpenFile?.Invoke(source, filePath);
         public Stream? OpenWriteFile(ScanSource source, string filePath) => null;
         public bool CreateDirectory(ScanSource source, string dirPath) => false;
         public bool Delete(ScanSource source, string path, bool isDirectory) => false;
