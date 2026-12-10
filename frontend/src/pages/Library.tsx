@@ -187,7 +187,12 @@ export default function Library() {
     const [songs, setSongs] = useState<Song[]>([]);
     const [page, setPage] = useState(1);
     const [search, setSearch] = useState('');
+    const [debouncedSearch, setDebouncedSearch] = useState('');
+    const [isComposing, setIsComposing] = useState(false);
     const [total, setTotal] = useState(0);
+    const debouncedSearchRef = useRef('');
+    const fetchSeqRef = useRef(0);
+    const fetchAbortRef = useRef<AbortController | null>(null);
 
     const [sortField, setSortField] = useState<SortField>('title');
     const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
@@ -317,6 +322,21 @@ export default function Library() {
 
     const { playSong, playQueue, isFavorite, toggleLike, queue } = usePlayer();
 
+    // Debounce search input (300ms) for both normal typing and IME commit.
+    // Entering IME composition sets isComposing=true, which runs effect cleanup
+    // and cancels any previously queued debounce timer immediately.
+    useEffect(() => {
+        if (isComposing) return;
+        const timer = window.setTimeout(() => {
+            if (debouncedSearchRef.current !== search) {
+                debouncedSearchRef.current = search;
+                setPage(1);
+                setDebouncedSearch(search);
+            }
+        }, 300);
+        return () => window.clearTimeout(timer);
+    }, [search, isComposing]);
+
     useEffect(() => {
         setSelectedIds([]);
         setSelectedPaths([]);
@@ -326,10 +346,22 @@ export default function Library() {
         else if (viewMode === 'group') {
             if (groupBy !== 'directory') fetchGroups();
         }
-    }, [page, search, viewMode, groupBy, activeFilter, sortField, sortDirection]);
+
+        return () => {
+            fetchAbortRef.current?.abort();
+        };
+    }, [page, debouncedSearch, viewMode, groupBy, activeFilter, sortField, sortDirection]);
 
     const fetchSongs = async () => {
-        const params: any = { page, search, pageSize: 50 };
+        // Cancel any previous in-flight request and stamp a sequence number so out-of-order
+        // responses (e.g. a slower empty-search query returning after a faster keyword query)
+        // can never overwrite newer results.
+        fetchAbortRef.current?.abort();
+        const controller = new AbortController();
+        fetchAbortRef.current = controller;
+        const seq = ++fetchSeqRef.current;
+
+        const params: any = { page, search: debouncedSearch, pageSize: 50 };
         if (sortField === 'mbCommunityScore') {
             params.sortBy = 'mbCommunityScore';
             params.sortDirection = sortDirection;
@@ -347,13 +379,21 @@ export default function Library() {
                 params.filterValue = activeFilter.value;
             }
         }
-        const res = await getFiles(params);
-        setSongs(res.data.files.map((f: any) => ({
-            ...f,
-            duration: f.totalSeconds || f.duration || 0
-        })));
-        setTotal(res.data.total);
-        setSelectedIds([]);
+        try {
+            const res = await getFiles(params, controller.signal);
+            if (seq !== fetchSeqRef.current) return;
+            setSongs(res.data.files.map((f: any) => ({
+                ...f,
+                duration: f.totalSeconds || f.duration || 0
+            })));
+            setTotal(res.data.total);
+            setSelectedIds([]);
+        } catch (err: any) {
+            if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || controller.signal.aborted) {
+                return;
+            }
+            console.error('Failed to fetch songs', err);
+        }
     };
 
     const fetchGroups = async () => {
@@ -795,6 +835,11 @@ export default function Library() {
                         <input
                             placeholder="Search..."
                             value={search}
+                            onCompositionStart={() => setIsComposing(true)}
+                            onCompositionEnd={e => {
+                                setIsComposing(false);
+                                setSearch((e.target as HTMLInputElement).value);
+                            }}
                             onChange={e => setSearch(e.target.value)}
                             className="bg-gray-800 rounded-full px-4 py-2 w-64 focus:outline-none focus:ring-1 focus:ring-blue-500 text-sm"
                         />

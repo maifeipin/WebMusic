@@ -30,7 +30,7 @@ api.interceptors.response.use(
 export const login = (username: string, password: string, captchaId?: string, captchaAnswer?: string) => api.post('/auth/login', { username, password, captchaId, captchaAnswer });
 export const changePassword = (data: any) => api.post('/auth/change-password', data);
 export const getStats = () => api.get('/media/stats');
-export const getFiles = (params: any) => api.get('/media', { params });
+export const getFiles = (params: any, signal?: AbortSignal) => api.get('/media', { params, signal });
 export const getSongsByIds = (ids: number[]) => api.post('/media/list/ids', ids);
 export const updateMedia = (id: number, data: { title?: string; artist?: string; album?: string; genre?: string; coverArt?: string }) => api.put(`/media/${id}`, data);
 export const deleteMedia = (id: number, force = false, permanent = false) => api.delete(`/media/${id}?force=${force}&permanent=${permanent}`);
