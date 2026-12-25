@@ -26,8 +26,8 @@ enum class VideoSortMode(val apiSortBy: String) {
 }
 
 /**
- * 统一视频播放上下文：记录播放来源、目录范围、递归状态与排序策略。
- * 播放器选集、自动连播以及「继续观看」恢复都基于此上下文，确保跨季递归连播不丢失。
+ * 统一视频播放上下文：记录播放来源、目录范围、递归状态、排序策略与升降序方向。
+ * 播放器选集、自动连播以及「继续观看」恢复都基于此上下文，确保跨季递归与倒序连播一致不丢失。
  */
 data class VideoPlaybackContext(
     val source: VideoPlaybackSource,
@@ -35,7 +35,8 @@ data class VideoPlaybackContext(
     val directoryPath: String? = null,
     val directoryDisplayName: String? = null,
     val recursive: Boolean = false,
-    val sortMode: VideoSortMode = if (recursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE
+    val sortMode: VideoSortMode = if (recursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE,
+    val sortDescending: Boolean = false
 ) {
     val normalizedDirectoryPath: String?
         get() = directoryPath?.let { DirectoryRef.normalizeDirPath(it) }
@@ -50,19 +51,30 @@ data class VideoPlaybackContext(
         else -> VideoSortMode.EPISODE.apiSortBy
     }
 
+    fun effectiveSortDirection(): String = if (sortDescending) "desc" else "asc"
+
     companion object {
-        fun forDirectory(ref: DirectoryRef, recursive: Boolean): VideoPlaybackContext {
+        fun forDirectory(
+            ref: DirectoryRef,
+            recursive: Boolean,
+            sortDescending: Boolean = false
+        ): VideoPlaybackContext {
             return VideoPlaybackContext(
                 source = if (recursive) VideoPlaybackSource.RECURSIVE_DIRECTORY else VideoPlaybackSource.DIRECTORY,
                 sourceId = ref.sourceId,
                 directoryPath = ref.normalizedPath,
                 directoryDisplayName = ref.displayName,
                 recursive = recursive,
-                sortMode = if (recursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE
+                sortMode = if (recursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE,
+                sortDescending = sortDescending
             )
         }
 
-        fun forMediaItem(song: MediaFileDto, source: VideoPlaybackSource = VideoPlaybackSource.SEARCH): VideoPlaybackContext {
+        fun forMediaItem(
+            song: MediaFileDto,
+            source: VideoPlaybackSource = VideoPlaybackSource.SEARCH,
+            sortDescending: Boolean = false
+        ): VideoPlaybackContext {
             val dir = song.parentPath?.takeIf { it.isNotBlank() }
                 ?: VideoEpisodeSorter.parentDirectoryOf(song.filePath)
             return VideoPlaybackContext(
@@ -71,21 +83,24 @@ data class VideoPlaybackContext(
                 directoryPath = dir?.let { DirectoryRef.normalizeDirPath(it) },
                 directoryDisplayName = dir?.let { DirectoryRef.leafNameOf(it) },
                 recursive = false,
-                sortMode = VideoSortMode.EPISODE
+                sortMode = VideoSortMode.EPISODE,
+                sortDescending = sortDescending
             )
         }
 
         fun forPlaylist(): VideoPlaybackContext = VideoPlaybackContext(
             source = VideoPlaybackSource.PLAYLIST,
             recursive = false,
-            sortMode = VideoSortMode.ORIGINAL
+            sortMode = VideoSortMode.ORIGINAL,
+            sortDescending = false
         )
 
         fun forOffline(song: MediaFileDto): VideoPlaybackContext = VideoPlaybackContext(
             source = VideoPlaybackSource.OFFLINE,
             directoryPath = VideoEpisodeSorter.parentDirectoryOf(song.filePath),
             recursive = false,
-            sortMode = VideoSortMode.EPISODE
+            sortMode = VideoSortMode.EPISODE,
+            sortDescending = false
         )
     }
 }

@@ -160,4 +160,121 @@ class VideoWatchRepositoryTest {
         repo.unpin(server, "alice", d1.stableKey)
         assertEquals(listOf("周杰伦演唱会"), repo.getAll(server, "alice").map { it.displayName })
     }
+
+    @Test
+    fun `clearing source root non-recursively only clears root direct files and never touches subdirs or unknown sources`() {
+        val store = InMemoryKeyValueStore()
+        var now = 200_000L
+        val repo = VideoWatchRepository(store) { now += 1_000L; now }
+        val server = "https://music.example.com"
+
+        // 1. 扫描源 1 根目录直属视频（parentPath = ""，即使 filePath 含前缀也不应误判为子目录）
+        val rootDirectVideo = MediaFileDto(
+            id = 101,
+            filePath = "smb://home/Media/root_movie.mp4",
+            title = "根目录电影",
+            artist = null,
+            album = null,
+            genre = "电影",
+            year = null,
+            duration = "5400",
+            sizeBytes = 2_000_000_000L,
+            fileHash = null,
+            totalSeconds = 5400.0,
+            mediaType = "video",
+            scanSourceId = 1,
+            parentPath = ""
+        )
+        // 2. 扫描源 1 子目录视频
+        val subDirVideo = episode(102, "第01集", dir = "儿童动画/第一季", sourceId = 1)
+        // 3. 扫描源 2 根目录直属视频（另一个 NAS）
+        val otherNasRootVideo = MediaFileDto(
+            id = 103,
+            filePath = "backup_root.mp4",
+            title = "备用NAS根目录电影",
+            artist = null,
+            album = null,
+            genre = "电影",
+            year = null,
+            duration = "3600",
+            sizeBytes = 1_500_000_000L,
+            fileHash = null,
+            totalSeconds = 3600.0,
+            mediaType = "video",
+            scanSourceId = 2,
+            parentPath = ""
+        )
+        // 4. 未知扫描源（scanSourceId = null）的离线/旧记录
+        val unknownSourceVideo = MediaFileDto(
+            id = 104,
+            filePath = "儿童动画/第一季/离线剧集.mp4",
+            title = "未知源视频",
+            artist = null,
+            album = null,
+            genre = null,
+            year = null,
+            duration = "720",
+            sizeBytes = 100_000_000L,
+            fileHash = null,
+            totalSeconds = 720.0,
+            mediaType = "video",
+            scanSourceId = null,
+            parentPath = "儿童动画/第一季"
+        )
+
+        val rootCtx = VideoPlaybackContext.forDirectory(DirectoryRef(1, "", "家庭NAS"), recursive = false)
+        repo.savePlaybackProgress(server, "alice", rootDirectVideo, rootCtx, positionMs = 600_000L, durationMs = 5_400_000L)
+        repo.savePlaybackProgress(server, "alice", subDirVideo, VideoPlaybackContext.forMediaItem(subDirVideo), positionMs = 120_000L, durationMs = 720_000L)
+        repo.savePlaybackProgress(server, "alice", otherNasRootVideo, VideoPlaybackContext.forDirectory(DirectoryRef(2, "", "备用NAS"), false), positionMs = 240_000L, durationMs = 3_600_000L)
+        repo.savePlaybackProgress(server, "alice", unknownSourceVideo, VideoPlaybackContext.forOffline(unknownSourceVideo), positionMs = 180_000L, durationMs = 720_000L)
+
+        // 扫描源 1 根目录非递归：受影响条数必须仅为 1（仅根目录直属文件 101）
+        assertEquals(1, repo.countDirectoryProgress(server, "alice", sourceId = 1, dirPath = "", recursive = false))
+        // 扫描源 1 根目录递归：受影响条数为 2（101 + 102），绝不包含扫描源 2（103）和未知扫描源（104）
+        assertEquals(2, repo.countDirectoryProgress(server, "alice", sourceId = 1, dirPath = "", recursive = true))
+        // sourceId=null 且 dirPath="" 禁止全量清除
+        assertEquals(0, repo.countDirectoryProgress(server, "alice", sourceId = null, dirPath = "", recursive = true))
+
+        // 执行根目录非递归清除：只删除 101，子目录 102、备用 NAS 103、未知源 104 全部保留
+        val removedNonRecursive = repo.clearDirectoryProgress(server, "alice", sourceId = 1, dirPath = "", recursive = false)
+        assertEquals(1, removedNonRecursive)
+        assertNull(repo.getRecord(server, "alice", 101))
+        assertNotNull(repo.getRecord(server, "alice", 102))
+        assertNotNull(repo.getRecord(server, "alice", 103))
+        assertNotNull(repo.getRecord(server, "alice", 104))
+
+        // 清除扫描源 1 的具体子目录时，绝不误删未知扫描源（scanSourceId = null）的同名路径记录 104
+        assertEquals(1, repo.countDirectoryProgress(server, "alice", sourceId = 1, dirPath = "儿童动画/第一季", recursive = false))
+        val removedSubDir = repo.clearDirectoryProgress(server, "alice", sourceId = 1, dirPath = "儿童动画/第一季", recursive = false)
+        assertEquals(1, removedSubDir)
+        assertNull(repo.getRecord(server, "alice", 102))
+        assertNotNull(repo.getRecord(server, "alice", 103))
+        assertNotNull(repo.getRecord(server, "alice", 104))
+    }
+
+    @Test
+    fun `persists and restores descending playback sort direction in watch context`() {
+        val store = InMemoryKeyValueStore()
+        var now = 300_000L
+        val repo = VideoWatchRepository(store) { now += 1_000L; now }
+        val server = "https://music.example.com"
+
+        val dirRef = DirectoryRef(sourceId = 1, path = "超级飞侠/第十季", displayName = "第十季")
+        val descCtx = VideoPlaybackContext.forDirectory(dirRef, recursive = false, sortDescending = true)
+        val ep5 = episode(5, "第05集", dir = "超级飞侠/第十季", sourceId = 1)
+
+        repo.savePlaybackProgress(server, "alice", ep5, descCtx, positionMs = 300_000L, durationMs = 720_000L)
+
+        // 从持久化存储重新反序列化并恢复播放上下文
+        val repoReloaded = VideoWatchRepository(store) { now }
+        val restoredRec = repoReloaded.getRecord(server, "alice", 5)
+        assertNotNull(restoredRec)
+        assertTrue(restoredRec!!.contextSortDescending)
+
+        val restoredCtx = restoredRec.toPlaybackContext()
+        assertTrue(restoredCtx.sortDescending)
+        assertEquals("desc", restoredCtx.effectiveSortDirection())
+        assertEquals(1, restoredCtx.sourceId)
+        assertEquals("超级飞侠/第十季", restoredCtx.normalizedDirectoryPath)
+    }
 }

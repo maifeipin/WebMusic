@@ -822,30 +822,22 @@ fun MainAppScreen(
                 if (candidates.any { it.id == song.id }) candidates else listOf(song)
             }
             else -> VideoEpisodeSorter.buildSameDirectoryPlaylist(song, candidates)
+                .let { if (playbackContext.sortDescending) it.reversed() else it }
         }
     }
 
-    // 统一通过后端 /api/media/directory/playlist 获取完整有序选集（无 200 条截断、严格遵循 sourceId 与递归分季排序）
+    // 统一通过 VideoViewModel 缓存协调器获取完整有序选集（无 200 条截断、透传 sortDirection 并复用内存缓存）
     LaunchedEffect(activeVideoContext, activeVideoSong?.id, tokenManager.token, tokenManager.activeServerUrl) {
         val ctx = activeVideoContext ?: return@LaunchedEffect
         val current = activeVideoSong ?: return@LaunchedEffect
         if (!ctx.canFetchServerDirectoryPlaylist || tokenManager.token.isNullOrBlank()) return@LaunchedEffect
         try {
-            val api = WebMusicNetwork.createApi(tokenManager)
-            val res = withContext(Dispatchers.IO) {
-                api.getDirectoryPlaylist(
-                    sourceId = ctx.sourceId,
-                    path = ctx.normalizedDirectoryPath,
-                    recursive = ctx.recursive,
-                    mediaType = "video",
-                    sortBy = ctx.effectiveSortBy()
-                )
-            }
-            if (activeVideoContext == ctx && res.items.isNotEmpty()) {
-                activeVideoPlaylist = if (res.items.any { it.id == current.id }) {
-                    res.items
+            val items = videoViewModel.getOrFetchContextPlaylist(ctx)
+            if (activeVideoContext == ctx && items.isNotEmpty()) {
+                activeVideoPlaylist = if (items.any { it.id == current.id }) {
+                    items
                 } else {
-                    listOf(current) + res.items
+                    listOf(current) + items
                 }
             }
         } catch (_: Throwable) {
@@ -1263,7 +1255,7 @@ fun MainAppScreen(
                     if (tokenManager.token != null && favoriteSongIds.isEmpty()) loadFavoriteIds()
                 }
                 5 -> {
-                    videoViewModel.refreshLocalStores()
+                    videoViewModel.refreshLocalStores(resolveNextUp = true)
                 }
             }
         }
@@ -1352,7 +1344,7 @@ fun MainAppScreen(
                     selected = selectedTab == 5,
                     onClick = {
                         selectedTab = 5
-                        videoViewModel.refreshLocalStores()
+                        videoViewModel.refreshLocalStores(resolveNextUp = true)
                     },
                     text = {
                         Text(
@@ -3117,8 +3109,12 @@ fun MainAppScreen(
                         startFromBeginning = false
                     )
                 },
-                onWatchStateChanged = {
-                    videoViewModel.refreshLocalStores()
+                onProgressSaved = {
+                    // 仅刷新本地进度，不触发网络选集请求
+                    videoViewModel.refreshLocalStores(resolveNextUp = false)
+                },
+                onWatchCompletionChanged = {
+                    videoViewModel.refreshLocalStores(resolveNextUp = true)
                 },
                 onDismiss = {
                     activeVideoSong = null
@@ -3126,7 +3122,7 @@ fun MainAppScreen(
                     activeVideoPlaylist = emptyList()
                     activeVideoContext = null
                     activeVideoStartFromBeginning = false
-                    videoViewModel.refreshLocalStores()
+                    videoViewModel.refreshLocalStores(resolveNextUp = true)
                 }
             )
         }

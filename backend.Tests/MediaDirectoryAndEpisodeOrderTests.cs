@@ -407,4 +407,72 @@ public class MediaDirectoryAndEpisodeOrderTests
             Assert.Equal(new[] { 6, 5, 4, 3, 2, 1 }, combined);
         }
     }
+
+    [Fact]
+    public async Task DirectoryOrder_DescendingSort_MatchesAcrossFilesAndPlaylistAndCachesIndependently()
+    {
+        var (db, controller, cache) = CreateSetup();
+        await using (db)
+        {
+            db.ScanSources.Add(new ScanSource { Id = 1, Name = "KidsNAS", Path = "PT" });
+            for (var ep = 1; ep <= 10; ep++)
+            {
+                db.MediaFiles.Add(new MediaFile
+                {
+                    Id = ep,
+                    ScanSourceId = 1,
+                    FilePath = $"超级飞侠/第十季/第{ep}集.mp4",
+                    ParentPath = "超级飞侠/第十季",
+                    Title = $"第{ep}集",
+                    Duration = TimeSpan.FromMinutes(12)
+                });
+            }
+            await db.SaveChangesAsync();
+
+            // 1. 正序请求（建立 asc 缓存）
+            var ascFiles = SerializeOk((await controller.GetFiles(
+                page: 1, pageSize: 10, sourceId: 1, path: "超级飞侠/第十季",
+                mediaType: "video", sortBy: "episode", sortDirection: "asc")).Result!);
+            var ascIds = ascFiles.GetProperty("files").EnumerateArray().Select(f => f.GetProperty("Id").GetInt32()).ToArray();
+            Assert.Equal(Enumerable.Range(1, 10).ToArray(), ascIds);
+            Assert.Equal(1, cache.ComputeCount);
+
+            // 2. 倒序分页与倒序完整选集必须完全一致（10..1），且独立于 asc 缓存
+            var descPage1 = SerializeOk((await controller.GetFiles(
+                page: 1, pageSize: 4, sourceId: 1, path: "超级飞侠/第十季",
+                mediaType: "video", sortBy: "episode", sortDirection: "desc")).Result!);
+            var descPage2 = SerializeOk((await controller.GetFiles(
+                page: 2, pageSize: 4, sourceId: 1, path: "超级飞侠/第十季",
+                mediaType: "video", sortBy: "episode", sortDirection: "desc")).Result!);
+            var descPage3 = SerializeOk((await controller.GetFiles(
+                page: 3, pageSize: 4, sourceId: 1, path: "超级飞侠/第十季",
+                mediaType: "video", sortBy: "episode", sortDirection: "desc")).Result!);
+
+            var pagedDescIds = descPage1.GetProperty("files").EnumerateArray()
+                .Concat(descPage2.GetProperty("files").EnumerateArray())
+                .Concat(descPage3.GetProperty("files").EnumerateArray())
+                .Select(f => f.GetProperty("Id").GetInt32())
+                .ToArray();
+            var expectedDesc = Enumerable.Range(1, 10).Reverse().ToArray();
+            Assert.Equal(expectedDesc, pagedDescIds);
+            // asc 与 desc 独立缓存，desc 翻页 2/3 均命中缓存
+            Assert.Equal(2, cache.ComputeCount);
+
+            var descPlaylist = SerializeOk(await controller.GetDirectoryPlaylist(
+                sourceId: 1, path: "超级飞侠/第十季", recursive: false,
+                mediaType: "video", sortBy: "episode", sortDirection: "desc"));
+            var playlistDescIds = descPlaylist.GetProperty("items").EnumerateArray()
+                .Select(x => x.GetProperty("Id").GetInt32())
+                .ToArray();
+            Assert.Equal(expectedDesc, playlistDescIds);
+            Assert.Equal(3, cache.ComputeCount);
+
+            // 再次请求同一倒序选集命中 playlist 缓存（不重复排序）
+            var descPlaylistCached = SerializeOk(await controller.GetDirectoryPlaylist(
+                sourceId: 1, path: "超级飞侠/第十季", recursive: false,
+                mediaType: "video", sortBy: "episode", sortDirection: "desc"));
+            Assert.Equal(expectedDesc, descPlaylistCached.GetProperty("items").EnumerateArray().Select(x => x.GetProperty("Id").GetInt32()).ToArray());
+            Assert.Equal(3, cache.ComputeCount);
+        }
+    }
 }

@@ -74,12 +74,13 @@ data class VideoWatchRecord(
     val durationMs: Long,
     val status: PersistedWatchStatus,
     val watchedAtMs: Long,
-    // 完整保留播放上下文（尤其是递归目录与排序模式），从「继续观看」恢复时不中断跨季连播
+    // 完整保留播放上下文（含递归目录、排序模式与升降序方向），从「继续观看」恢复时不中断跨季或倒序连播
     val contextSourceId: Int? = scanSourceId,
     val contextPath: String? = parentPath,
     val contextDisplayName: String? = null,
     val contextRecursive: Boolean = false,
-    val contextSortMode: VideoSortMode = if (contextRecursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE
+    val contextSortMode: VideoSortMode = if (contextRecursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE,
+    val contextSortDescending: Boolean = false
 ) {
     val progressFraction: Float
         get() = when {
@@ -107,18 +108,21 @@ data class VideoWatchRecord(
     )
 
     fun toPlaybackContext(): VideoPlaybackContext {
-        val dirPath = contextPath?.takeIf { it.isNotBlank() }
-            ?: parentPath?.takeIf { it.isNotBlank() }
-            ?: VideoEpisodeSorter.parentDirectoryOf(filePath)
         val srcId = contextSourceId ?: scanSourceId
+        val dirPath = when {
+            contextPath != null && (contextPath.isNotBlank() || srcId != null) -> contextPath
+            parentPath != null && (parentPath.isNotBlank() || srcId != null) -> parentPath
+            else -> VideoEpisodeSorter.parentDirectoryOf(filePath)
+        }
         return VideoPlaybackContext(
             source = VideoPlaybackSource.CONTINUE_WATCHING,
             sourceId = srcId,
             directoryPath = dirPath?.let { DirectoryRef.normalizeDirPath(it) },
             directoryDisplayName = contextDisplayName?.takeIf { it.isNotBlank() }
-                ?: dirPath?.let { DirectoryRef.leafNameOf(it) },
+                ?: dirPath?.takeIf { it.isNotBlank() }?.let { DirectoryRef.leafNameOf(it) },
             recursive = contextRecursive,
-            sortMode = if (contextRecursive) VideoSortMode.PATH_EPISODE else contextSortMode
+            sortMode = if (contextRecursive) VideoSortMode.PATH_EPISODE else contextSortMode,
+            sortDescending = contextSortDescending
         )
     }
 
@@ -426,7 +430,26 @@ class VideoWatchRepository(
     }
 
     /**
-     * 清除指定目录（可选递归子树）下的所有观看进度与已看完标记。
+     * 统计指定目录（严格区分直属目录与递归子树，禁止纳入未知扫描源记录）下受影响的观看记录数。
+     */
+    @Synchronized
+    fun countDirectoryProgress(
+        canonicalServerUrl: String,
+        username: String?,
+        sourceId: Int?,
+        dirPath: String,
+        recursive: Boolean
+    ): Int {
+        val normTarget = DirectoryRef.normalizeDirPath(dirPath)
+        return getAllRecords(canonicalServerUrl, username).count { rec ->
+            matchesDirectoryScope(rec, sourceId, normTarget, recursive)
+        }
+    }
+
+    /**
+     * 清除指定目录（可选递归子树）下的所有观看进度与已看完标记：
+     * - 指定 sourceId 时，严格只匹配 scanSourceId == sourceId，绝不清除 scanSourceId == null 的未知源记录；
+     * - 目标路径为空（扫描源根目录）且 recursive == false 时，仅清除根目录直属文件，绝不误删子目录观看记录。
      */
     @Synchronized
     fun clearDirectoryProgress(
@@ -439,23 +462,43 @@ class VideoWatchRepository(
         val normTarget = DirectoryRef.normalizeDirPath(dirPath)
         val all = getAllRecords(canonicalServerUrl, username)
         val remaining = all.filterNot { rec ->
-            val sourceMatches = sourceId == null || rec.scanSourceId == null || rec.scanSourceId == sourceId
-            if (!sourceMatches) return@filterNot false
-            val recDir = DirectoryRef.normalizeDirPath(rec.parentPath ?: VideoEpisodeSorter.parentDirectoryOf(rec.filePath))
-            if (normTarget.isEmpty()) {
-                sourceId != null && rec.scanSourceId == sourceId
-            } else if (recursive) {
-                recDir.equals(normTarget, ignoreCase = true) ||
-                    recDir.startsWith("$normTarget/", ignoreCase = true)
-            } else {
-                recDir.equals(normTarget, ignoreCase = true)
-            }
+            matchesDirectoryScope(rec, sourceId, normTarget, recursive)
         }
         val removed = all.size - remaining.size
         if (removed > 0) {
             persistRecords(canonicalServerUrl, username, remaining)
         }
         return removed
+    }
+
+    private fun matchesDirectoryScope(
+        rec: VideoWatchRecord,
+        sourceId: Int?,
+        normTarget: String,
+        recursive: Boolean
+    ): Boolean {
+        if (sourceId != null) {
+            // 禁止将未知扫描源（scanSourceId == null）纳入指定扫描源的清除范围
+            if (rec.scanSourceId != sourceId) return false
+        } else {
+            // 未指定扫描源时，不允许清除带明确 sourceId 的记录，也不允许空路径全量清除
+            if (rec.scanSourceId != null || normTarget.isEmpty()) return false
+        }
+
+        val recDir = if (rec.parentPath != null) {
+            DirectoryRef.normalizeDirPath(rec.parentPath)
+        } else {
+            DirectoryRef.normalizeDirPath(VideoEpisodeSorter.parentDirectoryOf(rec.filePath))
+        }
+        return if (normTarget.isEmpty()) {
+            // 根目录：非递归仅清除根目录直属文件，递归才清除整个扫描源子树
+            if (recursive) true else recDir.isEmpty()
+        } else if (recursive) {
+            recDir.equals(normTarget, ignoreCase = true) ||
+                recDir.startsWith("$normTarget/", ignoreCase = true)
+        } else {
+            recDir.equals(normTarget, ignoreCase = true)
+        }
     }
 
     private fun buildRecord(
@@ -465,10 +508,12 @@ class VideoWatchRepository(
         durationMs: Long,
         status: PersistedWatchStatus
     ): VideoWatchRecord {
-        val normParent = song.parentPath?.takeIf { it.isNotBlank() }
-            ?.let { DirectoryRef.normalizeDirPath(it) }
-            ?: VideoEpisodeSorter.parentDirectoryOf(song.filePath)
-        val ctxDir = playbackContext.normalizedDirectoryPath?.takeIf { it.isNotBlank() } ?: normParent
+        val normParent = if (song.parentPath != null) {
+            DirectoryRef.normalizeDirPath(song.parentPath)
+        } else {
+            VideoEpisodeSorter.parentDirectoryOf(song.filePath)
+        }
+        val ctxDir = playbackContext.normalizedDirectoryPath ?: normParent
         val ctxSrc = playbackContext.sourceId ?: song.scanSourceId
         return VideoWatchRecord(
             mediaId = song.id,
@@ -489,7 +534,8 @@ class VideoWatchRepository(
             contextPath = ctxDir,
             contextDisplayName = playbackContext.directoryDisplayName,
             contextRecursive = playbackContext.recursive,
-            contextSortMode = playbackContext.sortMode
+            contextSortMode = playbackContext.sortMode,
+            contextSortDescending = playbackContext.sortDescending
         )
     }
 
@@ -509,7 +555,9 @@ class VideoWatchRepository(
                     addProperty("mediaId", r.mediaId)
                     addProperty("title", r.title)
                     addProperty("filePath", r.filePath ?: "")
-                    addProperty("parentPath", r.parentPath ?: "")
+                    if (r.parentPath != null) {
+                        addProperty("parentPath", r.parentPath)
+                    }
                     addProperty("scanSourceId", r.scanSourceId ?: -1)
                     addProperty("artist", r.artist ?: "")
                     addProperty("album", r.album ?: "")
@@ -521,10 +569,13 @@ class VideoWatchRepository(
                     addProperty("status", r.status.name)
                     addProperty("watchedAtMs", r.watchedAtMs)
                     addProperty("contextSourceId", r.contextSourceId ?: -1)
-                    addProperty("contextPath", r.contextPath ?: "")
+                    if (r.contextPath != null) {
+                        addProperty("contextPath", r.contextPath)
+                    }
                     addProperty("contextDisplayName", r.contextDisplayName ?: "")
                     addProperty("contextRecursive", r.contextRecursive)
                     addProperty("contextSortMode", r.contextSortMode.name)
+                    addProperty("contextSortDescending", r.contextSortDescending)
                 }
             )
         }
@@ -547,7 +598,7 @@ class VideoWatchRepository(
                             mediaId = id,
                             title = obj.strOrDefault("title", "未知视频"),
                             filePath = obj.strOrDefault("filePath", "").ifEmpty { null },
-                            parentPath = obj.strOrDefault("parentPath", "").ifEmpty { null },
+                            parentPath = obj.nullableStrOrNull("parentPath"),
                             scanSourceId = srcId,
                             artist = obj.strOrDefault("artist", "").ifEmpty { null },
                             album = obj.strOrDefault("album", "").ifEmpty { null },
@@ -559,10 +610,11 @@ class VideoWatchRepository(
                             status = PersistedWatchStatus.fromStored(obj.strOrDefault("status", "")),
                             watchedAtMs = obj.longOrDefault("watchedAtMs", 0L),
                             contextSourceId = ctxSrcId,
-                            contextPath = obj.strOrDefault("contextPath", "").ifEmpty { null },
+                            contextPath = obj.nullableStrOrNull("contextPath"),
                             contextDisplayName = obj.strOrDefault("contextDisplayName", "").ifEmpty { null },
                             contextRecursive = recursive,
-                            contextSortMode = VideoSortMode.fromStored(obj.strOrDefault("contextSortMode", "").ifEmpty { null })
+                            contextSortMode = VideoSortMode.fromStored(obj.strOrDefault("contextSortMode", "").ifEmpty { null }),
+                            contextSortDescending = obj.boolOrDefault("contextSortDescending", false)
                         )
                     )
                 }
@@ -573,6 +625,9 @@ class VideoWatchRepository(
 
 internal fun JsonObject.strOrDefault(key: String, default: String): String =
     get(key)?.takeIf { !it.isJsonNull }?.asString ?: default
+
+internal fun JsonObject.nullableStrOrNull(key: String): String? =
+    get(key)?.takeIf { !it.isJsonNull }?.asString
 
 internal fun JsonObject.intOrDefault(key: String, default: Int): Int =
     get(key)?.takeIf { !it.isJsonNull }?.let { runCatching { it.asInt }.getOrNull() } ?: default

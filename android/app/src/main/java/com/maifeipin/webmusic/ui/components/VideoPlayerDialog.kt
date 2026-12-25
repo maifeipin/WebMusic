@@ -129,7 +129,10 @@ fun VideoPlayerDialog(
     startFromBeginning: Boolean = false,
     onSelectEpisode: ((MediaFileDto) -> Unit)? = null,
     onSelectRecent: ((VideoWatchRecord) -> Unit)? = null,
-    onWatchStateChanged: (() -> Unit)? = null,
+    /** 周期性断点/开播本地保存（只刷本地进度，绝不触发网络选集请求） */
+    onProgressSaved: (() -> Unit)? = null,
+    /** 真正达到完播态时触发（允许按需推导动态 NEXT_UP） */
+    onWatchCompletionChanged: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -137,7 +140,8 @@ fun VideoPlayerDialog(
         watchRepository ?: VideoWatchRepository.create(context)
     }
     val latestPlaybackContext by rememberUpdatedState(playbackContext)
-    val latestOnWatchStateChanged by rememberUpdatedState(onWatchStateChanged)
+    val latestOnProgressSaved by rememberUpdatedState(onProgressSaved)
+    val latestOnWatchCompletionChanged by rememberUpdatedState(onWatchCompletionChanged)
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -182,7 +186,7 @@ fun VideoPlayerDialog(
             vm.songId = song.id
         }
         repo.recordPlaybackStarted(storageServerUrl, username, song, latestPlaybackContext)
-        latestOnWatchStateChanged?.invoke()
+        latestOnProgressSaved?.invoke()
         Log.d(FULLSCREEN_TAG, "bound song=${song.id} fullscreen=$isFullscreen applied=${isApplied()}")
     }
 
@@ -386,7 +390,7 @@ fun VideoPlayerDialog(
                         playbackContext = latestPlaybackContext,
                         durationMs = exoPlayer.duration.takeIf { it > 0L } ?: song.resolvedDurationMs()
                     )
-                    latestOnWatchStateChanged?.invoke()
+                    latestOnWatchCompletionChanged?.invoke()
                     val next = latestNextEpisode
                     val selector = latestOnSelectEpisode
                     if (next != null && selector != null) {
@@ -432,35 +436,47 @@ fun VideoPlayerDialog(
         onDispose {
             runCatching {
                 if (!latestUseNativeFallback && !reachedEnd) {
+                    val pos = exoPlayer.currentPosition
+                    val dur = exoPlayer.duration
                     repo.savePlaybackProgress(
                         canonicalServerUrl = storageServerUrl,
                         username = username,
                         song = song,
                         playbackContext = latestPlaybackContext,
-                        positionMs = exoPlayer.currentPosition,
-                        durationMs = exoPlayer.duration
+                        positionMs = pos,
+                        durationMs = dur
                     )
-                    latestOnWatchStateChanged?.invoke()
+                    if (VideoWatchRepository.isConsideredCompleted(pos, dur)) {
+                        latestOnWatchCompletionChanged?.invoke()
+                    } else {
+                        latestOnProgressSaved?.invoke()
+                    }
                 }
             }
             runCatching { exoPlayer.removeListener(listener) }
         }
     }
 
-    // ExoPlayer 播放期间每 10 秒异步节流保存一次观看进度
+    // ExoPlayer 播放期间每 10 秒异步节流保存一次观看进度（仅更新本地进度，不触发网络选集拉取）
     LaunchedEffect(exoPlayer, song.id, isVideoPlaying, useNativeFallback) {
         if (!useNativeFallback && isVideoPlaying) {
             while (true) {
                 delay(10_000L)
+                val pos = exoPlayer.currentPosition
+                val dur = exoPlayer.duration
                 repo.savePlaybackProgress(
                     canonicalServerUrl = storageServerUrl,
                     username = username,
                     song = song,
                     playbackContext = latestPlaybackContext,
-                    positionMs = exoPlayer.currentPosition,
-                    durationMs = exoPlayer.duration
+                    positionMs = pos,
+                    durationMs = dur
                 )
-                latestOnWatchStateChanged?.invoke()
+                if (VideoWatchRepository.isConsideredCompleted(pos, dur)) {
+                    latestOnWatchCompletionChanged?.invoke()
+                } else {
+                    latestOnProgressSaved?.invoke()
+                }
             }
         }
     }
@@ -575,7 +591,8 @@ fun VideoPlayerDialog(
                 onControlsVisibilityChanged = { visible ->
                     fullscreenControlsVisible = visible
                 },
-                onWatchStateChanged = { latestOnWatchStateChanged?.invoke() },
+                onProgressSaved = { latestOnProgressSaved?.invoke() },
+                onWatchCompletionChanged = { latestOnWatchCompletionChanged?.invoke() },
                 onEnded = {
                     val next = latestNextEpisode
                     val selector = latestOnSelectEpisode
@@ -1628,7 +1645,8 @@ private fun VlcVideoPlayerView(
     onPlayingChanged: (Boolean) -> Unit,
     onVideoSizeKnown: (Int, Int) -> Unit = { _, _ -> },
     onControlsVisibilityChanged: (Boolean) -> Unit = {},
-    onWatchStateChanged: () -> Unit = {},
+    onProgressSaved: () -> Unit = {},
+    onWatchCompletionChanged: () -> Unit = {},
     onEnded: () -> Unit,
     onError: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -1838,7 +1856,7 @@ private fun VlcVideoPlayerView(
                     bridgePlayer.updateVlcState(false, false, durationMs, durationMs, false)
                     // 投递到下一帧主线程执行切集，避免在 LibVLC 原生事件回调栈内重入 stop/release 造成死锁
                     hostView.post {
-                        onWatchStateChanged()
+                        onWatchCompletionChanged()
                         latestOnEnded()
                     }
                 }
@@ -1849,15 +1867,20 @@ private fun VlcVideoPlayerView(
                         val now = System.currentTimeMillis()
                         if (now - lastSavedWallMs >= 10_000L && durationMs > 0L) {
                             lastSavedWallMs = now
+                            val snapshotPos = positionMs
+                            val snapshotDur = durationMs
                             watchRepository.savePlaybackProgress(
                                 canonicalServerUrl = storageServerUrl,
                                 username = username,
                                 song = song,
                                 playbackContext = playbackContext,
-                                positionMs = positionMs,
-                                durationMs = durationMs
+                                positionMs = snapshotPos,
+                                durationMs = snapshotDur
                             )
-                            hostView.post { onWatchStateChanged() }
+                            val completed = VideoWatchRepository.isConsideredCompleted(snapshotPos, snapshotDur)
+                            hostView.post {
+                                if (completed) onWatchCompletionChanged() else onProgressSaved()
+                            }
                         }
                     }
                 }
@@ -1909,15 +1932,18 @@ private fun VlcVideoPlayerView(
 
         onDispose {
             if (!endedReached && durationMs > 0L) {
+                val snapshotPos = positionMs
+                val snapshotDur = durationMs
                 watchRepository.savePlaybackProgress(
                     canonicalServerUrl = storageServerUrl,
                     username = username,
                     song = song,
                     playbackContext = playbackContext,
-                    positionMs = positionMs,
-                    durationMs = durationMs
+                    positionMs = snapshotPos,
+                    durationMs = snapshotDur
                 )
-                hostView.post { onWatchStateChanged() }
+                val completed = VideoWatchRepository.isConsideredCompleted(snapshotPos, snapshotDur)
+                if (completed) onWatchCompletionChanged() else onProgressSaved()
             }
             runCatching { vlcPlayer.setEventListener(null) }
             runCatching { vlcPlayer.stop() }

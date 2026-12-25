@@ -70,14 +70,15 @@ fun VideoDirectoryScreen(
     val listState = rememberLazyListState()
     var showOverflowMenu by remember { mutableStateOf(false) }
     var actionTargetVideo by remember { mutableStateOf<MediaFileDto?>(null) }
+    var pendingClearCount by remember { mutableStateOf<Int?>(null) }
 
     val watchRecordsById = viewModel.watchRecordsById
     val isPinned = remember(state.ref.stableKey, viewModel.pinnedDirectories) {
         viewModel.isPinned(state.ref)
     }
 
-    val playbackContext = remember(state.ref, state.recursive) {
-        VideoPlaybackContext.forDirectory(state.ref, state.recursive)
+    val directoryPlaybackContext = remember(state.ref, state.recursive, state.sortDescending) {
+        VideoPlaybackContext.forDirectory(state.ref, state.recursive, state.sortDescending)
     }
 
     // 动态推导当前目录的续播主按钮与 NEXT_UP 目标集（永不持久化 NEXT_UP）
@@ -215,12 +216,12 @@ fun VideoDirectoryScreen(
                         },
                         onClick = {
                             showOverflowMenu = false
-                            val removed = viewModel.clearCurrentDirectoryProgress()
-                            Toast.makeText(
-                                context,
-                                if (removed > 0) "已清除本目录 $removed 条观看记录" else "本目录暂无观看记录",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            val affected = viewModel.countCurrentDirectoryProgress()
+                            if (affected == 0) {
+                                Toast.makeText(context, "当前范围内暂无观看记录", Toast.LENGTH_SHORT).show()
+                            } else {
+                                pendingClearCount = affected
+                            }
                         }
                     )
                 }
@@ -337,7 +338,7 @@ fun VideoDirectoryScreen(
                             null -> null
                         }
                         if (target != null) {
-                            onPlayVideo(target, playbackContext, effectivePlaylist)
+                            onPlayVideo(target, directoryPlaybackContext, effectivePlaylist)
                         }
                     },
                     enabled = resumeAction != null,
@@ -555,6 +556,7 @@ fun VideoDirectoryScreen(
                             nextUpEpisodeId = nextUpId
                         )
 
+                        val isInDirSearch = state.inDirectorySearch.isNotBlank()
                         VideoListItem(
                             video = mv,
                             activeServerUrl = tokenManager.activeServerUrl,
@@ -563,10 +565,13 @@ fun VideoDirectoryScreen(
                             isFavorite = isFav,
                             isDownloaded = isDownloaded,
                             downloadProgress = downloadProgress,
-                            showDirectoryChip = state.recursive,
+                            showDirectoryChip = state.recursive || isInDirSearch,
                             isHighlighted = state.highlightMediaId == mv.id,
-                            onClick = { onPlayVideo(mv, playbackContext, effectivePlaylist) },
-                            onDirectoryClick = if (state.recursive) {
+                            onClick = {
+                                val (itemCtx, itemCandidates) = resolveDirectoryItemPlayback(state, mv)
+                                onPlayVideo(mv, itemCtx, itemCandidates)
+                            },
+                            onDirectoryClick = if (state.recursive || isInDirSearch) {
                                 { viewModel.openVideoParentDirectory(mv) }
                             } else null,
                             onMoreClick = { actionTargetVideo = mv }
@@ -590,11 +595,50 @@ fun VideoDirectoryScreen(
         }
     }
 
+    // 清除目录观看进度二次确认弹窗（明确范围与影响条数，防止误删整个 NAS 进度）
+    pendingClearCount?.let { affected ->
+        val scopeDesc = if (state.recursive) {
+            "「${state.ref.displayName}」及其全部子目录（递归）"
+        } else {
+            "「${state.ref.displayName}」直属目录（不包含子目录）"
+        }
+        AlertDialog(
+            onDismissRequest = { pendingClearCount = null },
+            containerColor = DarkSurface,
+            title = { Text("清除目录观看进度", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                Text(
+                    text = "范围：$scopeDesc\n预计清除：$affected 条观看进度与已看完标记。\n\n此操作仅清除本账号的本地观看记录，不会删除任何视频文件。",
+                    color = Color.LightGray,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingClearCount = null
+                        val removed = viewModel.clearCurrentDirectoryProgress()
+                        Toast.makeText(context, "已清除 $removed 条观看记录", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text("确认清除", color = Color(0xFFFF6E6E), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingClearCount = null }) {
+                    Text("取消", color = Color.LightGray)
+                }
+            }
+        )
+    }
+
     // 条目「更多 ⋮」操作面板
     actionTargetVideo?.let { target ->
         val isDownloaded = OfflineDownloadManager.isDownloaded(context, tokenManager.serverUrl, tokenManager.username, target.id)
-        val hasDifferentDir = state.recursive && !target.parentPath.isNullOrBlank() &&
+        val isInDirSearch = state.inDirectorySearch.isNotBlank()
+        val hasDifferentDir = (state.recursive || isInDirSearch) && !target.parentPath.isNullOrBlank() &&
             !DirectoryRef.normalizeDirPath(target.parentPath).equals(state.ref.normalizedPath, ignoreCase = true)
+        val (targetCtx, targetCandidates) = resolveDirectoryItemPlayback(state, target)
         VideoActionSheet(
             video = target,
             watchRecord = watchRecordsById[target.id],
@@ -610,11 +654,11 @@ fun VideoDirectoryScreen(
             onStartDownload = { onStartDownload(target) },
             onEditTags = { onEditTags(target) },
             onMarkCompleted = {
-                viewModel.markVideoCompleted(target, playbackContext)
+                viewModel.markVideoCompleted(target, targetCtx)
                 Toast.makeText(context, "已标记为已看完", Toast.LENGTH_SHORT).show()
             },
             onRestartFromBeginning = {
-                onRestartVideo(target, playbackContext, effectivePlaylist)
+                onRestartVideo(target, targetCtx, targetCandidates)
             },
             onRemoveWatchRecord = {
                 viewModel.removeVideoWatchRecord(target.id)

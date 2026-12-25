@@ -27,7 +27,6 @@ import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -133,10 +132,15 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     private var listQueryVersion = 0L
     private var listFetchJob: Job? = null
     private var rootFetchJob: Job? = null
-    private var directoryFetchJob: Job? = null
-    private var directoryPlaylistJob: Job? = null
     private var directorySearchDebounceJob: Job? = null
-    private var nextUpResolveJob: Job? = null
+
+    private val directoryCoordinator = VideoDirectoryCoordinator(
+        scope = viewModelScope,
+        dataSource = RetrofitVideoDirectoryDataSource { tokenManager },
+        readDirectoryState = { directoryState },
+        writeDirectoryState = { directoryState = it },
+        writeContinueWatchingNextUp = { continueWatchingNextUp = it }
+    )
 
     val listActiveFilterCount: Int
         get() = listOfNotNull(selectedCategory, selectedQuality, selectedFormat).size +
@@ -148,7 +152,8 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         if (boundScopeSignature != sig) {
             val prevHadUser = boundScopeSignature != null
             boundScopeSignature = sig
-            refreshLocalStores()
+            directoryCoordinator.clearCaches()
+            refreshLocalStores(resolveNextUp = tm.token != null)
             customTags = VideoProgressStore.getCustomVideoTags(getApplication(), tm.serverUrl)
             if (tm.token == null) {
                 clearRemoteData()
@@ -170,10 +175,9 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     fun onSessionCleared() {
         listFetchJob?.cancel()
         rootFetchJob?.cancel()
-        directoryFetchJob?.cancel()
-        directoryPlaylistJob?.cancel()
         directorySearchDebounceJob?.cancel()
-        nextUpResolveJob?.cancel()
+        directoryCoordinator.cancelAll()
+        directoryCoordinator.clearCaches()
         clearRemoteData()
         navStack = VideoNavStack()
         directoryState = null
@@ -197,10 +201,15 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         listSortDescending = false
         listFilterExpanded = false
         continueWatchingNextUp = emptyMap()
-        refreshLocalStores()
+        refreshLocalStores(resolveNextUp = false)
     }
 
-    fun refreshLocalStores() {
+    /**
+     * 刷新本地观看进度与收藏目录。
+     * @param resolveNextUp 仅在完播、目录变化、返回视频首页或显式手动标记时为 true；
+     *                      播放器每 10 秒断点保存只传 false，绝不触发网络选集请求。
+     */
+    fun refreshLocalStores(resolveNextUp: Boolean = false, forceResolveNextUp: Boolean = false) {
         val tm = tokenManager ?: return
         val server = tm.serverUrl
         val user = tm.username
@@ -210,44 +219,26 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         watchRecordsById = all.associateBy { it.mediaId }
         val cards = watchRepository.getContinueWatchingCards(server, user)
         continueWatchingCards = cards
-        resolveContinueWatchingNextUpAsync(cards)
+        if (resolveNextUp) {
+            directoryCoordinator.resolveContinueWatchingNextUpIfNeeded(
+                cards = cards,
+                isAuthenticated = !tm.token.isNullOrBlank(),
+                force = forceResolveNextUp
+            )
+        }
     }
 
-    private fun resolveContinueWatchingNextUpAsync(cards: List<VideoWatchRecord>) {
-        val tm = tokenManager ?: return
-        if (tm.token.isNullOrBlank()) return
-        val completedCards = cards.filter { it.status == PersistedWatchStatus.COMPLETED }.take(6)
-        if (completedCards.isEmpty()) {
-            continueWatchingNextUp = emptyMap()
-            return
-        }
-        nextUpResolveJob?.cancel()
-        nextUpResolveJob = viewModelScope.launch {
-            val api = WebMusicNetwork.createApi(tm)
-            val resolved = LinkedHashMap<Int, MediaFileDto>()
-            for (rec in completedCards) {
-                val ctx = rec.toPlaybackContext()
-                if (!ctx.canFetchServerDirectoryPlaylist) continue
-                runCatching {
-                    val pl = withContext(Dispatchers.IO) {
-                        api.getDirectoryPlaylist(
-                            sourceId = ctx.sourceId,
-                            path = ctx.normalizedDirectoryPath,
-                            recursive = ctx.recursive,
-                            mediaType = "video",
-                            sortBy = ctx.effectiveSortBy()
-                        )
-                    }
-                    val idx = pl.items.indexOfFirst { it.id == rec.mediaId }
-                    if (idx >= 0 && idx + 1 < pl.items.size) {
-                        resolved[rec.mediaId] = pl.items[idx + 1]
-                    }
-                }
-            }
-            if (isActive) {
-                continueWatchingNextUp = resolved
-            }
-        }
+    suspend fun getOrFetchContextPlaylist(ctx: VideoPlaybackContext): List<MediaFileDto> {
+        val tm = tokenManager ?: return emptyList()
+        if (tm.token.isNullOrBlank() || !ctx.canFetchServerDirectoryPlaylist) return emptyList()
+        val key = PlaylistCacheKey(
+            sourceId = ctx.sourceId,
+            normalizedPath = ctx.normalizedDirectoryPath.orEmpty(),
+            recursive = ctx.recursive,
+            sortBy = ctx.effectiveSortBy(),
+            sortDirection = ctx.effectiveSortDirection()
+        )
+        return directoryCoordinator.getOrFetchPlaylist(key, forceRefresh = false)
     }
 
     fun loadRootSources() {
@@ -276,14 +267,16 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     // ==================== 导航操作 ====================
 
     fun selectHomeTab(tab: VideoHomeTab) {
+        directoryCoordinator.cancelDirectoryQueries()
         navStack = navStack.switchHomeTab(tab)
         directoryState = null
-        if (tab == VideoHomeTab.DIRECTORY && rootSources.isEmpty()) {
-            loadRootSources()
+        if (tab == VideoHomeTab.DIRECTORY) {
+            if (rootSources.isEmpty()) loadRootSources()
+            refreshLocalStores(resolveNextUp = true)
         } else if (tab == VideoHomeTab.LIST && listVideos.isEmpty()) {
             refreshList(reset = true)
         } else if (tab == VideoHomeTab.RECENT) {
-            refreshLocalStores()
+            refreshLocalStores(resolveNextUp = false)
         }
     }
 
@@ -332,9 +325,11 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun navigateToRoot() {
+        directoryCoordinator.cancelDirectoryQueries()
         navStack = navStack.navigateToRoot()
         directoryState = null
         if (rootSources.isEmpty()) loadRootSources()
+        refreshLocalStores(resolveNextUp = true)
     }
 
     /**
@@ -342,10 +337,14 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun popBack(): Boolean {
         if (!navStack.canPop) return false
+        directoryCoordinator.cancelDirectoryQueries()
         navStack = navStack.pop()
         when (val top = navStack.current) {
             is VideoRoute.Home -> {
                 directoryState = null
+                if (top.tab == VideoHomeTab.DIRECTORY) {
+                    refreshLocalStores(resolveNextUp = true)
+                }
                 top.restoredSnapshot?.let { snap ->
                     listSearchQuery = snap.query
                     selectedCategory = snap.selectedCategory
@@ -405,7 +404,8 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             state = cur.copy(isLoading = true, error = null),
             targetPage = 1,
             locateMediaId = null,
-            loadFullPlaylist = true
+            loadFullPlaylist = true,
+            forceRefreshPlaylist = true
         )
     }
 
@@ -431,7 +431,8 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             error = null
         )
         directoryState = next
-        fetchDirectoryContent(next, targetPage = 1, locateMediaId = null, loadFullPlaylist = false)
+        // 倒序切换时同步重新拉取/命中缓存对应方向的完整选集，确保列表顺序、选集抽屉与下一集完全一致
+        fetchDirectoryContent(next, targetPage = 1, locateMediaId = null, loadFullPlaylist = true)
     }
 
     fun setDirectorySearchActive(active: Boolean) {
@@ -465,197 +466,36 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loadPreviousDirectoryPage() {
-        val cur = directoryState ?: return
-        if (cur.isLoading || cur.isLoadingPrev || !cur.hasPrevPage) return
         val tm = tokenManager ?: return
         if (tm.token.isNullOrBlank()) return
-        val prevPage = cur.loadedStartPage - 1
-        directoryState = cur.copy(isLoadingPrev = true)
-        viewModelScope.launch {
-            try {
-                val api = WebMusicNetwork.createApi(tm)
-                val effectiveRecursive = cur.recursive || cur.inDirectorySearch.isNotBlank()
-                val sortBy = if (effectiveRecursive) VideoSortMode.PATH_EPISODE.apiSortBy else VideoSortMode.EPISODE.apiSortBy
-                val res = withContext(Dispatchers.IO) {
-                    api.getMediaFiles(
-                        page = prevPage,
-                        pageSize = PAGE_SIZE,
-                        search = cur.inDirectorySearch.trim().ifEmpty { null },
-                        mediaType = "video",
-                        sourceId = cur.ref.sourceId,
-                        path = cur.ref.normalizedPath,
-                        recursive = effectiveRecursive,
-                        sortBy = sortBy,
-                        sortDirection = if (cur.sortDescending) "desc" else "asc"
-                    )
-                }
-                val latest = directoryState
-                if (latest != null && latest.ref.stableKey == cur.ref.stableKey) {
-                    val existingIds = latest.videos.mapTo(HashSet()) { it.id }
-                    val prepended = res.files.filter { it.id !in existingIds }
-                    directoryState = latest.copy(
-                        videos = prepended + latest.videos,
-                        loadedStartPage = prevPage,
-                        totalVideos = res.total,
-                        isLoadingPrev = false
-                    )
-                }
-            } catch (_: CancellationException) {
-                // ignore
-            } catch (e: Exception) {
-                val latest = directoryState
-                if (latest != null && latest.ref.stableKey == cur.ref.stableKey) {
-                    directoryState = latest.copy(isLoadingPrev = false, error = "加载上一页失败：${e.message ?: "网络异常"}")
-                }
-            }
-        }
+        directoryCoordinator.loadPreviousPage()
     }
 
     fun loadNextDirectoryPage() {
-        val cur = directoryState ?: return
-        if (cur.isLoading || cur.isLoadingNext || !cur.hasNextPage) return
         val tm = tokenManager ?: return
         if (tm.token.isNullOrBlank()) return
-        val nextPage = cur.loadedEndPage + 1
-        directoryState = cur.copy(isLoadingNext = true)
-        viewModelScope.launch {
-            try {
-                val api = WebMusicNetwork.createApi(tm)
-                val effectiveRecursive = cur.recursive || cur.inDirectorySearch.isNotBlank()
-                val sortBy = if (effectiveRecursive) VideoSortMode.PATH_EPISODE.apiSortBy else VideoSortMode.EPISODE.apiSortBy
-                val res = withContext(Dispatchers.IO) {
-                    api.getMediaFiles(
-                        page = nextPage,
-                        pageSize = PAGE_SIZE,
-                        search = cur.inDirectorySearch.trim().ifEmpty { null },
-                        mediaType = "video",
-                        sourceId = cur.ref.sourceId,
-                        path = cur.ref.normalizedPath,
-                        recursive = effectiveRecursive,
-                        sortBy = sortBy,
-                        sortDirection = if (cur.sortDescending) "desc" else "asc"
-                    )
-                }
-                val latest = directoryState
-                if (latest != null && latest.ref.stableKey == cur.ref.stableKey) {
-                    val existingIds = latest.videos.mapTo(HashSet()) { it.id }
-                    val appended = res.files.filter { it.id !in existingIds }
-                    directoryState = latest.copy(
-                        videos = latest.videos + appended,
-                        loadedEndPage = nextPage,
-                        totalVideos = res.total,
-                        isLoadingNext = false
-                    )
-                }
-            } catch (_: CancellationException) {
-                // ignore
-            } catch (e: Exception) {
-                val latest = directoryState
-                if (latest != null && latest.ref.stableKey == cur.ref.stableKey) {
-                    directoryState = latest.copy(isLoadingNext = false, error = "加载下一页失败：${e.message ?: "网络异常"}")
-                }
-            }
-        }
+        directoryCoordinator.loadNextPage()
     }
 
     private fun fetchDirectoryContent(
         state: DirectoryViewState,
         targetPage: Int,
         locateMediaId: Int?,
-        loadFullPlaylist: Boolean
+        loadFullPlaylist: Boolean,
+        forceRefreshPlaylist: Boolean = false
     ) {
         val tm = tokenManager ?: return
         if (tm.token.isNullOrBlank()) {
             directoryState = state.copy(isLoading = false, error = "尚未登录")
             return
         }
-        directoryFetchJob?.cancel()
-        val ref = state.ref
-        val inDirQuery = state.inDirectorySearch.trim().ifEmpty { null }
-        val effectiveRecursive = state.recursive || inDirQuery != null
-        val sortBy = if (effectiveRecursive) VideoSortMode.PATH_EPISODE.apiSortBy else VideoSortMode.EPISODE.apiSortBy
-        val sortDir = if (state.sortDescending) "desc" else "asc"
-
-        directoryFetchJob = viewModelScope.launch {
-            directoryState = state.copy(isLoading = true, error = null)
-            try {
-                val api = WebMusicNetwork.createApi(tm)
-                val foldersDeferred = async(Dispatchers.IO) {
-                    if (inDirQuery != null) {
-                        emptyList()
-                    } else {
-                        api.getDirectory(
-                            path = ref.normalizedPath,
-                            sourceId = ref.sourceId,
-                            mediaType = "video",
-                            foldersOnly = true
-                        ).filter { it.isFolder() }
-                    }
-                }
-                val filesDeferred = async(Dispatchers.IO) {
-                    api.getMediaFiles(
-                        page = targetPage,
-                        pageSize = PAGE_SIZE,
-                        search = inDirQuery,
-                        mediaType = "video",
-                        sourceId = ref.sourceId,
-                        path = ref.normalizedPath,
-                        recursive = effectiveRecursive,
-                        sortBy = sortBy,
-                        sortDirection = sortDir,
-                        locateMediaId = locateMediaId
-                    )
-                }
-
-                val folders = foldersDeferred.await()
-                val filesRes = filesDeferred.await()
-                val latest = directoryState
-                if (isActive && latest != null && latest.ref.stableKey == ref.stableKey) {
-                    directoryState = latest.copy(
-                        subfolders = folders,
-                        videos = filesRes.files,
-                        totalVideos = filesRes.total,
-                        loadedStartPage = filesRes.page,
-                        loadedEndPage = filesRes.page,
-                        locatedIndex = filesRes.locatedIndex,
-                        isLoading = false,
-                        error = null
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val latest = directoryState
-                if (isActive && latest != null && latest.ref.stableKey == ref.stableKey) {
-                    directoryState = latest.copy(
-                        isLoading = false,
-                        error = "加载目录失败：${e.message ?: "请检查网络连接"}"
-                    )
-                }
-            }
-        }
-
-        if (loadFullPlaylist && inDirQuery == null) {
-            directoryPlaylistJob?.cancel()
-            directoryPlaylistJob = viewModelScope.launch {
-                runCatching {
-                    val api = WebMusicNetwork.createApi(tm)
-                    val pl = withContext(Dispatchers.IO) {
-                        api.getDirectoryPlaylist(
-                            sourceId = ref.sourceId,
-                            path = ref.normalizedPath,
-                            recursive = state.recursive,
-                            mediaType = "video",
-                            sortBy = if (state.recursive) VideoSortMode.PATH_EPISODE.apiSortBy else VideoSortMode.EPISODE.apiSortBy
-                        )
-                    }
-                    val latest = directoryState
-                    if (isActive && latest != null && latest.ref.stableKey == ref.stableKey && latest.recursive == state.recursive) {
-                        directoryState = latest.copy(fullPlaylist = pl.items)
-                    }
-                }
-            }
-        }
+        directoryCoordinator.fetchDirectoryContent(
+            state = state,
+            targetPage = targetPage,
+            locateMediaId = locateMediaId,
+            loadFullPlaylist = loadFullPlaylist,
+            forceRefreshPlaylist = forceRefreshPlaylist
+        )
     }
 
     fun resolveCurrentDirectoryAction(): DirectoryResumeAction? {
@@ -702,13 +542,25 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     fun markVideoCompleted(song: MediaFileDto, context: VideoPlaybackContext) {
         val tm = tokenManager ?: return
         watchRepository.markCompleted(tm.serverUrl, tm.username, song, context)
-        refreshLocalStores()
+        refreshLocalStores(resolveNextUp = true)
     }
 
     fun removeVideoWatchRecord(mediaId: Int) {
         val tm = tokenManager ?: return
         watchRepository.removeRecord(tm.serverUrl, tm.username, mediaId)
-        refreshLocalStores()
+        refreshLocalStores(resolveNextUp = true)
+    }
+
+    fun countCurrentDirectoryProgress(): Int {
+        val tm = tokenManager ?: return 0
+        val state = directoryState ?: return 0
+        return watchRepository.countDirectoryProgress(
+            canonicalServerUrl = tm.serverUrl,
+            username = tm.username,
+            sourceId = state.ref.sourceId,
+            dirPath = state.ref.normalizedPath,
+            recursive = state.recursive
+        )
     }
 
     fun clearCurrentDirectoryProgress(): Int {
@@ -721,7 +573,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             dirPath = state.ref.normalizedPath,
             recursive = state.recursive
         )
-        refreshLocalStores()
+        refreshLocalStores(resolveNextUp = true)
         return removed
     }
 
