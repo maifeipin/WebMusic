@@ -40,7 +40,7 @@ fun MiniPlayerBar(
     currentSong: MediaFileDto?,
     coverUrl: String? = null,
     isPlaying: Boolean,
-    progress: Float,
+    progressProvider: () -> Float,
     onPlayPauseClick: () -> Unit,
     onNextClick: () -> Unit,
     onExpandFullPlayer: () -> Unit,
@@ -70,9 +70,12 @@ fun MiniPlayerBar(
             .navigationBarsPadding()
             .clickable { onExpandFullPlayer() }
     ) {
-        // 顶部精致进度细条
+        // 顶部精致进度细条（局部读取进度状态，避免 300ms 周期触发外层整栏重组）
         LinearProgressIndicator(
-            progress = { progress },
+            progress = {
+                val p = progressProvider()
+                if (p.isNaN()) 0f else p.coerceIn(0f, 1f)
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(2.dp),

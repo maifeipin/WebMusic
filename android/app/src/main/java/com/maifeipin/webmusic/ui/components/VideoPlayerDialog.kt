@@ -1957,7 +1957,7 @@ private fun VlcVideoPlayerView(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = formatMediaTime(positionMs),
+                        text = VideoProgressStore.formatPosition(positionMs),
                         color = Color.White,
                         fontSize = 12.sp
                     )
@@ -1981,7 +1981,7 @@ private fun VlcVideoPlayerView(
                             .padding(horizontal = 8.dp)
                     )
                     Text(
-                        text = formatMediaTime(durationMs),
+                        text = VideoProgressStore.formatPosition(durationMs),
                         color = Color.White,
                         fontSize = 12.sp
                     )
@@ -1989,13 +1989,6 @@ private fun VlcVideoPlayerView(
             }
         }
     }
-}
-
-private fun formatMediaTime(ms: Long): String {
-    val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
-    val minutes = totalSeconds / 60L
-    val seconds = totalSeconds % 60L
-    return "%02d:%02d".format(minutes, seconds)
 }
 
 /**

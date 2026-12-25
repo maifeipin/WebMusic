@@ -50,6 +50,8 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalAutofill
 import androidx.compose.ui.platform.LocalAutofillTree
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -78,7 +80,11 @@ import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoProgressStore
 import com.maifeipin.webmusic.service.PlaybackService
 import com.maifeipin.webmusic.ui.components.AddToPlaylistDialog
+import com.maifeipin.webmusic.ui.components.EmptyStateView
+import com.maifeipin.webmusic.ui.components.ErrorRetryView
 import com.maifeipin.webmusic.ui.components.FullPlayerSheet
+import com.maifeipin.webmusic.ui.components.InlineErrorBanner
+import com.maifeipin.webmusic.ui.components.LoadingStateView
 import com.maifeipin.webmusic.ui.components.LyricsManagerSheet
 import com.maifeipin.webmusic.ui.components.MiniPlayerBar
 import com.maifeipin.webmusic.ui.components.PlaybackQueueItem
@@ -237,10 +243,10 @@ class MainActivity : ComponentActivity() {
                     onOidcCallbackReset = { oidcAuthViewModel.resetState() },
                     isPlaying = isPlayingState.value,
                     currentMediaItem = currentMediaItemState.value,
-                    progress = progressState.value,
-                    durationMs = durationMsState.value,
-                    currentPosMs = currentPositionMsState.value,
-                    seekEnabled = seekEnabledState.value,
+                    progressState = progressState,
+                    durationMsState = durationMsState,
+                    currentPosMsState = currentPositionMsState,
+                    seekEnabledState = seekEnabledState,
                     playbackMode = playbackModeState.value,
                     lyrics = lyricsState.value,
                     queueItems = queueItemsState.value,
@@ -701,10 +707,10 @@ fun MainAppScreen(
     onOidcCallbackReset: () -> Unit = {},
     isPlaying: Boolean,
     currentMediaItem: MediaItem?,
-    progress: Float,
-    durationMs: Long,
-    currentPosMs: Long,
-    seekEnabled: Boolean,
+    progressState: State<Float>,
+    durationMsState: State<Long>,
+    currentPosMsState: State<Long>,
+    seekEnabledState: State<Boolean>,
     playbackMode: PlaybackMode,
     lyrics: List<LyricLine>,
     queueItems: List<PlaybackQueueItem> = emptyList(),
@@ -723,10 +729,13 @@ fun MainAppScreen(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val mediaList = remember { mutableStateListOf<MediaFileDto>() }
     var currentPage by remember { mutableIntStateOf(1) }
     var totalSongs by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(false) }
+    var libraryError by remember { mutableStateOf<String?>(null) }
 
     // 本机导入状态
     var importJob by remember { mutableStateOf<Job?>(null) }
@@ -734,6 +743,9 @@ fun MainAppScreen(
     var isImporting by remember { mutableStateOf(false) }
     var showImportMenu by remember { mutableStateOf(false) }
     var songPendingDelete by remember { mutableStateOf<DownloadedSong?>(null) }
+
+    // 离线库独立搜索词，与全部曲库隔离
+    var offlineSearchQuery by remember { mutableStateOf("") }
 
     var searchQuery by remember { mutableStateOf("") }
     var confirmedQuery by remember { mutableStateOf("") }
@@ -763,6 +775,7 @@ fun MainAppScreen(
     var currentMvPage by remember { mutableIntStateOf(1) }
     var totalMvs by remember { mutableIntStateOf(0) }
     var isMvLoading by remember { mutableStateOf(false) }
+    var mvError by remember { mutableStateOf<String?>(null) }
     var mvSearchQuery by remember { mutableStateOf("") }
     var confirmedMvQuery by remember { mutableStateOf("") }
     var isDebouncingMvSearch by remember { mutableStateOf(false) }
@@ -937,17 +950,22 @@ fun MainAppScreen(
     var favoriteSongIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
     val favoriteList = remember { mutableStateListOf<FavoriteItem>() }
     var isFavoritesLoading by remember { mutableStateOf(false) }
+    var favoritesError by remember { mutableStateOf<String?>(null) }
 
     // 自建歌单状态
     val playlists = remember { mutableStateListOf<PlaylistSummaryDto>() }
     var isPlaylistsLoading by remember { mutableStateOf(false) }
+    var playlistsError by remember { mutableStateOf<String?>(null) }
     var activePlaylistId by remember { mutableStateOf<Int?>(null) }
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var newPlaylistNameInput by remember { mutableStateOf("") }
+    var playlistPendingDelete by remember { mutableStateOf<PlaylistSummaryDto?>(null) }
+    var isDeletingPlaylist by remember { mutableStateOf(false) }
 
     // 播放历史状态
     val historyList = remember { mutableStateListOf<HistoryItem>() }
     var isHistoryLoading by remember { mutableStateOf(false) }
+    var historyError by remember { mutableStateOf<String?>(null) }
 
     // 目标待添加到歌单的歌曲
     var songToAddToPlaylist by remember { mutableStateOf<MediaFileDto?>(null) }
@@ -985,13 +1003,17 @@ fun MainAppScreen(
         if (tokenManager.token == null) return
         scope.launch {
             isFavoritesLoading = true
+            favoritesError = null
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
                 val res = withContext(Dispatchers.IO) { api.getFavorites(page = 1, pageSize = 100) }
                 favoriteList.clear()
                 favoriteList.addAll(res.items)
                 favoriteSongIds = res.items.map { it.mediaFileId }.toSet()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                favoritesError = "加载收藏失败：${e.message ?: "请检查网络连接"}"
             } finally {
                 isFavoritesLoading = false
             }
@@ -1002,12 +1024,16 @@ fun MainAppScreen(
         if (tokenManager.token == null) return
         scope.launch {
             isPlaylistsLoading = true
+            playlistsError = null
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
                 val res = withContext(Dispatchers.IO) { api.getPlaylists() }
                 playlists.clear()
                 playlists.addAll(res)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                playlistsError = "加载歌单失败：${e.message ?: "请检查网络连接"}"
             } finally {
                 isPlaylistsLoading = false
             }
@@ -1018,12 +1044,16 @@ fun MainAppScreen(
         if (tokenManager.token == null) return
         scope.launch {
             isHistoryLoading = true
+            historyError = null
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
                 val res = withContext(Dispatchers.IO) { api.getHistory(page = 1, pageSize = 100) }
                 historyList.clear()
                 historyList.addAll(res.items)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                historyError = "加载播放历史失败：${e.message ?: "请检查网络连接"}"
             } finally {
                 isHistoryLoading = false
             }
@@ -1061,6 +1091,7 @@ fun MainAppScreen(
         val criteria = criteriaOverride
         activeFetchJob = scope.launch {
             isLoading = true
+            libraryError = null
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
                 val res = withContext(Dispatchers.IO) {
@@ -1082,8 +1113,12 @@ fun MainAppScreen(
                     confirmedQuery = search ?: ""
                     confirmedAudioCriteria = criteria
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                // 网络异常捕获
+                if (isActive && targetVersion == queryVersion) {
+                    libraryError = "加载曲库失败：${e.message ?: "请检查网络连接"}"
+                }
             } finally {
                 if (isActive && targetVersion == queryVersion) {
                     isLoading = false
@@ -1101,6 +1136,7 @@ fun MainAppScreen(
         val sortDirection = if (mvSortDescending) "desc" else null
         activeMvFetchJob = scope.launch {
             isMvLoading = true
+            mvError = null
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
                 val res = withContext(Dispatchers.IO) {
@@ -1135,7 +1171,12 @@ fun MainAppScreen(
                         )
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (isActive && targetVersion == mvQueryVersion) {
+                    mvError = "加载视频失败：${e.message ?: "请检查网络连接"}"
+                }
             } finally {
                 if (isActive && targetVersion == mvQueryVersion) {
                     isMvLoading = false
@@ -1234,7 +1275,7 @@ fun MainAppScreen(
                     currentSong = currentSongDto,
                     coverUrl = currentCoverUrl,
                     isPlaying = isPlaying,
-                    progress = progress,
+                    progressProvider = { progressState.value },
                     onPlayPauseClick = onPlayPauseClick,
                     onNextClick = onNextClick,
                     onExpandFullPlayer = { showFullPlayer = true }
@@ -1244,6 +1285,29 @@ fun MainAppScreen(
         containerColor = DarkBackground
     ) { padding ->
         var selectedTab by remember { mutableIntStateOf(0) } // 0: 最近播放, 1: 我的收藏, 2: 自建歌单, 3: 离线音乐, 4: 全部曲库, 5: MV视频
+        // 将各 Tab 的列表滚动状态提升至外层，切换 Tab 后保持原有浏览位置
+        val historyListState = rememberLazyListState()
+        val favoritesListState = rememberLazyListState()
+        val playlistsListState = rememberLazyListState()
+        val offlineListState = rememberLazyListState()
+        val libraryListState = rememberLazyListState()
+        val mvListState = rememberLazyListState()
+
+        val activeListScrolling = when (selectedTab) {
+            0 -> historyListState.isScrollInProgress
+            1 -> favoritesListState.isScrollInProgress
+            2 -> playlistsListState.isScrollInProgress
+            3 -> offlineListState.isScrollInProgress
+            4 -> libraryListState.isScrollInProgress
+            5 -> mvListState.isScrollInProgress
+            else -> false
+        }
+        LaunchedEffect(activeListScrolling) {
+            if (activeListScrolling) {
+                focusManager.clearFocus()
+                keyboardController?.hide()
+            }
+        }
 
         // 自动缓存有新曲目落盘后，刷新离线列表计数与内容
         val autoCachedIds by AutoOfflineCache.cachedSongIds.collectAsState()
@@ -1382,7 +1446,7 @@ fun MainAppScreen(
                 val currentQueryText = when (selectedTab) {
                     4 -> searchQuery
                     5 -> mvSearchQuery
-                    else -> searchQuery
+                    else -> offlineSearchQuery
                 }
                 OutlinedTextField(
                     value = currentQueryText,
@@ -1413,7 +1477,7 @@ fun MainAppScreen(
                                 }
                             }
                             3 -> {
-                                searchQuery = newQuery
+                                offlineSearchQuery = newQuery
                             }
                         }
                     },
@@ -1447,7 +1511,7 @@ fun MainAppScreen(
                                             executeMvQuery(1, null, append = false, version)
                                         }
                                         3 -> {
-                                            searchQuery = ""
+                                            offlineSearchQuery = ""
                                         }
                                     }
                                 }) {
@@ -1524,106 +1588,155 @@ fun MainAppScreen(
                 )
 
                 // 音频库可收缩多条件筛选区（音质 / 格式 / 流派标签）
-                if (selectedTab == 4 && audioFilterExpanded) {
+                if (selectedTab == 4) {
                     val triggerAudioFilterRefresh: () -> Unit = {
                         activeFetchJob?.cancel()
                         val version = ++queryVersion
                         executeQuery(1, searchQuery, append = false, version)
                     }
-                    val audioQualities = remember { listOf("无损" to "lossless", "Hi-Res" to "hires") }
-                    val audioFormats = remember {
-                        listOf("FLAC" to ".flac", "MP3" to ".mp3", "WAV" to ".wav", "M4A" to ".m4a", "OGG" to ".ogg", "OPUS" to ".opus")
-                    }
-                    val audioGenres = remember { listOf("Pop", "Rock", "DJ", "Live", "纯音乐") }
+                    if (audioFilterExpanded) {
+                        val audioQualities = remember { listOf("无损" to "lossless", "Hi-Res" to "hires") }
+                        val audioFormats = remember {
+                            listOf("FLAC" to ".flac", "MP3" to ".mp3", "WAV" to ".wav", "M4A" to ".m4a", "OGG" to ".ogg", "OPUS" to ".opus")
+                        }
+                        val audioGenres = remember { listOf("Pop", "Rock", "DJ", "Live", "纯音乐") }
 
-                    Surface(
-                        color = DarkSurface,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, Color(0xFF2E2E2E)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
-                            .padding(bottom = 8.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        Surface(
+                            color = DarkSurface,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, Color(0xFF2E2E2E)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = 8.dp)
                         ) {
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                item { Text("音质", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    item { Text("音质", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
+                                    item {
+                                        FilterChip(
+                                            selected = audioSelectedQuality == null,
+                                            onClick = {
+                                                audioSelectedQuality = null
+                                                triggerAudioFilterRefresh()
+                                            },
+                                            label = { Text("全部", fontSize = 11.sp) }
+                                        )
+                                    }
+                                    items(audioQualities) { (label, value) ->
+                                        FilterChip(
+                                            selected = audioSelectedQuality == value,
+                                            onClick = {
+                                                audioSelectedQuality = if (audioSelectedQuality == value) null else value
+                                                triggerAudioFilterRefresh()
+                                            },
+                                            label = { Text(label, fontSize = 11.sp) }
+                                        )
+                                    }
+                                    item { Text("格式", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp, end = 2.dp)) }
+                                    items(audioFormats) { (label, ext) ->
+                                        FilterChip(
+                                            selected = audioSelectedFormat == ext,
+                                            onClick = {
+                                                audioSelectedFormat = if (audioSelectedFormat == ext) null else ext
+                                                triggerAudioFilterRefresh()
+                                            },
+                                            label = { Text(label, fontSize = 11.sp) }
+                                        )
+                                    }
+                                }
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    item { Text("流派", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
+                                    item {
+                                        FilterChip(
+                                            selected = audioSelectedGenre == null,
+                                            onClick = {
+                                                audioSelectedGenre = null
+                                                triggerAudioFilterRefresh()
+                                            },
+                                            label = { Text("全部", fontSize = 11.sp) }
+                                        )
+                                    }
+                                    items(audioGenres) { g ->
+                                        FilterChip(
+                                            selected = audioSelectedGenre == g,
+                                            onClick = {
+                                                audioSelectedGenre = if (audioSelectedGenre == g) null else g
+                                                triggerAudioFilterRefresh()
+                                            },
+                                            label = { Text(g, fontSize = 11.sp) }
+                                        )
+                                    }
+                                    if (audioActiveFilterCount > 0) {
+                                        item {
+                                            FilterChip(
+                                                selected = false,
+                                                onClick = {
+                                                    audioSelectedQuality = null
+                                                    audioSelectedFormat = null
+                                                    audioSelectedGenre = null
+                                                    triggerAudioFilterRefresh()
+                                                },
+                                                label = { Text("重置", fontSize = 11.sp, color = GreenPrimary) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (audioActiveFilterCount > 0) {
+                        LazyRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            audioSelectedQuality?.let { q ->
+                                val label = if (q == "hires") "Hi-Res" else "无损"
                                 item {
                                     FilterChip(
-                                        selected = audioSelectedQuality == null,
+                                        selected = true,
                                         onClick = {
                                             audioSelectedQuality = null
                                             triggerAudioFilterRefresh()
                                         },
-                                        label = { Text("全部", fontSize = 11.sp) }
-                                    )
-                                }
-                                items(audioQualities) { (label, value) ->
-                                    FilterChip(
-                                        selected = audioSelectedQuality == value,
-                                        onClick = {
-                                            audioSelectedQuality = if (audioSelectedQuality == value) null else value
-                                            triggerAudioFilterRefresh()
-                                        },
-                                        label = { Text(label, fontSize = 11.sp) }
-                                    )
-                                }
-                                item { Text("格式", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp, end = 2.dp)) }
-                                items(audioFormats) { (label, ext) ->
-                                    FilterChip(
-                                        selected = audioSelectedFormat == ext,
-                                        onClick = {
-                                            audioSelectedFormat = if (audioSelectedFormat == ext) null else ext
-                                            triggerAudioFilterRefresh()
-                                        },
-                                        label = { Text(label, fontSize = 11.sp) }
+                                        label = { Text("$label ×", fontSize = 11.sp) }
                                     )
                                 }
                             }
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                item { Text("流派", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
+                            audioSelectedFormat?.let { f ->
                                 item {
                                     FilterChip(
-                                        selected = audioSelectedGenre == null,
+                                        selected = true,
+                                        onClick = {
+                                            audioSelectedFormat = null
+                                            triggerAudioFilterRefresh()
+                                        },
+                                        label = { Text("${f.removePrefix(".").uppercase()} ×", fontSize = 11.sp) }
+                                    )
+                                }
+                            }
+                            audioSelectedGenre?.let { g ->
+                                item {
+                                    FilterChip(
+                                        selected = true,
                                         onClick = {
                                             audioSelectedGenre = null
                                             triggerAudioFilterRefresh()
                                         },
-                                        label = { Text("全部", fontSize = 11.sp) }
+                                        label = { Text("$g ×", fontSize = 11.sp) }
                                     )
-                                }
-                                items(audioGenres) { g ->
-                                    FilterChip(
-                                        selected = audioSelectedGenre == g,
-                                        onClick = {
-                                            audioSelectedGenre = if (audioSelectedGenre == g) null else g
-                                            triggerAudioFilterRefresh()
-                                        },
-                                        label = { Text(g, fontSize = 11.sp) }
-                                    )
-                                }
-                                if (audioActiveFilterCount > 0) {
-                                    item {
-                                        FilterChip(
-                                            selected = false,
-                                            onClick = {
-                                                audioSelectedQuality = null
-                                                audioSelectedFormat = null
-                                                audioSelectedGenre = null
-                                                triggerAudioFilterRefresh()
-                                            },
-                                            label = { Text("重置", fontSize = 11.sp, color = GreenPrimary) }
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -1810,7 +1923,7 @@ fun MainAppScreen(
             when (selectedTab) {
                 4 -> {
                     // 全部曲库
-                    val listState = rememberLazyListState()
+                    val listState = libraryListState
                     val shouldLoadMore = remember {
                         derivedStateOf {
                             val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -1831,12 +1944,40 @@ fun MainAppScreen(
                         }
                     }
 
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 16.dp)
-                        ) {
+                    if (isLoading && mediaList.isEmpty()) {
+                        LoadingStateView()
+                    } else if (libraryError != null && mediaList.isEmpty()) {
+                        ErrorRetryView(
+                            message = libraryError!!,
+                            onRetry = {
+                                val version = ++queryVersion
+                                executeQuery(1, searchQuery, append = false, version)
+                            }
+                        )
+                    } else if (mediaList.isEmpty()) {
+                        EmptyStateView(
+                            message = if (confirmedQuery.isNotEmpty() || audioActiveFilterCount > 0) {
+                                "未找到匹配的歌曲，请调整搜索词或筛选条件"
+                            } else {
+                                "暂无音乐曲目"
+                            }
+                        )
+                    } else {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            libraryError?.let { err ->
+                                InlineErrorBanner(
+                                    message = err,
+                                    onRetry = {
+                                        val version = ++queryVersion
+                                        executeQuery(1, searchQuery, append = false, version)
+                                    }
+                                )
+                            }
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(bottom = 16.dp)
+                            ) {
                             itemsIndexed(mediaList) { index, song ->
                                 val isCurrent = currentSongDto?.id == song.id
                                 val isFav = favoriteSongIds.contains(song.id)
@@ -1941,10 +2082,10 @@ fun MainAppScreen(
                             }
                         }
                     }
+                    }
                 }
                 5 -> {
                     // MV视频列表
-                    val mvListState = rememberLazyListState()
                     val shouldLoadMoreMv = remember {
                         derivedStateOf {
                             val lastVisibleIndex = mvListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -1960,24 +2101,34 @@ fun MainAppScreen(
                     }
 
                     if (isMvLoading && mvList.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = GreenPrimary)
-                        }
+                        LoadingStateView()
+                    } else if (mvError != null && mvList.isEmpty()) {
+                        ErrorRetryView(
+                            message = mvError!!,
+                            onRetry = {
+                                val version = ++mvQueryVersion
+                                executeMvQuery(1, mvSearchQuery, append = false, version)
+                            }
+                        )
                     } else if (mvList.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = if (confirmedMvQuery.isNotEmpty() || mvActiveFilterCount > 0) {
-                                    "未找到匹配的视频，请调整搜索词或筛选条件"
-                                } else {
-                                    "暂无 MV 视频\n服务端扫描到视频文件后将在此展示"
-                                },
-                                color = Color.Gray,
-                                textAlign = TextAlign.Center,
-                                fontSize = 14.sp
-                            )
-                        }
+                        EmptyStateView(
+                            message = if (confirmedMvQuery.isNotEmpty() || mvActiveFilterCount > 0) {
+                                "未找到匹配的视频，请调整搜索词或筛选条件"
+                            } else {
+                                "暂无 MV 视频\n服务端扫描到视频文件后将在此展示"
+                            }
+                        )
                     } else {
-                        Box(modifier = Modifier.fillMaxSize()) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            mvError?.let { err ->
+                                InlineErrorBanner(
+                                    message = err,
+                                    onRetry = {
+                                        val version = ++mvQueryVersion
+                                        executeMvQuery(1, mvSearchQuery, append = false, version)
+                                    }
+                                )
+                            }
                             LazyColumn(
                                 state = mvListState,
                                 modifier = Modifier.fillMaxSize(),
@@ -2141,20 +2292,20 @@ fun MainAppScreen(
                     }
 
                     if (isFavoritesLoading && favoriteList.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = GreenPrimary)
-                        }
+                        LoadingStateView()
+                    } else if (favoritesError != null && favSongDtos.isEmpty()) {
+                        ErrorRetryView(
+                            message = favoritesError!!,
+                            onRetry = { loadFavoritesList() }
+                        )
                     } else if (favSongDtos.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "暂无收藏歌曲\n在曲库或播放器中点击心形即可收藏",
-                                color = Color.Gray,
-                                textAlign = TextAlign.Center,
-                                fontSize = 14.sp
-                            )
-                        }
+                        EmptyStateView(message = "暂无收藏歌曲\n在曲库或播放器中点击心形即可收藏")
                     } else {
+                        favoritesError?.let { err ->
+                            InlineErrorBanner(message = err, onRetry = { loadFavoritesList() })
+                        }
                         LazyColumn(
+                            state = favoritesListState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 16.dp)
                         ) {
@@ -2329,24 +2480,24 @@ fun MainAppScreen(
                         }
 
                         if (isPlaylistsLoading && playlists.isEmpty()) {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                CircularProgressIndicator(color = GreenPrimary)
-                            }
+                            LoadingStateView()
+                        } else if (playlistsError != null && playlists.isEmpty()) {
+                            ErrorRetryView(
+                                message = playlistsError!!,
+                                onRetry = { loadPlaylists() }
+                            )
                         } else if (playlists.isEmpty()) {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "暂无自建歌单\n点击右上角新建歌单",
-                                    color = Color.Gray,
-                                    textAlign = TextAlign.Center,
-                                    fontSize = 14.sp
-                                )
-                            }
+                            EmptyStateView(message = "暂无自建歌单\n点击右上角新建歌单")
                         } else {
+                            playlistsError?.let { err ->
+                                InlineErrorBanner(message = err, onRetry = { loadPlaylists() })
+                            }
                             LazyColumn(
+                                state = playlistsListState,
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(bottom = 16.dp)
                             ) {
-                                itemsIndexed(playlists) { _, playlist ->
+                                itemsIndexed(playlists, key = { _, p -> p.id }) { _, playlist ->
                                     ListItem(
                                         headlineContent = {
                                             Text(
@@ -2382,18 +2533,7 @@ fun MainAppScreen(
                                         },
                                         trailingContent = {
                                             IconButton(
-                                                onClick = {
-                                                    scope.launch {
-                                                        try {
-                                                            val api = WebMusicNetwork.createApi(tokenManager)
-                                                            withContext(Dispatchers.IO) {
-                                                                api.deletePlaylist(playlist.id)
-                                                            }
-                                                            loadPlaylists()
-                                                        } catch (e: Exception) {
-                                                        }
-                                                    }
-                                                },
+                                                onClick = { playlistPendingDelete = playlist },
                                                 modifier = Modifier.size(36.dp)
                                             ) {
                                                 Icon(
@@ -2452,20 +2592,20 @@ fun MainAppScreen(
                     }
 
                     if (isHistoryLoading && historyList.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = GreenPrimary)
-                        }
+                        LoadingStateView()
+                    } else if (historyError != null && historySongDtos.isEmpty()) {
+                        ErrorRetryView(
+                            message = historyError!!,
+                            onRetry = { loadHistoryList() }
+                        )
                     } else if (historySongDtos.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "暂无播放历史\n播放音乐满 3 秒将自动记录",
-                                color = Color.Gray,
-                                textAlign = TextAlign.Center,
-                                fontSize = 14.sp
-                            )
-                        }
+                        EmptyStateView(message = "暂无播放历史\n播放音乐满 3 秒将自动记录")
                     } else {
+                        historyError?.let { err ->
+                            InlineErrorBanner(message = err, onRetry = { loadHistoryList() })
+                        }
                         LazyColumn(
+                            state = historyListState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 16.dp)
                         ) {
@@ -2576,12 +2716,12 @@ fun MainAppScreen(
                 }
                 3 -> {
                     // 离线音乐列表展示
-                    val filteredOffline = remember(offlineSongs, searchQuery) {
-                        if (searchQuery.isEmpty()) offlineSongs
+                    val filteredOffline = remember(offlineSongs, offlineSearchQuery) {
+                        if (offlineSearchQuery.isEmpty()) offlineSongs
                         else offlineSongs.filter {
-                            it.title.contains(searchQuery, ignoreCase = true) ||
-                            it.artist.contains(searchQuery, ignoreCase = true) ||
-                            it.album.contains(searchQuery, ignoreCase = true)
+                            it.title.contains(offlineSearchQuery, ignoreCase = true) ||
+                            it.artist.contains(offlineSearchQuery, ignoreCase = true) ||
+                            it.album.contains(offlineSearchQuery, ignoreCase = true)
                         }
                     }
 
@@ -2695,22 +2835,15 @@ fun MainAppScreen(
                     }
 
                     if (filteredOffline.isEmpty()) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (searchQuery.isNotEmpty()) "未找到匹配的离线歌曲" else "暂无离线音乐\n可点击上方「导入本机音乐」或在全库中下载",
-                                color = Color.Gray,
-                                textAlign = TextAlign.Center,
-                                fontSize = 14.sp
-                            )
-                        }
+                        EmptyStateView(
+                            message = if (offlineSearchQuery.isNotEmpty()) "未找到匹配的离线歌曲" else "暂无离线音乐\n可点击上方「导入本机音乐」或在全库中下载"
+                        )
                     } else {
                         val offlineDtoList = remember(filteredOffline) {
                             filteredOffline.map { it.toMediaFileDto() }
                         }
                         LazyColumn(
+                            state = offlineListState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 16.dp)
                         ) {
@@ -2975,6 +3108,58 @@ fun MainAppScreen(
         )
     }
 
+    // 删除歌单二次确认弹窗
+    playlistPendingDelete?.let { targetPlaylist ->
+        AlertDialog(
+            onDismissRequest = { if (!isDeletingPlaylist) playlistPendingDelete = null },
+            containerColor = DarkSurface,
+            title = { Text("删除歌单", fontWeight = FontWeight.Bold, color = Color.White) },
+            text = {
+                Text(
+                    text = "确定删除歌单《${targetPlaylist.name}》（共 ${targetPlaylist.count} 首）吗？\n\n提示：仅删除该歌单，不会删除曲库中的原始歌曲。",
+                    color = Color.LightGray,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !isDeletingPlaylist,
+                    onClick = {
+                        scope.launch {
+                            isDeletingPlaylist = true
+                            try {
+                                val api = WebMusicNetwork.createApi(tokenManager)
+                                withContext(Dispatchers.IO) {
+                                    api.deletePlaylist(targetPlaylist.id)
+                                }
+                                if (activePlaylistId == targetPlaylist.id) {
+                                    activePlaylistId = null
+                                }
+                                Toast.makeText(context, "已删除歌单：${targetPlaylist.name}", Toast.LENGTH_SHORT).show()
+                                playlistPendingDelete = null
+                                loadPlaylists()
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "删除失败：${e.message ?: "网络异常"}", Toast.LENGTH_LONG).show()
+                            } finally {
+                                isDeletingPlaylist = false
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (isDeletingPlaylist) "删除中..." else "删除", color = Color(0xFFFF5252))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isDeletingPlaylist,
+                    onClick = { playlistPendingDelete = null }
+                ) {
+                    Text("取消", color = Color.LightGray)
+                }
+            }
+        )
+    }
+
     // 新建歌单对话框
     if (showCreatePlaylistDialog) {
         AlertDialog(
@@ -3047,10 +3232,10 @@ fun MainAppScreen(
             currentSong = currentSongDto,
             coverUrl = currentCoverUrl,
             isPlaying = isPlaying,
-            progress = progress,
-            durationMs = durationMs,
-            currentPosMs = currentPosMs,
-            seekEnabled = seekEnabled,
+            progressState = progressState,
+            durationMsState = durationMsState,
+            currentPosMsState = currentPosMsState,
+            seekEnabledState = seekEnabledState,
             playbackMode = playbackMode,
             lyrics = lyrics,
             queueItems = queueItems,
@@ -3075,7 +3260,7 @@ fun MainAppScreen(
         LyricsManagerSheet(
             song = lyricsManagerTarget,
             tokenManager = tokenManager,
-            knownDurationMs = durationMs,
+            knownDurationMs = durationMsState.value,
             onDismiss = { lyricsManagerSong = null },
             onSaved = { content -> onLyricsUpdated(lyricsManagerTarget.id, content) },
             onCoverUpdated = { coverUrl ->
@@ -3096,8 +3281,14 @@ fun MainAppScreen(
         currentPage = 1
         totalSongs = 0
         searchQuery = ""
+        offlineSearchQuery = ""
         confirmedQuery = ""
         isDebouncingSearch = false
+        libraryError = null
+        mvError = null
+        favoritesError = null
+        playlistsError = null
+        historyError = null
         offlineRefreshTrigger++
         loadFavoriteIds()
         val v = ++queryVersion
@@ -3156,8 +3347,10 @@ fun MainAppScreen(
                 currentPage = 1
                 totalSongs = 0
                 searchQuery = ""
+                offlineSearchQuery = ""
                 confirmedQuery = ""
                 isDebouncingSearch = false
+                libraryError = null
                 audioFilterExpanded = false
                 audioSelectedQuality = null
                 audioSelectedFormat = null
@@ -3171,6 +3364,7 @@ fun MainAppScreen(
                 mvSearchQuery = ""
                 confirmedMvQuery = ""
                 isDebouncingMvSearch = false
+                mvError = null
                 mvFilterExpanded = false
                 mvSelectedCategory = null
                 mvSelectedQuality = null
@@ -3183,8 +3377,12 @@ fun MainAppScreen(
                 offlineRefreshTrigger++
                 favoriteSongIds = emptySet()
                 favoriteList.clear()
+                favoritesError = null
                 playlists.clear()
+                playlistsError = null
+                playlistPendingDelete = null
                 historyList.clear()
+                historyError = null
                 activePlaylistId = null
                 songToAddToPlaylist = null
             },

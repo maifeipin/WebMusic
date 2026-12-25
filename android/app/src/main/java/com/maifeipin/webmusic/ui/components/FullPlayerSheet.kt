@@ -52,10 +52,10 @@ fun FullPlayerSheet(
     currentSong: MediaFileDto?,
     coverUrl: String? = null,
     isPlaying: Boolean,
-    progress: Float,
-    durationMs: Long,
-    currentPosMs: Long,
-    seekEnabled: Boolean = true,
+    progressState: State<Float>,
+    durationMsState: State<Long>,
+    currentPosMsState: State<Long>,
+    seekEnabledState: State<Boolean>,
     playbackMode: PlaybackMode,
     lyrics: List<LyricLine>,
     queueItems: List<PlaybackQueueItem> = emptyList(),
@@ -157,9 +157,9 @@ fun FullPlayerSheet(
                 contentAlignment = Alignment.Center
             ) {
                 if (showLyrics) {
-                    LyricsView(
+                    LyricsSyncContainer(
                         lyrics = lyrics,
-                        currentPositionMs = currentPosMs,
+                        currentPosMsState = currentPosMsState,
                         onSeekTo = onSeekTo,
                         onRequestLyrics = onManageLyrics
                     )
@@ -230,7 +230,7 @@ fun FullPlayerSheet(
                     title = currentSong.title ?: "未知曲目",
                     artist = currentSong.artist ?: "未知艺术家",
                     isPlaying = isPlaying,
-                    progress = progress,
+                    progressProvider = { progressState.value },
                     onPlayPauseClick = onPlayPauseClick,
                     onNextClick = onNextClick,
                     onExpand = { showLyrics = false }
@@ -314,48 +314,15 @@ fun FullPlayerSheet(
 
                 Spacer(modifier = Modifier.height(20.dp))
 
-                // 进度条与时间（拖动时仅更新预览时间，松手后再真正 Seek，避免在线流反复缓冲）
-                var isDraggingProgress by remember { mutableStateOf(false) }
-                var dragProgress by remember { mutableFloatStateOf(0f) }
-                LaunchedEffect(currentSong.id) {
-                    isDraggingProgress = false
-                }
-                val displayProgress = if (isDraggingProgress) dragProgress else progress
-                val displayPosMs = if (isDraggingProgress && durationMs > 0L) {
-                    (dragProgress * durationMs).toLong()
-                } else {
-                    currentPosMs
-                }
-
-                Slider(
-                    value = displayProgress.coerceIn(0f, 1f),
-                    onValueChange = { newProg ->
-                        isDraggingProgress = true
-                        dragProgress = newProg.coerceIn(0f, 1f)
-                    },
-                    onValueChangeFinished = {
-                        if (isDraggingProgress) {
-                            val target = (dragProgress * durationMs).toLong()
-                            isDraggingProgress = false
-                            onSeekTo(target)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = seekEnabled && durationMs > 0L,
-                    colors = SliderDefaults.colors(
-                        thumbColor = GreenPrimary,
-                        activeTrackColor = GreenPrimary,
-                        inactiveTrackColor = Color.DarkGray
-                    )
+                // 进度条与时间（局部读取进度状态，拖动时仅更新预览时间，松手后再真正 Seek）
+                PlayerSeekSection(
+                    songId = currentSong.id,
+                    progressState = progressState,
+                    durationMsState = durationMsState,
+                    currentPosMsState = currentPosMsState,
+                    seekEnabledState = seekEnabledState,
+                    onSeekTo = onSeekTo
                 )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(formatTime(displayPosMs), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-                    Text(formatTime(durationMs), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-                }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
@@ -667,18 +634,86 @@ private fun PlaybackQueueSheet(
  * 让出的空间全部给了歌词区。点条身或右侧向上箭头即可展开回完整播放器。
  */
 @Composable
+private fun LyricsSyncContainer(
+    lyrics: List<LyricLine>,
+    currentPosMsState: State<Long>,
+    onSeekTo: (Long) -> Unit,
+    onRequestLyrics: () -> Unit
+) {
+    LyricsView(
+        lyrics = lyrics,
+        currentPositionMs = currentPosMsState.value,
+        onSeekTo = onSeekTo,
+        onRequestLyrics = onRequestLyrics
+    )
+}
+
+@Composable
+private fun PlayerSeekSection(
+    songId: Int,
+    progressState: State<Float>,
+    durationMsState: State<Long>,
+    currentPosMsState: State<Long>,
+    seekEnabledState: State<Boolean>,
+    onSeekTo: (Long) -> Unit
+) {
+    var isDraggingProgress by remember { mutableStateOf(false) }
+    var dragProgress by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(songId) {
+        isDraggingProgress = false
+    }
+    val progress = progressState.value
+    val durationMs = durationMsState.value
+    val currentPosMs = currentPosMsState.value
+    val seekEnabled = seekEnabledState.value
+    val displayProgress = if (isDraggingProgress) dragProgress else progress
+    val displayPosMs = if (isDraggingProgress && durationMs > 0L) {
+        (dragProgress * durationMs).toLong()
+    } else {
+        currentPosMs
+    }
+
+    Slider(
+        value = if (displayProgress.isNaN()) 0f else displayProgress.coerceIn(0f, 1f),
+        onValueChange = { newProg ->
+            isDraggingProgress = true
+            dragProgress = newProg.coerceIn(0f, 1f)
+        },
+        onValueChangeFinished = {
+            if (isDraggingProgress) {
+                val target = (dragProgress * durationMs).toLong()
+                isDraggingProgress = false
+                onSeekTo(target)
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+        enabled = seekEnabled && durationMs > 0L,
+        colors = SliderDefaults.colors(
+            thumbColor = GreenPrimary,
+            activeTrackColor = GreenPrimary,
+            inactiveTrackColor = Color.DarkGray
+        )
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(formatTime(displayPosMs), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+        Text(formatTime(durationMs), style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+    }
+}
+
+@Composable
 private fun CompactPlayerBar(
     title: String,
     artist: String,
     isPlaying: Boolean,
-    progress: Float,
+    progressProvider: () -> Float,
     onPlayPauseClick: () -> Unit,
     onNextClick: () -> Unit,
     onExpand: () -> Unit
 ) {
-    // 进度异常值（NaN / 越界）会让 fillMaxWidth(fraction) 直接抛异常，这里先兜住
-    val safeProgress = if (progress.isNaN()) 0f else progress.coerceIn(0f, 1f)
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -686,19 +721,17 @@ private fun CompactPlayerBar(
             .background(Color(0xFF1A1A1A))
             .clickable { onExpand() }
     ) {
-        Box(
+        LinearProgressIndicator(
+            progress = {
+                val p = progressProvider()
+                if (p.isNaN()) 0f else p.coerceIn(0f, 1f)
+            },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(2.dp)
-                .background(Color.DarkGray)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(safeProgress)
-                    .height(2.dp)
-                    .background(GreenPrimary)
-            )
-        }
+                .height(2.dp),
+            color = GreenPrimary,
+            trackColor = Color.DarkGray
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()

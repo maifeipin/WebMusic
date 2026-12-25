@@ -1,5 +1,7 @@
 package com.maifeipin.webmusic.ui.components
 
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -56,12 +58,13 @@ fun PlaylistDetailView(
     fun loadDetail() {
         scope.launch {
             isLoading = true
+            statusText = ""
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
                 val res = withContext(Dispatchers.IO) { api.getPlaylist(playlistId) }
                 detail = res
             } catch (e: Exception) {
-                statusText = "加载歌单详情失败: ${e.message}"
+                statusText = "加载歌单详情失败：${e.message ?: "网络异常"}"
             } finally {
                 isLoading = false
             }
@@ -70,6 +73,10 @@ fun PlaylistDetailView(
 
     LaunchedEffect(playlistId) {
         loadDetail()
+    }
+
+    BackHandler(enabled = true) {
+        onBack()
     }
 
     val songs = remember(detail) {
@@ -116,15 +123,19 @@ fun PlaylistDetailView(
 
         HorizontalDivider(color = Color.DarkGray)
 
-        if (isLoading) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = GreenPrimary)
-            }
+        if (isLoading && detail == null) {
+            LoadingStateView()
+        } else if (statusText.isNotEmpty() && detail == null) {
+            ErrorRetryView(
+                message = statusText,
+                onRetry = { loadDetail() }
+            )
         } else if (songs.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("歌单内暂无歌曲，可在曲库中添加", color = Color.Gray, fontSize = 14.sp)
-            }
+            EmptyStateView(message = "歌单内暂无歌曲，可在曲库中添加")
         } else {
+            if (statusText.isNotEmpty()) {
+                InlineErrorBanner(message = statusText, onRetry = { loadDetail() })
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 24.dp)
@@ -221,7 +232,9 @@ fun PlaylistDetailView(
                                                 }
                                                 loadDetail()
                                             } catch (e: Exception) {
-                                                statusText = "移除失败: ${e.message}"
+                                                val msg = "移除失败：${e.message ?: "网络异常"}"
+                                                statusText = msg
+                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                             }
                                         }
                                     },
