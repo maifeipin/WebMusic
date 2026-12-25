@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - 'android/**'
+      - 'scripts/create_android_update_manifest.py'
       - '.github/workflows/android-build.yml'
   pull_request:
     paths:
       - 'android/**'
+      - 'scripts/create_android_update_manifest.py'
   workflow_dispatch:
 
 permissions:
@@ -108,6 +110,7 @@ jobs:
             exit 0
           fi
           APP_CODE=$((100000 + GITHUB_RUN_NUMBER))
+          echo "APP_CODE=$APP_CODE" >> "$GITHUB_ENV"
           KEYSTORE_PATH="$(mktemp -t webmusic-release-XXXXXX.jks)"
           trap 'rm -f "$KEYSTORE_PATH"' EXIT
           printf '%s' "$WEBMUSIC_RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
@@ -122,3 +125,14 @@ jobs:
           name: webmusic-release-apk
           path: android/app/build/outputs/apk/release/app-release.apk
           retention-days: 14
+
+      - name: Publish persistent release update
+        if: env.RELEASE_BUILT == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/release/app-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release
+          tag="android-release-$APP_CODE"
+          gh release create "$tag" "build_apk/webmusic-release-$APP_CODE.apk" --title "Android release $APP_CODE" --notes "Signed release build. Source: $GITHUB_SHA"
+          gh release view android-release-latest >/dev/null 2>&1 || gh release create android-release-latest --title "Android release update feed" --notes "Signed release channel"
+          gh release upload android-release-latest build_apk/update.json --clobber

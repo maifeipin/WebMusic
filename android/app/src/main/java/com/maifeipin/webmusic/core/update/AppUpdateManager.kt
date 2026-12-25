@@ -102,10 +102,15 @@ object AppUpdateManager {
         serverUrl: String,
         token: String?
     ): AppVersionDto = withContext(Dispatchers.IO) {
-        // Internal debug builds use the cloud release feed independently of backend deployment.
-        if (channel == "debug") {
+        // Cloud release feeds (debug & signed release) work independently of backend deployment.
+        val cloudFeedUrl = when (channel) {
+            "debug" -> "https://github.com/maifeipin/WebMusic/releases/download/android-debug-latest/update.json"
+            "release" -> "https://github.com/maifeipin/WebMusic/releases/download/android-release-latest/update.json"
+            else -> null
+        }
+        if (cloudFeedUrl != null) {
             try {
-                val feed = Request.Builder().url("https://github.com/maifeipin/WebMusic/releases/download/android-debug-latest/update.json")
+                val feed = Request.Builder().url(cloudFeedUrl)
                     .header("Cache-Control", "no-cache").build()
                 val info = withResponse(feed) { result ->
                     if (!result.isSuccessful) throw IOException("更新源尚未发布：HTTP ${result.code}")
@@ -131,8 +136,8 @@ object AppUpdateManager {
 
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                if (channel == "debug" && response.code == 404) {
-                    val feed = Request.Builder().url("https://github.com/maifeipin/WebMusic/releases/download/android-debug-latest/update.json").build()
+                if (cloudFeedUrl != null && response.code == 404) {
+                    val feed = Request.Builder().url(cloudFeedUrl).build()
                     return@withContext client.newCall(feed).execute().use { result ->
                         if (!result.isSuccessful) throw IOException("更新源尚未发布：HTTP ${result.code}")
                         gson.fromJson(result.body?.string() ?: throw IOException("更新清单为空"), AppVersionDto::class.java)
