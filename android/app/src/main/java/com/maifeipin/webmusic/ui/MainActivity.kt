@@ -3788,19 +3788,19 @@ fun LoginSettingDialog(
                                                 "内网直连仅允许 HTTPS 或 Tailscale (100.64.0.0/10) 地址",
                                                 Toast.LENGTH_LONG
                                             ).show()
-                                            return@Switch
+                                        } else {
+                                            intranetUrl = normalized
+                                            if (PkceHelper.isTrustedIntranetUrl(normalized)) {
+                                                tokenManager.intranetUrl = normalized
+                                            }
+                                            useIntranet = checked
+                                            tokenManager.useIntranet = checked
+                                            Toast.makeText(
+                                                context,
+                                                if (checked) "已切换 Tailscale 直连: $normalized（当前播放列表需重新点播生效）" else "已切回公网 HTTPS 地址（当前播放列表需重新点播生效）",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
                                         }
-                                        intranetUrl = normalized
-                                        if (PkceHelper.isTrustedIntranetUrl(normalized)) {
-                                            tokenManager.intranetUrl = normalized
-                                        }
-                                        useIntranet = checked
-                                        tokenManager.useIntranet = checked
-                                        Toast.makeText(
-                                            context,
-                                            if (checked) "已切换 Tailscale 直连: $normalized（当前播放列表需重新点播生效）" else "已切回公网 HTTPS 地址（当前播放列表需重新点播生效）",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
                                     },
                                     colors = SwitchDefaults.colors(
                                         checkedThumbColor = Color.Black,
