@@ -80,7 +80,7 @@ class TokenManager(context: Context) {
     /**
      * 当前实际发起网络请求的基地址：
      * - 若关闭内网模式，使用公网 HTTPS serverUrl；
-     * - 若内网地址为 HTTPS（如 Tailscale MagicDNS https://*.ts.net），直接使用；
+     * - 若内网地址为 HTTPS（如 Tailscale MagicDNS，形如 `https://<host>.ts.net`），直接使用；
      * - 若内网地址为 HTTP CGNAT，必须实时验证 Android 活跃 VPN 接口拥有 100.64.0.0/10 地址及覆盖路由；
      *   无法验证（例如处于运营商 CGNAT 且未开启 Tailscale VPN）时自动回退至公网 HTTPS。
      */
