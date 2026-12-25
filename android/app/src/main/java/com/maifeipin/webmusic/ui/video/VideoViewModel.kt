@@ -412,37 +412,39 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleDirectoryRecursive(recursive: Boolean) {
         val cur = directoryState ?: return
         if (cur.recursive == recursive) return
-        val next = cur.copy(
-            recursive = recursive,
-            highlightMediaId = null,
-            isLoading = true,
-            error = null
-        )
-        directoryState = next
-        fetchDirectoryContent(next, targetPage = 1, locateMediaId = null, loadFullPlaylist = true)
+        directorySearchDebounceJob?.cancel()
+        val tm = tokenManager
+        if (tm == null || tm.token.isNullOrBlank()) {
+            directoryState = cur.copy(recursive = recursive, fullPlaylist = emptyList(), isLoading = false, error = "尚未登录")
+            return
+        }
+        directoryCoordinator.toggleRecursive(recursive)
     }
 
     fun toggleDirectorySortOrder() {
         val cur = directoryState ?: return
-        val next = cur.copy(
-            sortDescending = !cur.sortDescending,
-            highlightMediaId = null,
-            isLoading = true,
-            error = null
-        )
-        directoryState = next
-        // 倒序切换时同步重新拉取/命中缓存对应方向的完整选集，确保列表顺序、选集抽屉与下一集完全一致
-        fetchDirectoryContent(next, targetPage = 1, locateMediaId = null, loadFullPlaylist = true)
+        directorySearchDebounceJob?.cancel()
+        val tm = tokenManager
+        if (tm == null || tm.token.isNullOrBlank()) {
+            directoryState = cur.copy(sortDescending = !cur.sortDescending, fullPlaylist = emptyList(), isLoading = false, error = "尚未登录")
+            return
+        }
+        directoryCoordinator.toggleSortOrder()
     }
 
     fun setDirectorySearchActive(active: Boolean) {
         val cur = directoryState ?: return
-        if (!active && cur.inDirectorySearch.isNotEmpty()) {
-            val next = cur.copy(searchActive = false, inDirectorySearch = "", isLoading = true, error = null)
-            directoryState = next
-            fetchDirectoryContent(next, targetPage = 1, locateMediaId = null, loadFullPlaylist = false)
+        if (!active) {
+            val hadPendingDebounce = directorySearchDebounceJob?.isActive == true
+            directorySearchDebounceJob?.cancel()
+            val tm = tokenManager
+            if (tm == null || tm.token.isNullOrBlank()) {
+                directoryState = cur.copy(searchActive = false, inDirectorySearch = "")
+                return
+            }
+            directoryCoordinator.exitSearch(hadPendingSearchDebounce = hadPendingDebounce)
         } else {
-            directoryState = cur.copy(searchActive = active)
+            directoryState = cur.copy(searchActive = true)
         }
     }
 
@@ -455,12 +457,12 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             delay(350)
             val latest = directoryState ?: return@launch
             if (latest.ref.stableKey == cur.ref.stableKey && latest.inDirectorySearch == query) {
-                fetchDirectoryContent(
-                    latest.copy(isLoading = true, error = null),
-                    targetPage = 1,
-                    locateMediaId = null,
-                    loadFullPlaylist = false
-                )
+                val tm = tokenManager
+                if (tm == null || tm.token.isNullOrBlank()) {
+                    directoryState = latest.copy(isLoading = false, error = "尚未登录")
+                    return@launch
+                }
+                directoryCoordinator.applySearchQuery(query)
             }
         }
     }

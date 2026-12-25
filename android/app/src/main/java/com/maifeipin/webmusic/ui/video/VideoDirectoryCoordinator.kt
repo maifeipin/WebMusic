@@ -184,6 +184,9 @@ class VideoDirectoryCoordinator(
     private var nextUpResolveJob: Job? = null
 
     private var lastResolvedCompletedSignature: String? = null
+    private var lastResolvedCompletedAtMs: Long = 0L
+    private var inFlightNextUpSignature: String? = null
+    private var nextUpRequestSeq: Long = 0L
     private val playlistCache = object : LinkedHashMap<PlaylistCacheKey, CachedDirectoryPlaylist>(
         maxPlaylistCacheEntries, 0.75f, true
     ) {
@@ -194,6 +197,7 @@ class VideoDirectoryCoordinator(
 
     fun cancelAll() {
         directoryQueryVersion++
+        nextUpRequestSeq++
         directoryFetchJob?.cancel()
         directoryPrevPageJob?.cancel()
         directoryNextPageJob?.cancel()
@@ -204,6 +208,7 @@ class VideoDirectoryCoordinator(
         directoryNextPageJob = null
         directoryPlaylistJob = null
         nextUpResolveJob = null
+        inFlightNextUpSignature = null
     }
 
     fun clearCaches() {
@@ -211,6 +216,7 @@ class VideoDirectoryCoordinator(
             playlistCache.clear()
         }
         lastResolvedCompletedSignature = null
+        lastResolvedCompletedAtMs = 0L
     }
 
     fun cancelDirectoryQueries() {
@@ -252,8 +258,9 @@ class VideoDirectoryCoordinator(
 
     /**
      * 仅为已完成观看（COMPLETED）的继续观看卡片推导动态下一集。
-     * - 仅在完播指纹发生变化或显式 force=true 时发起请求；
-     * - 相同目录播放列表直接复用内存缓存，避免周期性断点保存引发重复拉流。
+     * - 仅在「完播指纹有效期内且上次解析全部成功」时跳过请求；超过 playlistCacheTtlMs 后自动重新拉取以感知 NAS 新增剧集；
+     * - 若上次解析存在网络失败，绝不固化指纹，网络恢复后下次调用立即重试；
+     * - 相同目录播放列表复用 TTL 内存缓存，避免周期性断点保存引发重复拉流。
      */
     fun resolveContinueWatchingNextUpIfNeeded(
         cards: List<VideoWatchRecord>,
@@ -263,8 +270,11 @@ class VideoDirectoryCoordinator(
         if (!isAuthenticated) return
         val completedCards = cards.filter { it.status == PersistedWatchStatus.COMPLETED }.take(6)
         if (completedCards.isEmpty()) {
-            lastResolvedCompletedSignature = ""
+            nextUpRequestSeq++
             nextUpResolveJob?.cancel()
+            inFlightNextUpSignature = null
+            lastResolvedCompletedSignature = ""
+            lastResolvedCompletedAtMs = clock()
             writeContinueWatchingNextUp(emptyMap())
             return
         }
@@ -273,36 +283,141 @@ class VideoDirectoryCoordinator(
             val ctx = rec.toPlaybackContext()
             "${rec.mediaId}:${ctx.sourceId}:${ctx.normalizedDirectoryPath}:${ctx.recursive}:${ctx.effectiveSortBy()}:${ctx.effectiveSortDirection()}"
         }
-        if (!force && signature == lastResolvedCompletedSignature) {
+        val now = clock()
+        val isFreshResolved = signature == lastResolvedCompletedSignature &&
+            (now - lastResolvedCompletedAtMs) <= playlistCacheTtlMs
+        val isSameInFlight = signature == inFlightNextUpSignature &&
+            nextUpResolveJob?.isActive == true
+        if (!force && (isFreshResolved || isSameInFlight)) {
             return
         }
 
-        lastResolvedCompletedSignature = signature
+        val reqSeq = ++nextUpRequestSeq
+        inFlightNextUpSignature = signature
         nextUpResolveJob?.cancel()
         nextUpResolveJob = scope.launch {
-            val resolved = LinkedHashMap<Int, MediaFileDto>()
-            for (rec in completedCards) {
-                val ctx = rec.toPlaybackContext()
-                if (!ctx.canFetchServerDirectoryPlaylist) continue
-                val key = PlaylistCacheKey(
-                    sourceId = ctx.sourceId,
-                    normalizedPath = ctx.normalizedDirectoryPath.orEmpty(),
-                    recursive = ctx.recursive,
-                    sortBy = ctx.effectiveSortBy(),
-                    sortDirection = ctx.effectiveSortDirection()
-                )
-                runCatching {
-                    val items = getOrFetchPlaylist(key, forceRefresh = force)
-                    val idx = items.indexOfFirst { it.id == rec.mediaId }
-                    if (idx >= 0 && idx + 1 < items.size) {
-                        resolved[rec.mediaId] = items[idx + 1]
+            try {
+                val resolved = LinkedHashMap<Int, MediaFileDto>()
+                var allSucceeded = true
+                for (rec in completedCards) {
+                    val ctx = rec.toPlaybackContext()
+                    if (!ctx.canFetchServerDirectoryPlaylist) continue
+                    val key = PlaylistCacheKey(
+                        sourceId = ctx.sourceId,
+                        normalizedPath = ctx.normalizedDirectoryPath.orEmpty(),
+                        recursive = ctx.recursive,
+                        sortBy = ctx.effectiveSortBy(),
+                        sortDirection = ctx.effectiveSortDirection()
+                    )
+                    try {
+                        val items = getOrFetchPlaylist(key, forceRefresh = force)
+                        val idx = items.indexOfFirst { it.id == rec.mediaId }
+                        if (idx >= 0 && idx + 1 < items.size) {
+                            resolved[rec.mediaId] = items[idx + 1]
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        allSucceeded = false
                     }
                 }
-            }
-            if (isActive && lastResolvedCompletedSignature == signature) {
-                writeContinueWatchingNextUp(resolved)
+                if (isActive && reqSeq == nextUpRequestSeq) {
+                    if (allSucceeded) {
+                        lastResolvedCompletedSignature = signature
+                        lastResolvedCompletedAtMs = clock()
+                        writeContinueWatchingNextUp(resolved)
+                    } else {
+                        // 任一卡片拉取失败时不固化指纹，确保网络恢复后下次触发立即重试
+                        if (lastResolvedCompletedSignature == signature) {
+                            lastResolvedCompletedSignature = null
+                            lastResolvedCompletedAtMs = 0L
+                        }
+                        if (resolved.isNotEmpty()) {
+                            writeContinueWatchingNextUp(resolved)
+                        }
+                    }
+                }
+            } finally {
+                if (reqSeq == nextUpRequestSeq) {
+                    inFlightNextUpSignature = null
+                }
             }
         }
+    }
+
+    /**
+     * 切换目录递归开关：立即清除旧 fullPlaylist（防止搜索期间残留过期选集）并按新范围重新加载。
+     */
+    fun toggleRecursive(recursive: Boolean) {
+        val cur = readDirectoryState() ?: return
+        if (cur.recursive == recursive) return
+        val next = cur.copy(
+            recursive = recursive,
+            fullPlaylist = emptyList(),
+            highlightMediaId = null,
+            isLoading = true,
+            error = null
+        )
+        writeDirectoryState(next)
+        fetchDirectoryContent(next, targetPage = 1, locateMediaId = null, loadFullPlaylist = true)
+    }
+
+    /**
+     * 切换目录正/倒序：立即清除旧 fullPlaylist（防止搜索期间切换排序后残留反向旧选集）并按新顺序加载。
+     */
+    fun toggleSortOrder() {
+        val cur = readDirectoryState() ?: return
+        val next = cur.copy(
+            sortDescending = !cur.sortDescending,
+            fullPlaylist = emptyList(),
+            highlightMediaId = null,
+            isLoading = true,
+            error = null
+        )
+        writeDirectoryState(next)
+        fetchDirectoryContent(next, targetPage = 1, locateMediaId = null, loadFullPlaylist = true)
+    }
+
+    /**
+     * 退出目录内搜索：若之前处于搜索态、存在待执行防抖查询、或搜索期间清空了 fullPlaylist，
+     * 立即按最新 recursive / sortDescending 条件重载列表并恢复完整选集（命中未变化缓存时零额外请求）。
+     */
+    fun exitSearch(hadPendingSearchDebounce: Boolean = false) {
+        val cur = readDirectoryState() ?: return
+        val shouldReload = cur.inDirectorySearch.isNotEmpty() ||
+            hadPendingSearchDebounce ||
+            (cur.totalVideos > 0 && cur.fullPlaylist.isEmpty())
+        if (shouldReload) {
+            val next = cur.copy(
+                searchActive = false,
+                inDirectorySearch = "",
+                isLoading = true,
+                error = null
+            )
+            writeDirectoryState(next)
+            fetchDirectoryContent(next, targetPage = 1, locateMediaId = null, loadFullPlaylist = true)
+        } else {
+            writeDirectoryState(cur.copy(searchActive = false))
+        }
+    }
+
+    /**
+     * 执行目录内搜索查询；当搜索词清空时按最新 recursive / sortDescending 恢复完整选集。
+     */
+    fun applySearchQuery(query: String) {
+        val cur = readDirectoryState() ?: return
+        val next = cur.copy(
+            inDirectorySearch = query,
+            isLoading = true,
+            error = null
+        )
+        writeDirectoryState(next)
+        fetchDirectoryContent(
+            state = next,
+            targetPage = 1,
+            locateMediaId = null,
+            loadFullPlaylist = query.trim().isEmpty()
+        )
     }
 
     fun fetchDirectoryContent(

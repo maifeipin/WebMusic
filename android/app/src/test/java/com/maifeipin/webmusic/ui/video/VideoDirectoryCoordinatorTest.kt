@@ -4,6 +4,7 @@ import com.maifeipin.webmusic.core.network.DirectoryNodeDto
 import com.maifeipin.webmusic.core.network.DirectoryPlaylistResponse
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.PagedResult
+import com.maifeipin.webmusic.core.player.DirectoryResumeAction
 import com.maifeipin.webmusic.core.player.KeyValueStore
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoPlaybackSource
@@ -528,6 +529,186 @@ class VideoDirectoryCoordinatorTest {
             coordinator.resolveContinueWatchingNextUpIfNeeded(cards, isAuthenticated = true, force = true)
             assertEquals("desc", fake.playlistCallLog.last().sortDirection)
             assertEquals(4, resolvedNextUp[5]?.id)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `next-up recovers after initial network failure and refreshes after TTL expires when NAS adds new episode`() = runBlocking {
+        var now = 10_000L
+        val store = CoordinatorTestKeyValueStore()
+        val repo = VideoWatchRepository(store) { now }
+        val server = "https://music.example.com"
+
+        val ep1 = video(1, "第01集", "超级飞侠/第十季", sourceId = 1)
+        val ep2 = video(2, "第02集", "超级飞侠/第十季", sourceId = 1)
+        val ep3 = video(3, "第03集", "超级飞侠/第十季", sourceId = 1)
+        val ctx = VideoPlaybackContext.forDirectory(DirectoryRef(1, "超级飞侠/第十季", "第十季"), recursive = false)
+        repo.markCompleted(server, "alice", ep2, ctx, durationMs = 720_000L)
+        val cards = repo.getContinueWatchingCards(server, "alice")
+
+        var networkDown = true
+        var serverEpisodes = listOf(ep1, ep2)
+        var resolvedNextUp: Map<Int, MediaFileDto> = emptyMap()
+
+        val fake = FakeVideoDirectoryDataSource().apply {
+            onGetDirectoryPlaylist = { srcId, path, rec, sortBy, _ ->
+                if (networkDown) throw IOException("network unreachable")
+                DirectoryPlaylistResponse(
+                    total = serverEpisodes.size,
+                    sourceId = srcId,
+                    path = path,
+                    recursive = rec,
+                    sortBy = sortBy,
+                    items = serverEpisodes
+                )
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val coordinator = VideoDirectoryCoordinator(
+                scope = scope,
+                dataSource = fake,
+                ioDispatcher = Dispatchers.Unconfined,
+                clock = { now },
+                playlistCacheTtlMs = 60_000L,
+                readDirectoryState = { null },
+                writeDirectoryState = {},
+                writeContinueWatchingNextUp = { resolvedNextUp = it }
+            )
+
+            // 1. 首次请求断网失败：绝不能固化指纹，后续恢复后应可立即重新拉取
+            coordinator.resolveContinueWatchingNextUpIfNeeded(cards, isAuthenticated = true, force = false)
+            assertEquals(1, fake.getDirectoryPlaylistCalls.get())
+            assertTrue(resolvedNextUp.isEmpty())
+
+            // 2. 网络恢复（未传 force 且未超过 TTL）：立即重试成功（当前服务器只有 1..2 集，故暂无下一集）
+            networkDown = false
+            now += 5_000L
+            coordinator.resolveContinueWatchingNextUpIfNeeded(cards, isAuthenticated = true, force = false)
+            assertEquals(2, fake.getDirectoryPlaylistCalls.get())
+            assertTrue(resolvedNextUp.isEmpty())
+
+            // 3. 此时 NAS 新增了第 03 集：在 60s TTL 内保持节流不重复请求
+            serverEpisodes = listOf(ep1, ep2, ep3)
+            now += 30_000L
+            coordinator.resolveContinueWatchingNextUpIfNeeded(cards, isAuthenticated = true, force = false)
+            assertEquals(2, fake.getDirectoryPlaylistCalls.get())
+            assertTrue(resolvedNextUp.isEmpty())
+
+            // 4. 超过 60s TTL 后再次进入首页（未传 force）：自动过期刷新，及时识别 NAS 新增的第 03 集
+            now += 31_000L
+            coordinator.resolveContinueWatchingNextUpIfNeeded(cards, isAuthenticated = true, force = false)
+            assertEquals(3, fake.getDirectoryPlaylistCalls.get())
+            assertEquals(3, resolvedNextUp[2]?.id)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `toggling sort or recursive during directory search purges stale fullPlaylist and rebuilds on exit`() = runBlocking {
+        var now = 20_000L
+        val store = CoordinatorTestKeyValueStore()
+        val repo = VideoWatchRepository(store) { now += 1_000L; now }
+        val server = "https://music.example.com"
+
+        val dirRef = DirectoryRef(sourceId = 1, path = "超级飞侠", displayName = "超级飞侠")
+        val directAsc = (1..5).map { video(it, "第0${it}集", "超级飞侠", sourceId = 1) }
+        val directDesc = directAsc.reversed() // [5, 4, 3, 2, 1]
+        val recursiveAsc = listOf(
+            video(101, "第一季第01集", "超级飞侠/第一季", sourceId = 1),
+            video(102, "第二季第01集", "超级飞侠/第二季", sourceId = 1)
+        )
+        val recursiveDesc = recursiveAsc.reversed()
+
+        var currentState: DirectoryViewState? = DirectoryViewState(ref = dirRef)
+        val fake = FakeVideoDirectoryDataSource().apply {
+            onGetDirectory = { _, _, _, _ -> emptyList() }
+            onGetMediaFiles = { page, pageSize, search, _, _, rec, _, sortDir, _ ->
+                val base = when {
+                    rec == true && sortDir == "desc" -> recursiveDesc
+                    rec == true -> recursiveAsc
+                    sortDir == "desc" -> directDesc
+                    else -> directAsc
+                }
+                val filtered = if (!search.isNullOrBlank()) {
+                    base.filter { (it.title ?: "").contains(search) }
+                } else {
+                    base
+                }
+                PagedResult(total = filtered.size, page = page, pageSize = pageSize, files = filtered)
+            }
+            onGetDirectoryPlaylist = { srcId, path, rec, sortBy, sortDir ->
+                val base = when {
+                    rec && sortDir == "desc" -> recursiveDesc
+                    rec -> recursiveAsc
+                    sortDir == "desc" -> directDesc
+                    else -> directAsc
+                }
+                DirectoryPlaylistResponse(
+                    total = base.size,
+                    sourceId = srcId,
+                    path = path,
+                    recursive = rec,
+                    sortBy = sortBy,
+                    items = base
+                )
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val coordinator = VideoDirectoryCoordinator(
+                scope = scope,
+                dataSource = fake,
+                ioDispatcher = Dispatchers.Unconfined,
+                clock = { now },
+                readDirectoryState = { currentState },
+                writeDirectoryState = { currentState = it },
+                writeContinueWatchingNextUp = {}
+            )
+
+            // 1. 升序进入目录：列表与 fullPlaylist 均为 [1, 2, 3, 4, 5]
+            coordinator.fetchDirectoryContent(currentState!!, targetPage = 1, locateMediaId = null, loadFullPlaylist = true)
+            assertEquals(listOf(1, 2, 3, 4, 5), currentState!!.videos.map { it.id })
+            assertEquals(listOf(1, 2, 3, 4, 5), currentState!!.fullPlaylist.map { it.id })
+
+            // 2. 开启目录内搜索，随后在搜索期间切换为倒序：必须立即清除旧升序 fullPlaylist
+            currentState = currentState!!.copy(searchActive = true)
+            coordinator.applySearchQuery("01")
+            coordinator.toggleSortOrder()
+            assertTrue(currentState!!.sortDescending)
+            assertTrue("搜索期间切换排序后不得残留旧升序 fullPlaylist", currentState!!.fullPlaylist.isEmpty())
+
+            // 3. 退出搜索：列表与 fullPlaylist 均必须重建为倒序 [5, 4, 3, 2, 1]，且续播按钮推导下一集保持倒序
+            coordinator.exitSearch()
+            assertFalse(currentState!!.searchActive)
+            assertEquals("", currentState!!.inDirectorySearch)
+            assertEquals(listOf(5, 4, 3, 2, 1), currentState!!.videos.map { it.id })
+            assertEquals(listOf(5, 4, 3, 2, 1), currentState!!.fullPlaylist.map { it.id })
+
+            val descCtx = VideoPlaybackContext.forDirectory(dirRef, recursive = false, sortDescending = true)
+            repo.markCompleted(server, "alice", directDesc.first(), descCtx, durationMs = 720_000L)
+            val resumeAction = VideoWatchRepository.resolveDirectoryAction(
+                currentState!!.fullPlaylist,
+                repo.getRecordsMap(server, "alice")
+            )
+            assertTrue(resumeAction is DirectoryResumeAction.ContinueNextUp)
+            assertEquals(4, (resumeAction as DirectoryResumeAction.ContinueNextUp).nextEpisode.id)
+
+            // 4. 再次进入搜索并在搜索期间开启递归，随后通过清空搜索词退出搜索：必须重建为递归倒序 fullPlaylist
+            currentState = currentState!!.copy(searchActive = true)
+            coordinator.applySearchQuery("01")
+            coordinator.toggleRecursive(true)
+            assertTrue(currentState!!.recursive)
+            assertTrue("搜索期间切换递归后不得残留旧直属 fullPlaylist", currentState!!.fullPlaylist.isEmpty())
+
+            coordinator.applySearchQuery("")
+            assertEquals(listOf(102, 101), currentState!!.videos.map { it.id })
+            assertEquals(listOf(102, 101), currentState!!.fullPlaylist.map { it.id })
         } finally {
             scope.cancel()
         }
