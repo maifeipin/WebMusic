@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Services;
 using WebMusic.Backend.Services.StorageRead;
@@ -23,6 +24,7 @@ public class MediaController : ControllerBase
     private readonly IMediaReplicaSelectorService _replicaSelector;
     private readonly IStorageReadRouter? _readRouter;
     private readonly IStreamTicketService? _streamTicketService;
+    private readonly DirectoryEpisodeOrderCache _episodeOrderCache;
 
     public MediaController(
         AppDbContext context,
@@ -32,7 +34,8 @@ public class MediaController : ControllerBase
         IShareAccessService shareAccess,
         IMediaReplicaSelectorService? replicaSelector = null,
         IStorageReadRouter? readRouter = null,
-        IStreamTicketService? streamTicketService = null)
+        IStreamTicketService? streamTicketService = null,
+        DirectoryEpisodeOrderCache? episodeOrderCache = null)
     {
         _context = context;
         _smbService = smbService;
@@ -42,6 +45,7 @@ public class MediaController : ControllerBase
         _replicaSelector = replicaSelector ?? new MediaReplicaSelectorService(context);
         _readRouter = readRouter;
         _streamTicketService = streamTicketService;
+        _episodeOrderCache = episodeOrderCache ?? new DirectoryEpisodeOrderCache(new MemoryCache(new MemoryCacheOptions()));
     }
 
     private (Stream? Stream, string Backend) OpenMediaStream(ScanSource source, MediaFile media)
@@ -88,6 +92,7 @@ public class MediaController : ControllerBase
             return NotFound();
         }
 
+        _episodeOrderCache.InvalidateAll();
         return Ok(new { id, deleted = true, permanent });
     }
 
@@ -99,6 +104,7 @@ public class MediaController : ControllerBase
         var success = await _dataService.RestoreMediaAsync(id);
         if (!success) return NotFound();
 
+        _episodeOrderCache.InvalidateAll();
         return Ok(new { id, restored = true });
     }
 
@@ -109,7 +115,195 @@ public class MediaController : ControllerBase
         if (ids == null || ids.Count == 0) return BadRequest("No IDs provided");
 
         var count = await _dataService.BatchRestoreMediaAsync(ids);
+        _episodeOrderCache.InvalidateAll();
         return Ok(new { restoredCount = count });
+    }
+
+    private static bool TryParseMediaTypeValue(string? raw, out string? normalized, out string? error)
+    {
+        normalized = null;
+        error = null;
+        if (string.IsNullOrWhiteSpace(raw)) return true;
+
+        var trimmed = raw.Trim().ToLowerInvariant();
+        if (trimmed == "video" || trimmed == "mv")
+        {
+            normalized = "video";
+            return true;
+        }
+        if (trimmed == "audio")
+        {
+            normalized = "audio";
+            return true;
+        }
+        if (trimmed == "all")
+        {
+            normalized = "all";
+            return true;
+        }
+
+        error = $"Invalid mediaType '{raw}'. Supported values are 'audio', 'video', 'mv', or 'all'.";
+        return false;
+    }
+
+    private static IQueryable<MediaFile> ApplyMediaTypeFilter(IQueryable<MediaFile> query, string targetMediaType)
+    {
+        if (targetMediaType == "video" || targetMediaType == "mv")
+        {
+            return query.Where(m =>
+                m.FilePath.ToLower().EndsWith(".mp4") ||
+                m.FilePath.ToLower().EndsWith(".mkv") ||
+                m.FilePath.ToLower().EndsWith(".webm") ||
+                m.FilePath.ToLower().EndsWith(".avi") ||
+                m.FilePath.ToLower().EndsWith(".mov") ||
+                m.FilePath.ToLower().EndsWith(".flv") ||
+                m.FilePath.ToLower().EndsWith(".ts") ||
+                m.FilePath.ToLower().EndsWith(".m4v"));
+        }
+        if (targetMediaType == "audio")
+        {
+            return query.Where(m =>
+                m.FilePath.ToLower().EndsWith(".mp3") ||
+                m.FilePath.ToLower().EndsWith(".flac") ||
+                m.FilePath.ToLower().EndsWith(".m4a") ||
+                m.FilePath.ToLower().EndsWith(".wav") ||
+                m.FilePath.ToLower().EndsWith(".ogg") ||
+                m.FilePath.ToLower().EndsWith(".opus"));
+        }
+        return query;
+    }
+
+    private async Task<(List<ScanSource> AllowedSources, List<int> AllowedSourceIds)> GetAccessibleSourcesAsync()
+    {
+        var userId = GetUserId();
+        var isAdmin = User.IsInRole("Admin");
+        var sources = await _context.ScanSources
+            .Where(s => s.UserId == null || s.UserId == userId || isAdmin)
+            .ToListAsync();
+        return (sources, sources.Select(s => s.Id).ToList());
+    }
+
+    private async Task<(IQueryable<MediaFile> Query, IActionResult? ErrorResult, bool IsEmpty, PathResolver.ResolveResult? Resolution)>
+        ApplyDirectoryFilterAsync(
+            IQueryable<MediaFile> query,
+            int? sourceId,
+            string? path,
+            bool recursive,
+            List<ScanSource> allowedSources,
+            List<int> allowedSourceIds)
+    {
+        var hasPath = !string.IsNullOrWhiteSpace(path);
+        if (!sourceId.HasValue && !hasPath)
+        {
+            return (query, null, false, null);
+        }
+
+        if (PathResolver.HasPathTraversal(path))
+        {
+            return (query, BadRequest("Invalid path."), true, null);
+        }
+
+        if (sourceId.HasValue && !allowedSourceIds.Contains(sourceId.Value))
+        {
+            // Distinguish unauthorized access to an existing private source (403)
+            // from a non-existent source ID (empty result, never fall back to full library).
+            var exists = await _context.ScanSources.AnyAsync(s => s.Id == sourceId.Value);
+            if (exists)
+            {
+                return (query, Forbid(), true, null);
+            }
+            return (query, null, true, null);
+        }
+
+        var resolved = _pathResolver.ResolveSourcePath(sourceId, path, allowedSources);
+        if (resolved.IsInvalid)
+        {
+            return (query, null, true, resolved);
+        }
+
+        if (resolved.MatchedSource != null)
+        {
+            var matchedSourceId = resolved.MatchedSource.Id;
+            query = query.Where(m => m.ScanSourceId == matchedSourceId);
+        }
+        else if (sourceId.HasValue)
+        {
+            return (query, null, true, resolved);
+        }
+
+        var dbPath = resolved.DbPath;
+        if (string.IsNullOrEmpty(dbPath))
+        {
+            // Empty dbPath is only valid when scoped to a matched source root.
+            if (resolved.MatchedSource == null)
+            {
+                return (query, null, true, resolved);
+            }
+
+            if (!recursive)
+            {
+                query = query.Where(m => m.ParentPath == "" || m.ParentPath == "/" || m.ParentPath == "\\");
+            }
+            return (query, null, false, resolved);
+        }
+
+        var dbPathLower = dbPath.ToLowerInvariant();
+        var slashDbPathLower = "/" + dbPathLower;
+        var prefixLower = dbPathLower + "/";
+        var slashPrefixLower = slashDbPathLower + "/";
+
+        if (recursive)
+        {
+            query = query.Where(m =>
+                m.ParentPath.Replace("\\", "/").ToLower() == dbPathLower ||
+                m.ParentPath.Replace("\\", "/").ToLower() == slashDbPathLower ||
+                m.ParentPath.Replace("\\", "/").ToLower().StartsWith(prefixLower) ||
+                m.ParentPath.Replace("\\", "/").ToLower().StartsWith(slashPrefixLower));
+        }
+        else
+        {
+            query = query.Where(m =>
+                m.ParentPath.Replace("\\", "/").ToLower() == dbPathLower ||
+                m.ParentPath.Replace("\\", "/").ToLower() == slashDbPathLower);
+        }
+
+        return (query, null, false, resolved);
+    }
+
+    private async Task<IReadOnlyList<int>> GetNaturallyOrderedIdsAsync(
+        IQueryable<MediaFile> filteredQuery,
+        string scopeKey,
+        int total,
+        bool sortByPathThenEpisode,
+        bool descending)
+    {
+        if (total == 0) return Array.Empty<int>();
+        var maxId = await filteredQuery.MaxAsync(m => m.Id);
+
+        return await _episodeOrderCache.GetOrComputeAsync(
+            scopeKey,
+            total,
+            maxId,
+            async () =>
+            {
+                var rows = await filteredQuery
+                    .Select(m => new VideoEpisodeNaturalComparer.SortableVideoRecord(
+                        m.Id,
+                        m.FilePath,
+                        m.ParentPath,
+                        m.Title))
+                    .ToListAsync();
+
+                rows.Sort((a, b) =>
+                {
+                    var cmp = sortByPathThenEpisode
+                        ? VideoEpisodeNaturalComparer.ComparePathThenEpisodes(a, b)
+                        : VideoEpisodeNaturalComparer.CompareEpisodes(a, b);
+                    return descending ? -cmp : cmp;
+                });
+
+                return rows.Select(r => r.Id).ToList();
+            });
     }
 
     [HttpGet]
@@ -120,21 +314,22 @@ public class MediaController : ControllerBase
         [FromQuery] string? filterBy = null,
         [FromQuery] string? filterValue = null,
         [FromQuery] string? mediaType = null,
+        [FromQuery] int? sourceId = null,
         [FromQuery] string? path = null,
         [FromQuery] bool recursive = false,
         [FromQuery] List<string>? criteria = null,
         [FromQuery] string? sortBy = null,
         [FromQuery] string? sortDirection = null,
+        [FromQuery] int? locateMediaId = null,
         [FromQuery] bool includeDeleted = false,
         [FromQuery] bool onlyDeleted = false)
     {
+        page = Math.Max(1, page);
+        pageSize = Math.Max(1, pageSize);
         var userId = GetUserId();
 
-        // Robust Filtering: Get Allowed Source IDs first
-        var allowedSourceIds = await _context.ScanSources
-            .Where(s => s.UserId == null || s.UserId == userId)
-            .Select(s => s.Id)
-            .ToListAsync();
+        // Robust Filtering: Get Allowed Sources first
+        var (allowedSources, allowedSourceIds) = await GetAccessibleSourcesAsync();
 
         var query = _context.MediaFiles
             .Where(m => allowedSourceIds.Contains(m.ScanSourceId))
@@ -145,26 +340,9 @@ public class MediaController : ControllerBase
         // Callers can explicitly pass mediaType=video (or criteria type:is:video) for MV,
         // or mediaType=all (or criteria type:is:all) for all media.
         // Invalid mediaType values, malformed criteria, or conflicting media criteria will return 400 BadRequest.
-        string? resolvedFromParam = null;
-        if (!string.IsNullOrWhiteSpace(mediaType))
+        if (!TryParseMediaTypeValue(mediaType, out var resolvedFromParam, out var mediaTypeError))
         {
-            var trimmed = mediaType.Trim().ToLowerInvariant();
-            if (trimmed == "video" || trimmed == "mv")
-            {
-                resolvedFromParam = "video";
-            }
-            else if (trimmed == "audio")
-            {
-                resolvedFromParam = "audio";
-            }
-            else if (trimmed == "all")
-            {
-                resolvedFromParam = "all";
-            }
-            else
-            {
-                return BadRequest($"Invalid mediaType '{mediaType}'. Supported values are 'audio', 'video', 'mv', or 'all'.");
-            }
+            return BadRequest(mediaTypeError);
         }
 
         string? resolvedFromCriteria = null;
@@ -180,21 +358,7 @@ public class MediaController : ControllerBase
                         return BadRequest($"Invalid criteria '{c}'. MediaType criteria must be formatted as 'type:is:<audio|video|mv|all>'.");
                     }
 
-                    var val = parts[2].Trim().ToLowerInvariant();
-                    string criteriaType;
-                    if (val == "video" || val == "mv")
-                    {
-                        criteriaType = "video";
-                    }
-                    else if (val == "audio")
-                    {
-                        criteriaType = "audio";
-                    }
-                    else if (val == "all")
-                    {
-                        criteriaType = "all";
-                    }
-                    else
+                    if (!TryParseMediaTypeValue(parts[2], out var criteriaType, out _) || criteriaType == null)
                     {
                         return BadRequest($"Invalid criteria mediaType value '{parts[2]}'. Supported values are 'audio', 'video', 'mv', or 'all'.");
                     }
@@ -217,30 +381,7 @@ public class MediaController : ControllerBase
         }
 
         string targetMediaType = resolvedFromParam ?? resolvedFromCriteria ?? "audio";
-
-        if (targetMediaType == "video" || targetMediaType == "mv")
-        {
-            query = query.Where(m => 
-                m.FilePath.ToLower().EndsWith(".mp4") || 
-                m.FilePath.ToLower().EndsWith(".mkv") || 
-                m.FilePath.ToLower().EndsWith(".webm") || 
-                m.FilePath.ToLower().EndsWith(".avi") || 
-                m.FilePath.ToLower().EndsWith(".mov") || 
-                m.FilePath.ToLower().EndsWith(".flv") || 
-                m.FilePath.ToLower().EndsWith(".ts") || 
-                m.FilePath.ToLower().EndsWith(".m4v"));
-        }
-        else if (targetMediaType == "audio")
-        {
-            query = query.Where(m => 
-                m.FilePath.ToLower().EndsWith(".mp3") || 
-                m.FilePath.ToLower().EndsWith(".flac") || 
-                m.FilePath.ToLower().EndsWith(".m4a") || 
-                m.FilePath.ToLower().EndsWith(".wav") || 
-                m.FilePath.ToLower().EndsWith(".ogg") || 
-                m.FilePath.ToLower().EndsWith(".opus"));
-        }
-        // If targetMediaType == "all", no filter applied (returns both audio and video)
+        query = ApplyMediaTypeFilter(query, targetMediaType);
 
         // Soft-delete filter: normal library views never show soft-deleted files.
         // Only Admin can view onlyDeleted or includeDeleted.
@@ -254,10 +395,9 @@ public class MediaController : ControllerBase
             query = query.Where(m => !m.IsDeleted);
         }
 
-        // Multi-replica deduplication: when browsing the unified Library (not filtering by a
-        // specific physical directory or deleted items), show only the highest-priority online
-        // replica per MediaItemId (lower StorageEndpoint.Priority wins, e.g. HomeNas=1 over legacy=100).
-        if (!onlyDeleted && !includeDeleted && string.IsNullOrEmpty(path))
+        // Multi-replica deduplication: enabled for unified Library / global search ONLY.
+        // When browsing a specific physical NAS source or directory, preserve real physical files.
+        if (!onlyDeleted && !includeDeleted && string.IsNullOrWhiteSpace(path) && !sourceId.HasValue)
         {
             query = query.Where(m =>
                 m.MediaItemId == null ||
@@ -280,35 +420,20 @@ public class MediaController : ControllerBase
                     )));
         }
 
-        // Path Filtering (Directory Playback) - Using PathResolver for consistent path handling
-        if (!string.IsNullOrEmpty(path))
+        // Explicit source / path scoping (strictly isolated; invalid/unmatched paths return empty, never full library)
+        var (scopedQuery, dirError, isEmptyDir, dirResolution) = await ApplyDirectoryFilterAsync(
+            query,
+            sourceId,
+            path,
+            recursive,
+            allowedSources,
+            allowedSourceIds);
+        if (dirError != null) return (ActionResult)dirError;
+        if (isEmptyDir)
         {
-            var sources = await _context.ScanSources.ToListAsync();
-            var resolved = _pathResolver.ResolveFrontendToDbPath(path, sources);
-            
-            if (recursive)
-            {
-                if (string.IsNullOrEmpty(resolved.DbPath) && resolved.HasMatch)
-                {
-                    // Root of share: filter by source ID
-                    query = query.Where(m => m.ScanSourceId == resolved.MatchedSource!.Id);
-                }
-                else if (!string.IsNullOrEmpty(resolved.DbPath))
-                {
-                    // Recursive: ParentPath == dbPath OR starts with dbPath + "/"
-                    var dbPath = resolved.DbPath;
-                    query = query.Where(m => 
-                        m.ParentPath.Replace("\\", "/") == dbPath || 
-                        m.ParentPath.Replace("\\", "/").StartsWith(dbPath + "/"));
-                }
-            }
-            else
-            {
-                // Non-Recursive: exact match
-                var dbPath = resolved.DbPath;
-                query = query.Where(m => m.ParentPath.Replace("\\", "/") == dbPath);
-            }
+            return Ok(new { total = 0, page, pageSize, locatedIndex = (int?)null, files = Array.Empty<object>() });
         }
+        query = scopedQuery;
 
         if (!string.IsNullOrEmpty(search))
         {
@@ -455,52 +580,94 @@ public class MediaController : ControllerBase
 
         var total = await query.CountAsync();
         var descending = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
-        query = sortBy?.ToLowerInvariant() switch
+        var normalizedSortBy = sortBy?.ToLowerInvariant();
+        int? locatedIndex = null;
+        List<int>? naturalPageIds = null;
+
+        if (normalizedSortBy == "episode" || normalizedSortBy == "path_episode")
         {
-            "mbcommunityscore" => descending
-                ? query.OrderByDescending(m => _context.MediaExternalSignals
-                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
-                    .Select(s => s.NormalizedScore).FirstOrDefault() ?? -1d)
-                    .ThenBy(m => m.Id)
-                : query.OrderBy(m => _context.MediaExternalSignals
-                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
-                    .Select(s => s.NormalizedScore).FirstOrDefault() == null ? 1 : 0)
-                    .ThenBy(m => _context.MediaExternalSignals
-                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
-                    .Select(s => s.NormalizedScore).FirstOrDefault())
-                    .ThenBy(m => m.Id),
-            "lastfmpopularity" => descending
-                ? query.OrderByDescending(m => _context.MediaExternalSignals
-                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
-                    .Select(s => s.NormalizedScore).FirstOrDefault() ?? -1d)
-                    .ThenBy(m => m.Id)
-                : query.OrderBy(m => _context.MediaExternalSignals
-                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
-                    .Select(s => s.NormalizedScore).FirstOrDefault() == null ? 1 : 0)
-                    .ThenBy(m => _context.MediaExternalSignals
-                    .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
-                    .Select(s => s.NormalizedScore).FirstOrDefault())
-                    .ThenBy(m => m.Id),
-            "deletedat" => descending
-                ? query.OrderByDescending(m => m.DeletedAt).ThenByDescending(m => m.Id)
-                : query.OrderBy(m => m.DeletedAt).ThenBy(m => m.Id),
-            "title" => descending
-                ? query.OrderByDescending(m => m.Title).ThenBy(m => m.Id)
-                : query.OrderBy(m => m.Title).ThenBy(m => m.Id),
-            "artist" => descending
-                ? query.OrderByDescending(m => m.Artist).ThenBy(m => m.Id)
-                : query.OrderBy(m => m.Artist).ThenBy(m => m.Id),
-            _ => onlyDeleted
-                ? (descending ? query.OrderBy(m => m.DeletedAt).ThenBy(m => m.Id) : query.OrderByDescending(m => m.DeletedAt).ThenByDescending(m => m.Id))
-                : query.OrderBy(m => m.Title).ThenBy(m => m.Id)
-        };
-        var files = await query
-            .Skip((page - 1) * pageSize)
-            .Take(pageSize)
+            var sortByPathThenEpisode = normalizedSortBy == "path_episode";
+            var criteriaSig = criteria == null ? "" : string.Join("|", criteria.OrderBy(c => c, StringComparer.OrdinalIgnoreCase));
+            var scopeKey = $"u={userId}:src={dirResolution?.MatchedSource?.Id.ToString() ?? sourceId?.ToString() ?? "any"}:path={dirResolution?.DbPath ?? ""}:rec={recursive}:mt={targetMediaType}:q={search ?? ""}:fb={filterBy ?? ""}:fv={filterValue ?? ""}:crit={criteriaSig}:sort={normalizedSortBy}:desc={descending}:del={onlyDeleted}/{includeDeleted}";
+
+            var orderedIds = await GetNaturallyOrderedIdsAsync(
+                query,
+                scopeKey,
+                total,
+                sortByPathThenEpisode,
+                descending);
+
+            if (locateMediaId.HasValue)
+            {
+                for (var i = 0; i < orderedIds.Count; i++)
+                {
+                    if (orderedIds[i] == locateMediaId.Value)
+                    {
+                        locatedIndex = i;
+                        page = (i / pageSize) + 1;
+                        break;
+                    }
+                }
+            }
+
+            naturalPageIds = orderedIds
+                .Skip((page - 1) * pageSize)
+                .Take(pageSize)
+                .ToList();
+        }
+        else
+        {
+            query = normalizedSortBy switch
+            {
+                "mbcommunityscore" => descending
+                    ? query.OrderByDescending(m => _context.MediaExternalSignals
+                        .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
+                        .Select(s => s.NormalizedScore).FirstOrDefault() ?? -1d)
+                        .ThenBy(m => m.Id)
+                    : query.OrderBy(m => _context.MediaExternalSignals
+                        .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
+                        .Select(s => s.NormalizedScore).FirstOrDefault() == null ? 1 : 0)
+                        .ThenBy(m => _context.MediaExternalSignals
+                        .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "MusicBrainz" && s.SignalKey == "CommunityScore")
+                        .Select(s => s.NormalizedScore).FirstOrDefault())
+                        .ThenBy(m => m.Id),
+                "lastfmpopularity" => descending
+                    ? query.OrderByDescending(m => _context.MediaExternalSignals
+                        .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
+                        .Select(s => s.NormalizedScore).FirstOrDefault() ?? -1d)
+                        .ThenBy(m => m.Id)
+                    : query.OrderBy(m => _context.MediaExternalSignals
+                        .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
+                        .Select(s => s.NormalizedScore).FirstOrDefault() == null ? 1 : 0)
+                        .ThenBy(m => _context.MediaExternalSignals
+                        .Where(s => ((m.MediaItemId != null && s.ExternalReference!.MediaItemId == m.MediaItemId) || s.ExternalReference!.MediaFileId == m.Id) && s.ExternalReference.Provider == "LastFm" && s.SignalKey == "GlobalPopularity")
+                        .Select(s => s.NormalizedScore).FirstOrDefault())
+                        .ThenBy(m => m.Id),
+                "deletedat" => descending
+                    ? query.OrderByDescending(m => m.DeletedAt).ThenByDescending(m => m.Id)
+                    : query.OrderBy(m => m.DeletedAt).ThenBy(m => m.Id),
+                "title" => descending
+                    ? query.OrderByDescending(m => m.Title).ThenBy(m => m.Id)
+                    : query.OrderBy(m => m.Title).ThenBy(m => m.Id),
+                "artist" => descending
+                    ? query.OrderByDescending(m => m.Artist).ThenBy(m => m.Id)
+                    : query.OrderBy(m => m.Artist).ThenBy(m => m.Id),
+                _ => onlyDeleted
+                    ? (descending ? query.OrderBy(m => m.DeletedAt).ThenBy(m => m.Id) : query.OrderByDescending(m => m.DeletedAt).ThenByDescending(m => m.Id))
+                    : query.OrderBy(m => m.Title).ThenBy(m => m.Id)
+            };
+        }
+
+        var pageQuery = naturalPageIds != null
+            ? _context.MediaFiles.Where(m => naturalPageIds.Contains(m.Id))
+            : query.Skip((page - 1) * pageSize).Take(pageSize);
+
+        var files = await pageQuery
             .Select(m => new { 
-                m.Id, m.MediaItemId, m.Title, m.Artist, m.Album, m.Genre, m.Duration.TotalSeconds, m.Year, m.FilePath, m.CoverArt,
+                m.Id, m.MediaItemId, m.ScanSourceId, m.ParentPath, m.Title, m.Artist, m.Album, m.Genre, m.Duration.TotalSeconds, m.Year, m.FilePath, m.CoverArt,
                 m.SizeBytes, m.FileHash,
                 m.Container, m.AudioCodec, m.BitrateKbps, m.SampleRateHz, m.BitDepth, m.Channels, m.AudioMetadataCheckedAt,
+                m.VideoCodec, m.Width, m.Height,
                 m.IsDeleted, m.DeletedAt,
                 isFavorite = _context.Favorites.Any(f => f.UserId == userId && ((m.MediaItemId != null && f.MediaItemId == m.MediaItemId) || f.MediaFileId == m.Id)),
                 mbCommunityScore = _context.MediaExternalSignals
@@ -524,6 +691,13 @@ public class MediaController : ControllerBase
             })
             .ToListAsync();
 
+        if (naturalPageIds != null && files.Count > 1)
+        {
+            var orderIndex = new Dictionary<int, int>(naturalPageIds.Count);
+            for (var i = 0; i < naturalPageIds.Count; i++) orderIndex[naturalPageIds[i]] = i;
+            files = files.OrderBy(f => orderIndex.TryGetValue(f.Id, out var idx) ? idx : int.MaxValue).ToList();
+        }
+
         var pageFileIds = files.Select(f => f.Id).ToList();
         var pageItemIds = files.Where(f => f.MediaItemId.HasValue).Select(f => f.MediaItemId!.Value).Distinct().ToList();
         var playlistLinks = pageFileIds.Count == 0
@@ -537,9 +711,11 @@ public class MediaController : ControllerBase
                 .ToList();
 
         var resultFiles = files.Select(m => new { 
-            m.Id, m.Title, m.Artist, m.Album, m.Genre, duration = m.TotalSeconds, totalSeconds = m.TotalSeconds, m.Year, m.FilePath, m.CoverArt,
+            m.Id, m.ScanSourceId, parentPath = _pathResolver.NormalizePath(m.ParentPath),
+            m.Title, m.Artist, m.Album, m.Genre, duration = m.TotalSeconds, totalSeconds = m.TotalSeconds, m.Year, m.FilePath, m.CoverArt,
             m.SizeBytes, m.FileHash,
             m.Container, m.AudioCodec, m.BitrateKbps, m.SampleRateHz, m.BitDepth, m.Channels, m.AudioMetadataCheckedAt,
+            m.VideoCodec, m.Width, m.Height,
             m.IsDeleted, m.DeletedAt,
             m.isFavorite,
             playlists = playlistLinks
@@ -556,7 +732,7 @@ public class MediaController : ControllerBase
             mediaType = MediaFileFilter.GetMediaType(m.FilePath)
         }).ToList();
 
-        return Ok(new { total, page, pageSize, files = resultFiles });
+        return Ok(new { total, page, pageSize, locatedIndex, files = resultFiles });
     }
 
     [HttpPost("list/ids")]
@@ -651,141 +827,392 @@ public class MediaController : ControllerBase
     }
 
     [HttpGet("directory")]
-    public async Task<IActionResult> GetDirectory([FromQuery] string? path = "")
+    public async Task<IActionResult> GetDirectory(
+        [FromQuery] string? path = "",
+        [FromQuery] int? sourceId = null,
+        [FromQuery] string? mediaType = null,
+        [FromQuery] bool foldersOnly = false)
     {
-        var userId = GetUserId();
+        if (!TryParseMediaTypeValue(mediaType, out var parsedMediaType, out var mediaTypeError))
+        {
+            return BadRequest(mediaTypeError);
+        }
+        var targetMediaType = parsedMediaType ?? "all";
+        var (allowedSources, allowedSourceIds) = await GetAccessibleSourcesAsync();
         var cleanPath = _pathResolver.NormalizePath(path);
 
-        if (string.IsNullOrEmpty(cleanPath))
+        if (!sourceId.HasValue && string.IsNullOrEmpty(cleanPath))
         {
-            // Root Level: Return Configured Sources as "Roots"
-            // Filter Sources by User
-            var sources = await _context.ScanSources
-                .Where(s => s.UserId == null || s.UserId == userId)
-                .Select(s => new { s.Id, s.Name, s.Path })
-                .ToListAsync();
-                
+            // Root Level: Return Accessible Sources as "Roots"
+            var countsQuery = ApplyMediaTypeFilter(
+                _context.MediaFiles.Where(m => allowedSourceIds.Contains(m.ScanSourceId) && !m.IsDeleted),
+                targetMediaType);
+
+            var countsBySource = await countsQuery
+                .GroupBy(m => m.ScanSourceId)
+                .Select(g => new { SourceId = g.Key, Count = g.Count() })
+                .ToDictionaryAsync(x => x.SourceId, x => x.Count);
+
             var rootList = new List<object>();
-            
-            foreach (var s in sources)
+            foreach (var s in allowedSources.OrderBy(s => s.Id))
             {
-                var count = await _context.MediaFiles.CountAsync(m => m.ScanSourceId == s.Id);
+                var count = countsBySource.TryGetValue(s.Id, out var c) ? c : 0;
+                // When caller explicitly filters by video/audio, hide sources with 0 matching files
+                // (preserves legacy Web behavior when mediaType is omitted).
+                if (parsedMediaType != null && parsedMediaType != "all" && count == 0)
+                {
+                    continue;
+                }
+
                 var normPath = _pathResolver.NormalizePath(s.Path);
+                var dbRootPath = _pathResolver.GetSourceRootDbPath(s);
                 var displayName = string.IsNullOrWhiteSpace(s.Name) ? normPath : s.Name;
-                
-                rootList.Add(new { 
-                    Type = "Folder", 
-                    Id = 0, 
-                    Name = displayName, 
+
+                rootList.Add(new
+                {
+                    Type = "Folder",
+                    Id = 0,
+                    SourceId = s.Id,
+                    Name = displayName,
                     Path = normPath,
-                    Artist = "", 
-                    Album = "", 
-                    Count = count 
-                });
-            }
-            
-            return Ok(rootList);
-        }
-        else
-        {
-            // Sub-Folder Level: Find children using PathResolver
-            // Filter sources first for resolver
-            var sources = await _context.ScanSources
-                .Where(s => s.UserId == null || s.UserId == userId)
-                .ToListAsync();
-            var resolved = _pathResolver.ResolveFrontendToDbPath(path, sources);
-            var dbPath = resolved.DbPath;
-            
-            var allowedSourceIds = await _context.ScanSources
-                .Where(s => s.UserId == null || s.UserId == userId)
-                .Select(s => s.Id)
-                .ToListAsync();
-
-            var query = _context.MediaFiles
-                .Where(m => allowedSourceIds.Contains(m.ScanSourceId))
-                .AsQueryable();
-            
-            if (!string.IsNullOrEmpty(dbPath))
-            {
-                query = query.Where(m => m.ParentPath.Contains(dbPath) || m.ParentPath.Replace("\\", "/").Contains(dbPath));
-            }
-            
-            var pathCounts = await query
-                .GroupBy(m => m.ParentPath)
-                .Select(g => new { Path = g.Key, Count = g.Count() })
-                .ToListAsync();
-                
-            var foldersMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var pc in pathCounts)
-            {
-                 if (pc.Path == null) continue; // Safety
-                 var p = pc.Path.Replace('\\', '/').TrimEnd('/');
-                 var pClean = p.TrimStart('/');
-                 
-                 if (string.IsNullOrEmpty(dbPath))
-                 {
-                     // Root of Share: Take first segment
-                     if (!string.IsNullOrEmpty(pClean))
-                     {
-                         var parts = pClean.Split('/');
-                         if (parts.Length > 0 && !string.IsNullOrEmpty(parts[0])) 
-                         {
-                            var rootFolder = parts[0];
-                            if (!foldersMap.ContainsKey(rootFolder)) foldersMap[rootFolder] = 0;
-                            foldersMap[rootFolder] += pc.Count;
-                         }
-                     }
-                 }
-                 else
-                 {
-                     // Nested: Check if pClean is child of dbPath
-                     if (pClean.StartsWith(dbPath + "/", StringComparison.OrdinalIgnoreCase))
-                     {
-                         var rel = pClean.Substring(dbPath.Length + 1);
-                         var parts = rel.Split('/');
-                         if (parts.Length > 0 && !string.IsNullOrEmpty(parts[0])) 
-                         {
-                            var childFolder = parts[0];
-                            if (!foldersMap.ContainsKey(childFolder)) foldersMap[childFolder] = 0;
-                            foldersMap[childFolder] += pc.Count;
-                         }
-                     }
-                 }
-            }
-            
-            // 2. Files: Direct children (Exact Match of DB Path)
-            var targetWithSlash = "/" + dbPath;
-            if (string.IsNullOrEmpty(dbPath)) targetWithSlash = "/"; // Edge case
-            
-            var files = await _context.MediaFiles
-                .Include(m => m.ScanSource)
-                .Where(m => m.ScanSource != null && (m.ScanSource.UserId == null || m.ScanSource.UserId == userId))
-                .Where(m => m.ParentPath.Replace("\\", "/") == dbPath || m.ParentPath.Replace("\\", "/") == targetWithSlash)
-                .OrderBy(m => m.Title)
-                .Select(m => new { Type = "File", m.Id, Name = m.Title, Path = m.FilePath, m.Artist, m.Album, Duration = m.Duration.TotalSeconds, m.CoverArt })
-                .ToListAsync();
-
-            var folderList = foldersMap
-                .OrderBy(kvp => kvp.Key)
-                .Select(kvp => new { 
-                    Type = "Folder", 
-                    Id = 0, 
-                    Name = kvp.Key, 
-                    Path = (cleanPath + "/" + kvp.Key), // Frontend Path includes Share
-                    Artist = "", 
-                    Album = "", 
+                    DbPath = dbRootPath,
+                    ParentPath = "",
+                    Artist = "",
+                    Album = "",
                     Duration = 0.0,
-                    Count = kvp.Value,
+                    Count = count,
                     CoverArt = (string?)null,
                     mediaType = "folder"
                 });
-            
-            return Ok( folderList.Concat(files.Select(f => new { 
-                f.Type, f.Id, f.Name, f.Path, f.Artist, f.Album, f.Duration, Count = 0, f.CoverArt,
-                mediaType = MediaFileFilter.GetMediaType(f.Path)
-            })) );
+            }
+
+            return Ok(rootList);
         }
+
+        // Sub-Folder Level
+        if (PathResolver.HasPathTraversal(path))
+        {
+            return BadRequest("Invalid path.");
+        }
+
+        if (sourceId.HasValue && !allowedSourceIds.Contains(sourceId.Value))
+        {
+            var exists = await _context.ScanSources.AnyAsync(s => s.Id == sourceId.Value);
+            return exists ? Forbid() : Ok(Array.Empty<object>());
+        }
+
+        var resolved = _pathResolver.ResolveSourcePath(sourceId, path, allowedSources);
+        if (resolved.IsInvalid || (string.IsNullOrEmpty(resolved.DbPath) && resolved.MatchedSource == null))
+        {
+            return Ok(Array.Empty<object>());
+        }
+
+        var dbPath = resolved.DbPath;
+        var baseQuery = ApplyMediaTypeFilter(
+            _context.MediaFiles.Where(m => allowedSourceIds.Contains(m.ScanSourceId) && !m.IsDeleted),
+            targetMediaType);
+
+        if (resolved.MatchedSource != null)
+        {
+            var matchedId = resolved.MatchedSource.Id;
+            baseQuery = baseQuery.Where(m => m.ScanSourceId == matchedId);
+        }
+
+        var folderQuery = baseQuery;
+        if (!string.IsNullOrEmpty(dbPath))
+        {
+            var dbPathLower = dbPath.ToLowerInvariant();
+            var slashDbPathLower = "/" + dbPathLower;
+            var prefixLower = dbPathLower + "/";
+            var slashPrefixLower = slashDbPathLower + "/";
+            folderQuery = folderQuery.Where(m =>
+                m.ParentPath.Replace("\\", "/").ToLower().StartsWith(prefixLower) ||
+                m.ParentPath.Replace("\\", "/").ToLower().StartsWith(slashPrefixLower));
+        }
+
+        var pathCounts = await folderQuery
+            .GroupBy(m => m.ParentPath)
+            .Select(g => new { Path = g.Key, Count = g.Count() })
+            .ToListAsync();
+
+        var foldersMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var pc in pathCounts)
+        {
+            if (pc.Path == null) continue;
+            var pClean = _pathResolver.NormalizePath(pc.Path);
+
+            if (string.IsNullOrEmpty(dbPath))
+            {
+                if (!string.IsNullOrEmpty(pClean))
+                {
+                    var parts = pClean.Split('/');
+                    if (parts.Length > 0 && !string.IsNullOrEmpty(parts[0]))
+                    {
+                        var rootFolder = parts[0];
+                        foldersMap[rootFolder] = foldersMap.TryGetValue(rootFolder, out var existing) ? existing + pc.Count : pc.Count;
+                    }
+                }
+            }
+            else if (pClean.StartsWith(dbPath + "/", StringComparison.OrdinalIgnoreCase))
+            {
+                var rel = pClean[(dbPath.Length + 1)..];
+                var parts = rel.Split('/');
+                if (parts.Length > 0 && !string.IsNullOrEmpty(parts[0]))
+                {
+                    var childFolder = parts[0];
+                    foldersMap[childFolder] = foldersMap.TryGetValue(childFolder, out var existing) ? existing + pc.Count : pc.Count;
+                }
+            }
+        }
+
+        var frontendPrefix = resolved.FrontendPrefix;
+        var resolvedSourceId = resolved.MatchedSource?.Id ?? sourceId ?? 0;
+
+        var sortedFolderEntries = foldersMap.ToList();
+        sortedFolderEntries.Sort((a, b) => VideoEpisodeNaturalComparer.CompareNatural(a.Key, b.Key));
+
+        var folderList = sortedFolderEntries.Select(kvp => new
+        {
+            Type = "Folder",
+            Id = 0,
+            SourceId = resolvedSourceId,
+            Name = kvp.Key,
+            Path = string.IsNullOrEmpty(frontendPrefix) ? kvp.Key : $"{frontendPrefix}/{kvp.Key}",
+            DbPath = string.IsNullOrEmpty(dbPath) ? kvp.Key : $"{dbPath}/{kvp.Key}",
+            ParentPath = frontendPrefix,
+            Artist = "",
+            Album = "",
+            Genre = "",
+            Duration = 0.0,
+            SizeBytes = 0L,
+            FileHash = "",
+            Width = (int?)null,
+            Height = (int?)null,
+            VideoCodec = (string?)null,
+            Count = kvp.Value,
+            CoverArt = (string?)null,
+            mediaType = "folder"
+        }).ToList();
+
+        if (foldersOnly)
+        {
+            return Ok(folderList);
+        }
+
+        // Direct files inside this directory
+        IQueryable<MediaFile> directFilesQuery;
+        if (string.IsNullOrEmpty(dbPath))
+        {
+            directFilesQuery = baseQuery.Where(m => m.ParentPath == "" || m.ParentPath == "/" || m.ParentPath == "\\");
+        }
+        else
+        {
+            var dbPathLower = dbPath.ToLowerInvariant();
+            var slashDbPathLower = "/" + dbPathLower;
+            directFilesQuery = baseQuery.Where(m =>
+                m.ParentPath.Replace("\\", "/").ToLower() == dbPathLower ||
+                m.ParentPath.Replace("\\", "/").ToLower() == slashDbPathLower);
+        }
+
+        var files = await directFilesQuery
+            .OrderBy(m => m.Title)
+            .ThenBy(m => m.Id)
+            .Select(m => new
+            {
+                Type = "File",
+                m.Id,
+                SourceId = m.ScanSourceId,
+                Name = m.Title,
+                Path = m.FilePath,
+                DbPath = m.ParentPath,
+                ParentPath = m.ParentPath,
+                m.Artist,
+                m.Album,
+                m.Genre,
+                Duration = m.Duration.TotalSeconds,
+                m.SizeBytes,
+                m.FileHash,
+                m.Width,
+                m.Height,
+                m.VideoCodec,
+                m.CoverArt
+            })
+            .ToListAsync();
+
+        var fileList = files.Select(f => new
+        {
+            f.Type,
+            f.Id,
+            f.SourceId,
+            f.Name,
+            f.Path,
+            DbPath = _pathResolver.NormalizePath(f.DbPath),
+            ParentPath = _pathResolver.NormalizePath(f.ParentPath),
+            f.Artist,
+            f.Album,
+            f.Genre,
+            f.Duration,
+            f.SizeBytes,
+            f.FileHash,
+            f.Width,
+            f.Height,
+            f.VideoCodec,
+            Count = 0,
+            f.CoverArt,
+            mediaType = MediaFileFilter.GetMediaType(f.Path)
+        }).ToList();
+
+        return Ok(folderList.Concat(fileList));
+    }
+
+    /// <summary>
+    /// Returns the complete ordered playback list for a directory (or subtree when recursive=true),
+    /// eliminating the legacy 200-item search-simulated episode cap while preserving exact natural ordering.
+    /// </summary>
+    [HttpGet("directory/playlist")]
+    public async Task<IActionResult> GetDirectoryPlaylist(
+        [FromQuery] int? sourceId = null,
+        [FromQuery] string? path = null,
+        [FromQuery] bool recursive = false,
+        [FromQuery] string? mediaType = "video",
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDirection = null)
+    {
+        if (!TryParseMediaTypeValue(mediaType, out var parsedMediaType, out var mediaTypeError))
+        {
+            return BadRequest(mediaTypeError);
+        }
+        var targetMediaType = parsedMediaType ?? "video";
+        var effectiveSortBy = string.IsNullOrWhiteSpace(sortBy)
+            ? (recursive ? "path_episode" : "episode")
+            : sortBy.Trim().ToLowerInvariant();
+        var descending = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
+
+        if (!sourceId.HasValue && string.IsNullOrWhiteSpace(path))
+        {
+            return Ok(new
+            {
+                total = 0,
+                sourceId,
+                path = "",
+                recursive,
+                sortBy = effectiveSortBy,
+                items = Array.Empty<object>()
+            });
+        }
+
+        var userId = GetUserId();
+        var (allowedSources, allowedSourceIds) = await GetAccessibleSourcesAsync();
+        var baseQuery = ApplyMediaTypeFilter(
+            _context.MediaFiles.Where(m => allowedSourceIds.Contains(m.ScanSourceId) && !m.IsDeleted),
+            targetMediaType);
+
+        var (scopedQuery, dirError, isEmptyDir, dirResolution) = await ApplyDirectoryFilterAsync(
+            baseQuery,
+            sourceId,
+            path,
+            recursive,
+            allowedSources,
+            allowedSourceIds);
+        if (dirError != null) return dirError;
+        if (isEmptyDir)
+        {
+            return Ok(new
+            {
+                total = 0,
+                sourceId,
+                path = _pathResolver.NormalizePath(path),
+                recursive,
+                sortBy = effectiveSortBy,
+                items = Array.Empty<object>()
+            });
+        }
+
+        var total = await scopedQuery.CountAsync();
+        if (total == 0)
+        {
+            return Ok(new
+            {
+                total = 0,
+                sourceId = dirResolution?.MatchedSource?.Id ?? sourceId,
+                path = dirResolution?.DbPath ?? _pathResolver.NormalizePath(path),
+                recursive,
+                sortBy = effectiveSortBy,
+                items = Array.Empty<object>()
+            });
+        }
+
+        var sortByPathThenEpisode = effectiveSortBy == "path_episode";
+        var scopeKey = $"playlist:u={userId}:src={dirResolution?.MatchedSource?.Id.ToString() ?? sourceId?.ToString() ?? "any"}:path={dirResolution?.DbPath ?? ""}:rec={recursive}:mt={targetMediaType}:sort={effectiveSortBy}:desc={descending}";
+        var orderedIds = await GetNaturallyOrderedIdsAsync(
+            scopedQuery,
+            scopeKey,
+            total,
+            sortByPathThenEpisode,
+            descending);
+
+        var rows = await _context.MediaFiles
+            .Where(m => orderedIds.Contains(m.Id))
+            .Select(m => new
+            {
+                m.Id,
+                m.ScanSourceId,
+                m.ParentPath,
+                m.Title,
+                m.Artist,
+                m.Album,
+                m.Genre,
+                duration = m.Duration.TotalSeconds,
+                totalSeconds = m.Duration.TotalSeconds,
+                m.Year,
+                m.FilePath,
+                m.CoverArt,
+                m.SizeBytes,
+                m.FileHash,
+                m.VideoCodec,
+                m.Width,
+                m.Height
+            })
+            .ToListAsync();
+
+        var orderIndex = new Dictionary<int, int>(orderedIds.Count);
+        for (var i = 0; i < orderedIds.Count; i++) orderIndex[orderedIds[i]] = i;
+
+        var orderedItems = rows
+            .OrderBy(r => orderIndex.TryGetValue(r.Id, out var idx) ? idx : int.MaxValue)
+            .Select(m => new
+            {
+                m.Id,
+                m.ScanSourceId,
+                parentPath = _pathResolver.NormalizePath(m.ParentPath),
+                m.Title,
+                m.Artist,
+                m.Album,
+                m.Genre,
+                m.duration,
+                m.totalSeconds,
+                m.Year,
+                m.FilePath,
+                m.CoverArt,
+                m.SizeBytes,
+                m.FileHash,
+                m.VideoCodec,
+                m.Width,
+                m.Height,
+                mediaType = MediaFileFilter.GetMediaType(m.FilePath)
+            })
+            .ToList();
+
+        return Ok(new
+        {
+            total = orderedItems.Count,
+            sourceId = dirResolution?.MatchedSource?.Id ?? sourceId,
+            path = dirResolution?.DbPath ?? _pathResolver.NormalizePath(path),
+            recursive,
+            sortBy = effectiveSortBy,
+            items = orderedItems
+        });
     }
 
     [HttpPost("stream/{id}/ticket")]
@@ -1295,6 +1722,7 @@ public class MediaController : ControllerBase
             media.CoverArt = dto.CoverArt;
 
         await _context.SaveChangesAsync();
+        _episodeOrderCache.InvalidateAll();
 
         return Ok(new { 
             media.Id, 
@@ -1316,54 +1744,58 @@ public class MediaController : ControllerBase
     }
 
     [HttpGet("directory/ids")]
-    public async Task<ActionResult<List<int>>> GetDirectoryIds([FromQuery] string? path = null)
+    public async Task<ActionResult<List<int>>> GetDirectoryIds(
+        [FromQuery] string? path = null,
+        [FromQuery] int? sourceId = null,
+        [FromQuery] bool recursive = true,
+        [FromQuery] string? mediaType = null,
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDirection = null)
     {
-         var query = _context.MediaFiles.AsQueryable();
+        if (!TryParseMediaTypeValue(mediaType, out var parsedMediaType, out var mediaTypeError))
+        {
+            return BadRequest(mediaTypeError);
+        }
+        var targetMediaType = parsedMediaType ?? "all";
+        var userId = GetUserId();
+        var (allowedSources, allowedSourceIds) = await GetAccessibleSourcesAsync();
 
-         // Path Resolution Logic (Same as GetFiles/GetDirectory)
-         if (!string.IsNullOrEmpty(path))
-         {
-             var targetPath = path.Replace('\\', '/').TrimEnd('/');
-             var cleanTargetPath = targetPath.TrimStart('/'); 
-             var sources = await _context.ScanSources.ToListAsync();
-             var matchedSource = sources
-                    .Select(s => new { s, NormPath = s.Path.Replace('\\', '/').Trim('/') })
-                    .Where(x => cleanTargetPath.StartsWith(x.NormPath, StringComparison.OrdinalIgnoreCase))
-                    .OrderByDescending(x => x.NormPath.Length)
-                    .FirstOrDefault();
+        var query = ApplyMediaTypeFilter(
+            _context.MediaFiles.Where(m => allowedSourceIds.Contains(m.ScanSourceId) && !m.IsDeleted),
+            targetMediaType);
 
-             var dbPath = cleanTargetPath;
-             if (matchedSource != null)
-             {
-                 var shareName = matchedSource.NormPath.Split('/')[0];
-                 if (dbPath.StartsWith(shareName + "/", StringComparison.OrdinalIgnoreCase))
-                 {
-                     dbPath = dbPath.Substring(shareName.Length + 1);
-                 }
-                 else if (string.Equals(dbPath, shareName, StringComparison.OrdinalIgnoreCase))
-                 {
-                     dbPath = "";
-                 }
-             }
+        var (scopedQuery, dirError, isEmptyDir, dirResolution) = await ApplyDirectoryFilterAsync(
+            query,
+            sourceId,
+            path,
+            recursive,
+            allowedSources,
+            allowedSourceIds);
+        if (dirError != null) return (ActionResult)dirError;
+        if (isEmptyDir) return Ok(new List<int>());
 
-             if (string.IsNullOrEmpty(dbPath))
-             {
-                 // Filter by Source
-                 if (matchedSource != null)
-                 {
-                     query = query.Where(m => m.ScanSourceId == matchedSource.s.Id);
-                 }
-             }
-             else
-             {
-                 // Filter by ParentPath (Recursive)
-                 // ParentPath == dbPath OR ParentPath starts with dbPath + "/"
-                 query = query.Where(m => m.ParentPath == dbPath || m.ParentPath.Replace("\\", "/").StartsWith(dbPath + "/"));
-             }
-         }
+        var normalizedSortBy = sortBy?.Trim().ToLowerInvariant();
+        var descending = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
 
-         var ids = await query.Select(m => m.Id).ToListAsync();
-         return Ok(ids);
+        if (normalizedSortBy == "episode" || normalizedSortBy == "path_episode")
+        {
+            var total = await scopedQuery.CountAsync();
+            var scopeKey = $"ids:u={userId}:src={dirResolution?.MatchedSource?.Id.ToString() ?? sourceId?.ToString() ?? "any"}:path={dirResolution?.DbPath ?? ""}:rec={recursive}:mt={targetMediaType}:sort={normalizedSortBy}:desc={descending}";
+            var orderedIds = await GetNaturallyOrderedIdsAsync(
+                scopedQuery,
+                scopeKey,
+                total,
+                normalizedSortBy == "path_episode",
+                descending);
+            return Ok(orderedIds.ToList());
+        }
+
+        var ids = await (descending
+                ? scopedQuery.OrderByDescending(m => m.Title).ThenBy(m => m.Id)
+                : scopedQuery.OrderBy(m => m.Title).ThenBy(m => m.Id))
+            .Select(m => m.Id)
+            .ToListAsync();
+        return Ok(ids);
     }
 
     // [Deleted duplicate DeleteMedia method]

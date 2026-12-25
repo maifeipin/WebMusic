@@ -282,6 +282,7 @@ builder.Services.AddSingleton<WebMusic.Backend.Services.AudioBackfillHostedServi
 builder.Services.AddHostedService(sp => sp.GetRequiredService<WebMusic.Backend.Services.AudioBackfillHostedService>());
 builder.Services.AddScoped<WebMusic.Backend.Services.TagService>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.PathResolver>(); // Centralized path resolution
+builder.Services.AddSingleton<WebMusic.Backend.Services.DirectoryEpisodeOrderCache>(); // Bounded cache for naturally sorted directory IDs
 builder.Services.AddSingleton<WebMusic.Backend.Services.AppReleaseStore>(); // In-app update APK manifest
 builder.Services.AddScoped<WebMusic.Backend.Services.DataManagementService>();
 builder.Services.AddScoped<WebMusic.Backend.Services.LyricsService>();
