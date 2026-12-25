@@ -99,4 +99,37 @@ class VideoEpisodeSorterTest {
         assertEquals(listOf("影视", "精选", "科幻"), VideoProgressStore.parseTags("影视，精选, 科幻, Unknown, 精选"))
         assertEquals("影视, 精选", VideoProgressStore.joinTags(listOf("影视", " 精选 ", "影视")))
     }
+
+    @Test
+    fun `sorts chinese season numerals and recursive multi-season paths accurately`() {
+        val seasons = listOf(
+            "超级飞侠第十季", "超级飞侠第二季", "超级飞侠第一季",
+            "超级飞侠第十一季", "超级飞侠第四季", "超级飞侠第三季",
+            "超级飞侠第九季", "超级飞侠第二十季", "超级飞侠第十二季"
+        )
+        val sorted = seasons.sortedWith(VideoEpisodeSorter::compareNatural)
+        assertEquals(
+            listOf(
+                "超级飞侠第一季", "超级飞侠第二季", "超级飞侠第三季", "超级飞侠第四季",
+                "超级飞侠第九季", "超级飞侠第十季", "超级飞侠第十一季", "超级飞侠第十二季", "超级飞侠第二十季"
+            ),
+            sorted
+        )
+
+        // 混合阿拉伯数字与中文季号：第一季 < 第2季 < 第十季
+        val mixed = listOf("第十季", "第2季", "第一季").sortedWith(VideoEpisodeSorter::compareNatural)
+        assertEquals(listOf("第一季", "第2季", "第十季"), mixed)
+
+        // 递归多季排序：第一季(01,02,10) -> 第二季(01,02) -> 第十季(01)
+        val multiSeason = listOf(
+            video(6, "超级飞侠/第十季/第01集.mp4"),
+            video(5, "超级飞侠/第二季/第02集.mp4"),
+            video(4, "超级飞侠/第二季/第01集.mp4"),
+            video(3, "超级飞侠/第一季/第10集.mp4"),
+            video(2, "超级飞侠/第一季/第02集.mp4"),
+            video(1, "超级飞侠/第一季/第01集.mp4")
+        ).sortedWith(VideoEpisodeSorter::comparePathThenEpisodes)
+
+        assertEquals(listOf(1, 2, 3, 4, 5, 6), multiSeason.map { it.id })
+    }
 }

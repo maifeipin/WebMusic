@@ -57,6 +57,56 @@ object VideoEpisodeSorter {
 
     private val ignoredLeadingNumbers = setOf(360, 480, 540, 576, 720)
 
+    private val chineseOrdinalUnits = setOf(
+        '季', '部', '集', '话', '話', '期', '回', '卷', '篇', '章', '节', '節', '课', '課', '讲', '講', '辑', '輯', '册', '冊'
+    )
+
+    private fun isChineseNumeralChar(ch: Char): Boolean = ch in setOf(
+        '零', '〇', '一', '二', '两', '兩', '三', '四', '五', '六', '七', '八', '九', '十', '百'
+    )
+
+    private data class ChineseOrdinalToken(val number: Long, val unit: Char, val nextIndex: Int)
+
+    private fun tryReadChineseOrdinalToken(s: String, index: Int): ChineseOrdinalToken? {
+        val len = s.length
+        if (index >= len) return null
+        var pos = index
+        var hasDiPrefix = false
+        if (s[pos] == '第') {
+            hasDiPrefix = true
+            pos++
+            while (pos < len && s[pos].isWhitespace()) pos++
+        }
+        if (pos >= len) return null
+
+        if (hasDiPrefix && s[pos].isDigit()) {
+            var value = 0L
+            while (pos < len && s[pos].isDigit()) {
+                if (value < 1_000_000_000_000L) value = value * 10 + (s[pos] - '0')
+                pos++
+            }
+            var afterDigits = pos
+            while (afterDigits < len && s[afterDigits].isWhitespace()) afterDigits++
+            if (afterDigits < len && s[afterDigits] in chineseOrdinalUnits) {
+                return ChineseOrdinalToken(value, s[afterDigits], afterDigits + 1)
+            }
+            return null
+        }
+
+        if (isChineseNumeralChar(s[pos])) {
+            val start = pos
+            while (pos < len && isChineseNumeralChar(s[pos]) && pos - start < 8) pos++
+            val numStr = s.substring(start, pos)
+            var afterNum = pos
+            while (afterNum < len && s[afterNum].isWhitespace()) afterNum++
+            if (afterNum < len && s[afterNum] in chineseOrdinalUnits) {
+                val parsed = parseChineseNumber(numStr) ?: return null
+                return ChineseOrdinalToken(parsed.toLong(), s[afterNum], afterNum + 1)
+            }
+        }
+        return null
+    }
+
     /**
      * 提取统一斜杠规范化后的父目录路径；若无目录层级则返回 null。
      */
@@ -224,10 +274,39 @@ object VideoEpisodeSorter {
     }
 
     /**
+     * 比较两部视频的目录路径顺序（按路径段逐级做增强自然排序，支持中文季号如 第一季 < 第二季 < 第十季）。
+     */
+    fun compareDirectoryPaths(pathA: String?, pathB: String?): Int {
+        val normA = pathA.orEmpty().trim().replace('\\', '/').trim('/')
+        val normB = pathB.orEmpty().trim().replace('\\', '/').trim('/')
+        if (normA.equals(normB, ignoreCase = true)) return 0
+        val partsA = if (normA.isEmpty()) emptyList() else normA.split('/')
+        val partsB = if (normB.isEmpty()) emptyList() else normB.split('/')
+        val minLen = minOf(partsA.size, partsB.size)
+        for (idx in 0 until minLen) {
+            val cmp = compareNatural(partsA[idx], partsB[idx])
+            if (cmp != 0) return cmp
+        }
+        return partsA.size.compareTo(partsB.size)
+    }
+
+    /**
+     * 递归子树排序：先按父目录自然序（确保 第一季 全部排在 第二季 之前），再按集号自然序，最后按 ID 兜底。
+     */
+    fun comparePathThenEpisodes(a: MediaFileDto, b: MediaFileDto): Int {
+        val dirA = a.parentPath ?: parentDirectoryOf(a.filePath)
+        val dirB = b.parentPath ?: parentDirectoryOf(b.filePath)
+        val dirCmp = compareDirectoryPaths(dirA, dirB)
+        if (dirCmp != 0) return dirCmp
+        return compareEpisodes(a, b)
+    }
+
+    /**
      * 增强自然排序：
-     * 1. 数字段按数值比较（确保 2 < 10）；
-     * 2. 同位置遇到中文分卷字「上 / 中 / 下」时按 1 / 2 / 3 排序（修复 UTF-16 中 '中' 排在 '下' 之后的问题）；
-     * 3. 其余字符忽略大小写比较。
+     * 1. 中文序数标记按数值比较（如 第一季 < 第二季 < 第三季 < 第十季 < 第十二季，兼容 第2季 vs 第十季）；
+     * 2. 数字段按数值比较（确保 2 < 10）；
+     * 3. 同位置遇到中文分卷字「上 / 中 / 下」时按 1 / 2 / 3 排序（修复 UTF-16 中 '中' 排在 '下' 之后的问题）；
+     * 4. 其余字符忽略大小写比较。
      */
     fun compareNatural(a: String, b: String): Int {
         var i = 0
@@ -235,6 +314,21 @@ object VideoEpisodeSorter {
         val lenA = a.length
         val lenB = b.length
         while (i < lenA && j < lenB) {
+            val ordA = tryReadChineseOrdinalToken(a, i)
+            val ordB = tryReadChineseOrdinalToken(b, j)
+            if (ordA != null && ordB != null) {
+                if (ordA.unit != ordB.unit) {
+                    val unitCmp = ordA.unit.compareTo(ordB.unit)
+                    if (unitCmp != 0) return unitCmp
+                }
+                if (ordA.number != ordB.number) {
+                    return ordA.number.compareTo(ordB.number)
+                }
+                i = ordA.nextIndex
+                j = ordB.nextIndex
+                continue
+            }
+
             val ca = a[i]
             val cb = b[j]
             if (ca.isDigit() && cb.isDigit()) {

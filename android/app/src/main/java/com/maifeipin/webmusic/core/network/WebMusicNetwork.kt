@@ -84,7 +84,12 @@ data class MediaFileDto(
     val bitrateKbps: Int? = null,
     val sampleRateHz: Int? = null,
     val bitDepth: Int? = null,
-    val channels: Int? = null
+    val channels: Int? = null,
+    val scanSourceId: Int? = null,
+    val parentPath: String? = null,
+    val videoCodec: String? = null,
+    val width: Int? = null,
+    val height: Int? = null
 ) {
     fun isVideo(): Boolean {
         if (mediaType.equals("video", ignoreCase = true) || mediaType.equals("mv", ignoreCase = true)) return true
@@ -92,6 +97,32 @@ data class MediaFileDto(
         return path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".webm") ||
                path.endsWith(".avi") || path.endsWith(".mov") || path.endsWith(".flv") ||
                path.endsWith(".ts") || path.endsWith(".m4v")
+    }
+
+    /** 基于真实视频分辨率元数据的短标签，不从文件名猜测。 */
+    fun resolutionBadge(): String? {
+        val h = height ?: return null
+        if (h <= 0) return null
+        return when {
+            h >= 2100 || (width ?: 0) >= 3800 -> "4K"
+            h >= 1050 -> "1080p"
+            h >= 700 -> "720p"
+            else -> "${h}p"
+        }
+    }
+
+    /** 解析可用时长（毫秒）：优先 totalSeconds，其次解析 duration 字符串（秒数或 HH:MM:SS）。 */
+    fun resolvedDurationMs(): Long {
+        totalSeconds?.takeIf { it > 0.0 }?.let { return (it * 1000.0).toLong() }
+        val raw = duration?.trim().orEmpty()
+        if (raw.isEmpty()) return 0L
+        raw.toDoubleOrNull()?.takeIf { it > 0.0 }?.let { return (it * 1000.0).toLong() }
+        val parts = raw.split(':').mapNotNull { it.substringBefore('.').toLongOrNull() }
+        return when (parts.size) {
+            3 -> ((parts[0] * 3600L) + (parts[1] * 60L) + parts[2]) * 1000L
+            2 -> ((parts[0] * 60L) + parts[1]) * 1000L
+            else -> 0L
+        }
     }
 
     /** 提取小写文件扩展名（不含点），优先取 filePath，其次 container。 */
@@ -162,7 +193,41 @@ data class PagedResult<T>(
     val total: Int,
     val page: Int,
     val pageSize: Int,
-    val files: List<T>
+    val files: List<T>,
+    val locatedIndex: Int? = null
+)
+
+data class DirectoryNodeDto(
+    val type: String = "Folder",
+    val id: Int = 0,
+    val sourceId: Int? = null,
+    val name: String = "",
+    val path: String = "",
+    val dbPath: String? = null,
+    val parentPath: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val genre: String? = null,
+    val duration: Double? = null,
+    val sizeBytes: Long? = null,
+    val fileHash: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val videoCodec: String? = null,
+    val count: Int = 0,
+    val coverArt: String? = null,
+    val mediaType: String? = null
+) {
+    fun isFolder(): Boolean = type.equals("Folder", ignoreCase = true)
+}
+
+data class DirectoryPlaylistResponse(
+    val total: Int = 0,
+    val sourceId: Int? = null,
+    val path: String? = null,
+    val recursive: Boolean = false,
+    val sortBy: String? = null,
+    val items: List<MediaFileDto> = emptyList()
 )
 
 data class UserMediaItem(
@@ -318,10 +383,32 @@ interface WebMusicApi {
         @Query("pageSize") pageSize: Int = 50,
         @Query("search") search: String? = null,
         @Query("mediaType") mediaType: String? = null,
+        @Query("sourceId") sourceId: Int? = null,
+        @Query("path") path: String? = null,
+        @Query("recursive") recursive: Boolean? = null,
         @Query("criteria") criteria: List<String>? = null,
         @Query("sortBy") sortBy: String? = null,
-        @Query("sortDirection") sortDirection: String? = null
+        @Query("sortDirection") sortDirection: String? = null,
+        @Query("locateMediaId") locateMediaId: Int? = null
     ): PagedResult<MediaFileDto>
+
+    @GET("api/media/directory")
+    suspend fun getDirectory(
+        @Query("path") path: String? = "",
+        @Query("sourceId") sourceId: Int? = null,
+        @Query("mediaType") mediaType: String? = null,
+        @Query("foldersOnly") foldersOnly: Boolean = false
+    ): List<DirectoryNodeDto>
+
+    @GET("api/media/directory/playlist")
+    suspend fun getDirectoryPlaylist(
+        @Query("sourceId") sourceId: Int? = null,
+        @Query("path") path: String? = null,
+        @Query("recursive") recursive: Boolean = false,
+        @Query("mediaType") mediaType: String = "video",
+        @Query("sortBy") sortBy: String? = null,
+        @Query("sortDirection") sortDirection: String? = null
+    ): DirectoryPlaylistResponse
 
     @PUT("api/media/{id}")
     suspend fun updateMedia(

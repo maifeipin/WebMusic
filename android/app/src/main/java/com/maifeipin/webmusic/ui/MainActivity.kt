@@ -77,7 +77,11 @@ import com.maifeipin.webmusic.core.network.*
 import com.maifeipin.webmusic.core.player.PlaybackMode
 import com.maifeipin.webmusic.core.player.PlaybackTimeline
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
+import com.maifeipin.webmusic.core.player.VideoPlaybackContext
+import com.maifeipin.webmusic.core.player.VideoPlaybackSource
 import com.maifeipin.webmusic.core.player.VideoProgressStore
+import com.maifeipin.webmusic.ui.video.VideoTabContainer
+import com.maifeipin.webmusic.ui.video.VideoViewModel
 import com.maifeipin.webmusic.service.PlaybackService
 import com.maifeipin.webmusic.ui.components.AddToPlaylistDialog
 import com.maifeipin.webmusic.ui.components.EmptyStateView
@@ -161,6 +165,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var tokenManager: TokenManager
     private lateinit var oidcAuthViewModel: OidcAuthViewModel
+    private lateinit var videoViewModel: VideoViewModel
     private lateinit var updateController: UpdateController
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
@@ -227,6 +232,7 @@ class MainActivity : ComponentActivity() {
         }
         tokenManager = TokenManager(this)
         oidcAuthViewModel = ViewModelProvider(this)[OidcAuthViewModel::class.java]
+        videoViewModel = ViewModelProvider(this)[VideoViewModel::class.java]
         captureOidcRedirectIntent(intent)
         updateController = UpdateController(this, tokenManager, lifecycleScope) {
             PlaybackService.saveForUpdate()
@@ -238,6 +244,7 @@ class MainActivity : ComponentActivity() {
             WebMusicTheme {
                 MainAppScreen(
                     tokenManager = tokenManager,
+                    videoViewModel = videoViewModel,
                     updateController = updateController,
                     oidcCallbackState = oidcAuthViewModel.uiState.value,
                     onOidcCallbackReset = { oidcAuthViewModel.resetState() },
@@ -702,6 +709,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun MainAppScreen(
     tokenManager: TokenManager,
+    videoViewModel: VideoViewModel,
     updateController: UpdateController,
     oidcCallbackState: OidcCallbackUiState = OidcCallbackUiState.Idle,
     onOidcCallbackReset: () -> Unit = {},
@@ -770,51 +778,26 @@ fun MainAppScreen(
 
     val audioActiveFilterCount = listOfNotNull(audioSelectedQuality, audioSelectedFormat, audioSelectedGenre).size
 
-    // MV 视频列表与状态
-    val mvList = remember { mutableStateListOf<MediaFileDto>() }
-    var currentMvPage by remember { mutableIntStateOf(1) }
-    var totalMvs by remember { mutableIntStateOf(0) }
-    var isMvLoading by remember { mutableStateOf(false) }
-    var mvError by remember { mutableStateOf<String?>(null) }
-    var mvSearchQuery by remember { mutableStateOf("") }
-    var confirmedMvQuery by remember { mutableStateOf("") }
-    var isDebouncingMvSearch by remember { mutableStateOf(false) }
-    var mvQueryVersion by remember { mutableLongStateOf(0L) }
-    var activeMvFetchJob by remember { mutableStateOf<Job?>(null) }
-
-    // MV 可收缩多条件 / 多 Tag 筛选状态（与后端 criteria 协议对接）
-    val builtInMvCategories = remember { listOf("PT剧集", "影视", "PT电影", "儿童动画", "MV") }
-    var customMvTags by remember(tokenManager.serverUrl) {
-        mutableStateOf(VideoProgressStore.getCustomVideoTags(context, tokenManager.serverUrl))
+    // 视频模块绑定（随 serverUrl / username / token 切换自动隔离刷新）
+    LaunchedEffect(tokenManager.serverUrl, tokenManager.username, tokenManager.token) {
+        videoViewModel.bind(tokenManager)
     }
+
     var videoToEditTags by remember { mutableStateOf<MediaFileDto?>(null) }
-    var mvFilterExpanded by remember { mutableStateOf(false) }
-    var mvSelectedCategory by remember { mutableStateOf<String?>(null) }
-    var mvSelectedQuality by remember { mutableStateOf<String?>(null) }
-    var mvSelectedFormat by remember { mutableStateOf<String?>(null) }
-    var mvSortDescending by remember { mutableStateOf(false) }
 
-    fun buildMvCriteria(): List<String>? {
-        val list = buildList {
-            mvSelectedCategory?.let { add("genre:contains:$it") }
-            mvSelectedQuality?.let { add("filename:contains:$it") }
-            mvSelectedFormat?.let { add("filename:contains:$it") }
-        }
-        return list.ifEmpty { null }
-    }
-
-    val mvActiveFilterCount = listOfNotNull(mvSelectedCategory, mvSelectedQuality, mvSelectedFormat).size +
-        if (mvSortDescending) 1 else 0
-
-    // 当前全屏播放的视频、本地路径与同目录自动选集列表
+    // 当前全屏播放的视频、本地路径、统一播放上下文与完整选集列表
     var activeVideoSong by remember { mutableStateOf<MediaFileDto?>(null) }
     var activeVideoLocalPath by remember { mutableStateOf<String?>(null) }
     var activeVideoPlaylist by remember { mutableStateOf<List<MediaFileDto>>(emptyList()) }
+    var activeVideoContext by remember { mutableStateOf<VideoPlaybackContext?>(null) }
+    var activeVideoStartFromBeginning by remember { mutableStateOf(false) }
 
     fun openVideo(
         song: MediaFileDto,
         candidates: List<MediaFileDto>,
-        explicitLocalPath: String? = null
+        explicitLocalPath: String? = null,
+        playbackContext: VideoPlaybackContext = VideoPlaybackContext.forMediaItem(song),
+        startFromBeginning: Boolean = false
     ) {
         val localPath = explicitLocalPath ?: run {
             val downloaded = OfflineDownloadManager.getDownloadedSong(
@@ -827,36 +810,46 @@ fun MainAppScreen(
         }
         activeVideoSong = song
         activeVideoLocalPath = localPath
-        activeVideoPlaylist = VideoEpisodeSorter.buildSameDirectoryPlaylist(song, candidates)
+        activeVideoContext = playbackContext
+        activeVideoStartFromBeginning = startFromBeginning
+        activeVideoPlaylist = when (playbackContext.source) {
+            VideoPlaybackSource.PLAYLIST -> {
+                val vids = candidates.filter { it.isVideo() }
+                if (vids.any { it.id == song.id }) vids else listOf(song)
+            }
+            VideoPlaybackSource.DIRECTORY,
+            VideoPlaybackSource.RECURSIVE_DIRECTORY -> {
+                if (candidates.any { it.id == song.id }) candidates else listOf(song)
+            }
+            else -> VideoEpisodeSorter.buildSameDirectoryPlaylist(song, candidates)
+        }
     }
 
-    // 点开任意视频时，按父目录自动拉取该目录全量视频并按自然集号排序（不受分页或搜索关键词限制）
-    val activeVideoParentDir = remember(activeVideoSong?.filePath) {
-        VideoEpisodeSorter.parentDirectoryOf(activeVideoSong?.filePath)
-    }
-    val activeVideoRawParentDir = remember(activeVideoSong?.filePath) {
-        val raw = activeVideoSong?.filePath?.trim()?.trimEnd('/', '\\')
-        val lastSep = raw?.lastIndexOfAny(charArrayOf('/', '\\')) ?: -1
-        if (raw != null && lastSep > 0) raw.substring(0, lastSep) else null
-    }
-    LaunchedEffect(activeVideoParentDir, tokenManager.token, tokenManager.activeServerUrl) {
-        val dir = activeVideoParentDir ?: return@LaunchedEffect
-        val searchDir = activeVideoRawParentDir ?: dir
-        if (tokenManager.token.isNullOrBlank()) return@LaunchedEffect
+    // 统一通过后端 /api/media/directory/playlist 获取完整有序选集（无 200 条截断、严格遵循 sourceId 与递归分季排序）
+    LaunchedEffect(activeVideoContext, activeVideoSong?.id, tokenManager.token, tokenManager.activeServerUrl) {
+        val ctx = activeVideoContext ?: return@LaunchedEffect
+        val current = activeVideoSong ?: return@LaunchedEffect
+        if (!ctx.canFetchServerDirectoryPlaylist || tokenManager.token.isNullOrBlank()) return@LaunchedEffect
         try {
             val api = WebMusicNetwork.createApi(tokenManager)
             val res = withContext(Dispatchers.IO) {
-                api.getMediaFiles(page = 1, pageSize = 200, search = searchDir, mediaType = "video")
-            }
-            val latestCurrent = activeVideoSong
-            if (latestCurrent != null && VideoEpisodeSorter.parentDirectoryOf(latestCurrent.filePath).equals(dir, ignoreCase = true)) {
-                activeVideoPlaylist = VideoEpisodeSorter.buildSameDirectoryPlaylist(
-                    latestCurrent,
-                    activeVideoPlaylist + res.files
+                api.getDirectoryPlaylist(
+                    sourceId = ctx.sourceId,
+                    path = ctx.normalizedDirectoryPath,
+                    recursive = ctx.recursive,
+                    mediaType = "video",
+                    sortBy = ctx.effectiveSortBy()
                 )
             }
+            if (activeVideoContext == ctx && res.items.isNotEmpty()) {
+                activeVideoPlaylist = if (res.items.any { it.id == current.id }) {
+                    res.items
+                } else {
+                    listOf(current) + res.items
+                }
+            }
         } catch (_: Throwable) {
-            // 离线或弱网时保留当前候选构建出的同目录列表，不打断播放
+            // 离线或弱网时保留当前候选列表，不打断播放
         }
     }
 
@@ -1128,64 +1121,6 @@ fun MainAppScreen(
         }
     }
 
-    fun executeMvQuery(page: Int, search: String?, append: Boolean, targetVersion: Long) {
-        if (tokenManager.token == null) return
-        activeMvFetchJob?.cancel()
-        val criteria = buildMvCriteria()
-        val sortBy = if (mvSortDescending) "title" else null
-        val sortDirection = if (mvSortDescending) "desc" else null
-        activeMvFetchJob = scope.launch {
-            isMvLoading = true
-            mvError = null
-            try {
-                val api = WebMusicNetwork.createApi(tokenManager)
-                val res = withContext(Dispatchers.IO) {
-                    api.getMediaFiles(
-                        page = page,
-                        pageSize = 40,
-                        search = search?.ifEmpty { null },
-                        mediaType = "video",
-                        criteria = criteria,
-                        sortBy = sortBy,
-                        sortDirection = sortDirection
-                    )
-                }
-                if (isActive && targetVersion == mvQueryVersion) {
-                    totalMvs = res.total
-                    if (!append) {
-                        mvList.clear()
-                    }
-                    mvList.addAll(res.files)
-                    currentMvPage = page
-                    confirmedMvQuery = search ?: ""
-                    val discoveredTags = res.files
-                        .flatMap { VideoProgressStore.parseTags(it.genre) }
-                        .filter { it !in builtInMvCategories }
-                        .distinct()
-                    if (discoveredTags.any { it !in customMvTags }) {
-                        customMvTags = VideoProgressStore.rememberCustomVideoTags(
-                            context = context,
-                            canonicalServerUrl = tokenManager.serverUrl,
-                            tags = discoveredTags,
-                            builtInCategories = builtInMvCategories.toSet()
-                        )
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (isActive && targetVersion == mvQueryVersion) {
-                    mvError = "加载视频失败：${e.message ?: "请检查网络连接"}"
-                }
-            } finally {
-                if (isActive && targetVersion == mvQueryVersion) {
-                    isMvLoading = false
-                    isDebouncingMvSearch = false
-                }
-            }
-        }
-    }
-
     // 初始化拉取
     LaunchedEffect(tokenManager.token) {
         if (tokenManager.token != null) {
@@ -1193,10 +1128,6 @@ fun MainAppScreen(
             if (mediaList.isEmpty()) {
                 queryVersion++
                 executeQuery(1, null, append = false, queryVersion)
-            }
-            if (mvList.isEmpty()) {
-                mvQueryVersion++
-                executeMvQuery(1, null, append = false, mvQueryVersion)
             }
         }
     }
@@ -1291,7 +1222,6 @@ fun MainAppScreen(
         val playlistsListState = rememberLazyListState()
         val offlineListState = rememberLazyListState()
         val libraryListState = rememberLazyListState()
-        val mvListState = rememberLazyListState()
 
         val activeListScrolling = when (selectedTab) {
             0 -> historyListState.isScrollInProgress
@@ -1299,7 +1229,6 @@ fun MainAppScreen(
             2 -> playlistsListState.isScrollInProgress
             3 -> offlineListState.isScrollInProgress
             4 -> libraryListState.isScrollInProgress
-            5 -> mvListState.isScrollInProgress
             else -> false
         }
         LaunchedEffect(activeListScrolling) {
@@ -1334,10 +1263,7 @@ fun MainAppScreen(
                     if (tokenManager.token != null && favoriteSongIds.isEmpty()) loadFavoriteIds()
                 }
                 5 -> {
-                    if (tokenManager.token != null && mvList.isEmpty()) {
-                        mvQueryVersion++
-                        executeMvQuery(1, null, append = false, mvQueryVersion)
-                    }
+                    videoViewModel.refreshLocalStores()
                 }
             }
         }
@@ -1426,14 +1352,11 @@ fun MainAppScreen(
                     selected = selectedTab == 5,
                     onClick = {
                         selectedTab = 5
-                        if (mvList.isEmpty()) {
-                            mvQueryVersion++
-                            executeMvQuery(1, null, append = false, mvQueryVersion)
-                        }
+                        videoViewModel.refreshLocalStores()
                     },
                     text = {
                         Text(
-                            text = "MV视频 (${totalMvs})",
+                            text = if (videoViewModel.totalVideos > 0) "MV视频 (${videoViewModel.totalVideos})" else "MV视频",
                             fontWeight = if (selectedTab == 5) FontWeight.Bold else FontWeight.Normal,
                             color = if (selectedTab == 5) GreenPrimary else Color.Gray
                         )
@@ -1441,13 +1364,9 @@ fun MainAppScreen(
                 )
             }
 
-            // 搜索框 (在离线音乐、全部曲库与MV视频展示)
-            if (selectedTab == 3 || selectedTab == 4 || selectedTab == 5) {
-                val currentQueryText = when (selectedTab) {
-                    4 -> searchQuery
-                    5 -> mvSearchQuery
-                    else -> offlineSearchQuery
-                }
+            // 搜索框 (在离线音乐与全部曲库展示；MV视频 Tab 已独立拥有目录沉浸与搜索体验)
+            if (selectedTab == 3 || selectedTab == 4) {
+                val currentQueryText = if (selectedTab == 4) searchQuery else offlineSearchQuery
                 OutlinedTextField(
                     value = currentQueryText,
                     onValueChange = { newQuery ->
@@ -1464,18 +1383,6 @@ fun MainAppScreen(
                                     }
                                 }
                             }
-                            5 -> {
-                                mvSearchQuery = newQuery
-                                isDebouncingMvSearch = true
-                                activeMvFetchJob?.cancel()
-                                val version = ++mvQueryVersion
-                                scope.launch {
-                                    delay(400)
-                                    if (isActive && version == mvQueryVersion) {
-                                        executeMvQuery(1, newQuery, append = false, version)
-                                    }
-                                }
-                            }
                             3 -> {
                                 offlineSearchQuery = newQuery
                             }
@@ -1483,11 +1390,8 @@ fun MainAppScreen(
                     },
                     placeholder = {
                         Text(
-                            when (selectedTab) {
-                                4 -> "搜索全库 $totalSongs 首音乐、歌手、专辑、流派..."
-                                5 -> "搜索 $totalMvs 部 MV 视频、歌手..."
-                                else -> "搜索 ${offlineSongs.size} 首本地离线音乐..."
-                            }
+                            if (selectedTab == 4) "搜索全库 $totalSongs 首音乐、歌手、专辑、流派..."
+                            else "搜索 ${offlineSongs.size} 首本地离线音乐..."
                         )
                     },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
@@ -1495,24 +1399,14 @@ fun MainAppScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (currentQueryText.isNotEmpty()) {
                                 IconButton(onClick = {
-                                    when (selectedTab) {
-                                        4 -> {
-                                            searchQuery = ""
-                                            isDebouncingSearch = true
-                                            activeFetchJob?.cancel()
-                                            val version = ++queryVersion
-                                            executeQuery(1, null, append = false, version)
-                                        }
-                                        5 -> {
-                                            mvSearchQuery = ""
-                                            isDebouncingMvSearch = true
-                                            activeMvFetchJob?.cancel()
-                                            val version = ++mvQueryVersion
-                                            executeMvQuery(1, null, append = false, version)
-                                        }
-                                        3 -> {
-                                            offlineSearchQuery = ""
-                                        }
+                                    if (selectedTab == 4) {
+                                        searchQuery = ""
+                                        isDebouncingSearch = true
+                                        activeFetchJob?.cancel()
+                                        val version = ++queryVersion
+                                        executeQuery(1, null, append = false, version)
+                                    } else {
+                                        offlineSearchQuery = ""
                                     }
                                 }) {
                                     Icon(Icons.Default.Close, contentDescription = "清空")
@@ -1536,33 +1430,6 @@ fun MainAppScreen(
                                             ) {
                                                 Text(
                                                     text = audioActiveFilterCount.toString(),
-                                                    color = Color.Black,
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if (selectedTab == 5) {
-                                IconButton(onClick = { mvFilterExpanded = !mvFilterExpanded }) {
-                                    Box(contentAlignment = Alignment.TopEnd) {
-                                        Icon(
-                                            imageVector = Icons.Default.Tune,
-                                            contentDescription = "展开筛选条件",
-                                            tint = if (mvFilterExpanded || mvActiveFilterCount > 0) GreenPrimary else Color.LightGray
-                                        )
-                                        if (mvActiveFilterCount > 0) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(14.dp)
-                                                    .clip(CircleShape)
-                                                    .background(GreenPrimary),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = mvActiveFilterCount.toString(),
                                                     color = Color.Black,
                                                     fontSize = 9.sp,
                                                     fontWeight = FontWeight.Bold
@@ -1743,181 +1610,6 @@ fun MainAppScreen(
                     }
                 }
 
-                // MV 可收缩多 Tag 筛选区（Material 3 FilterChip）
-                if (selectedTab == 5) {
-                    val triggerMvFilterRefresh: () -> Unit = {
-                        activeMvFetchJob?.cancel()
-                        val version = ++mvQueryVersion
-                        executeMvQuery(1, mvSearchQuery, append = false, version)
-                    }
-                    if (mvFilterExpanded) {
-                        val categories = remember(builtInMvCategories, customMvTags) {
-                            (builtInMvCategories + customMvTags).distinct()
-                        }
-                        val qualities = remember { listOf("4K" to "4k", "2160p" to "2160p", "1080p" to "1080p") }
-                        val formats = remember { listOf("MP4" to ".mp4", "MKV" to ".mkv", "TS" to ".ts") }
-
-                        Surface(
-                            color = DarkSurface,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, Color(0xFF2E2E2E)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp)
-                                .padding(bottom = 8.dp)
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                // 第 1 行：类别 Tag
-                                LazyRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    item {
-                                        Text("类别", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp))
-                                    }
-                                    item {
-                                        FilterChip(
-                                            selected = mvSelectedCategory == null,
-                                            onClick = {
-                                                mvSelectedCategory = null
-                                                triggerMvFilterRefresh()
-                                            },
-                                            label = { Text("全部", fontSize = 11.sp) }
-                                        )
-                                    }
-                                    items(categories) { cat ->
-                                        FilterChip(
-                                            selected = mvSelectedCategory == cat,
-                                            onClick = {
-                                                mvSelectedCategory = if (mvSelectedCategory == cat) null else cat
-                                                triggerMvFilterRefresh()
-                                            },
-                                            label = { Text(cat, fontSize = 11.sp) }
-                                        )
-                                    }
-                                }
-
-                                // 第 2 行：画质 / 封装 Tag + 排序
-                                LazyRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    item {
-                                        Text("条件", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp))
-                                    }
-                                    items(qualities) { (label, tokenVal) ->
-                                        FilterChip(
-                                            selected = mvSelectedQuality == tokenVal,
-                                            onClick = {
-                                                mvSelectedQuality = if (mvSelectedQuality == tokenVal) null else tokenVal
-                                                triggerMvFilterRefresh()
-                                            },
-                                            label = { Text(label, fontSize = 11.sp) }
-                                        )
-                                    }
-                                    items(formats) { (label, tokenVal) ->
-                                        FilterChip(
-                                            selected = mvSelectedFormat == tokenVal,
-                                            onClick = {
-                                                mvSelectedFormat = if (mvSelectedFormat == tokenVal) null else tokenVal
-                                                triggerMvFilterRefresh()
-                                            },
-                                            label = { Text(label, fontSize = 11.sp) }
-                                        )
-                                    }
-                                    item {
-                                        FilterChip(
-                                            selected = mvSortDescending,
-                                            onClick = {
-                                                mvSortDescending = !mvSortDescending
-                                                triggerMvFilterRefresh()
-                                            },
-                                            label = { Text(if (mvSortDescending) "名称 Z→A" else "名称 A→Z", fontSize = 11.sp) }
-                                        )
-                                    }
-                                    if (mvActiveFilterCount > 0) {
-                                        item {
-                                            TextButton(
-                                                onClick = {
-                                                    mvSelectedCategory = null
-                                                    mvSelectedQuality = null
-                                                    mvSelectedFormat = null
-                                                    mvSortDescending = false
-                                                    triggerMvFilterRefresh()
-                                                },
-                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                                            ) {
-                                                Text("清空", color = Color(0xFFFF6E6E), fontSize = 11.sp)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if (mvActiveFilterCount > 0) {
-                        // 收起态保留一行紧凑已选 Tag 胶囊，点 × 即可单独取消
-                        LazyRow(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp)
-                                .padding(bottom = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            mvSelectedCategory?.let { cat ->
-                                item {
-                                    FilterChip(
-                                        selected = true,
-                                        onClick = {
-                                            mvSelectedCategory = null
-                                            triggerMvFilterRefresh()
-                                        },
-                                        label = { Text("$cat ×", fontSize = 11.sp) }
-                                    )
-                                }
-                            }
-                            mvSelectedQuality?.let { q ->
-                                item {
-                                    FilterChip(
-                                        selected = true,
-                                        onClick = {
-                                            mvSelectedQuality = null
-                                            triggerMvFilterRefresh()
-                                        },
-                                        label = { Text("${if (q == "4k") "4K" else q} ×", fontSize = 11.sp) }
-                                    )
-                                }
-                            }
-                            mvSelectedFormat?.let { f ->
-                                item {
-                                    FilterChip(
-                                        selected = true,
-                                        onClick = {
-                                            mvSelectedFormat = null
-                                            triggerMvFilterRefresh()
-                                        },
-                                        label = { Text("${f.removePrefix(".").uppercase()} ×", fontSize = 11.sp) }
-                                    )
-                                }
-                            }
-                            if (mvSortDescending) {
-                                item {
-                                    FilterChip(
-                                        selected = true,
-                                        onClick = {
-                                            mvSortDescending = false
-                                            triggerMvFilterRefresh()
-                                        },
-                                        label = { Text("Z→A ×", fontSize = 11.sp) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
             }
 
             when (selectedTab) {
@@ -2085,173 +1777,35 @@ fun MainAppScreen(
                     }
                 }
                 5 -> {
-                    // MV视频列表
-                    val shouldLoadMoreMv = remember {
-                        derivedStateOf {
-                            val lastVisibleIndex = mvListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                            lastVisibleIndex >= mvList.size - 5 && !isMvLoading && !isDebouncingMvSearch && mvList.size < totalMvs
-                        }
-                    }
-
-                    LaunchedEffect(shouldLoadMoreMv.value) {
-                        if (shouldLoadMoreMv.value && !isDebouncingMvSearch) {
-                            val version = mvQueryVersion
-                            executeMvQuery(currentMvPage + 1, confirmedMvQuery, append = true, version)
-                        }
-                    }
-
-                    if (isMvLoading && mvList.isEmpty()) {
-                        LoadingStateView()
-                    } else if (mvError != null && mvList.isEmpty()) {
-                        ErrorRetryView(
-                            message = mvError!!,
-                            onRetry = {
-                                val version = ++mvQueryVersion
-                                executeMvQuery(1, mvSearchQuery, append = false, version)
-                            }
-                        )
-                    } else if (mvList.isEmpty()) {
-                        EmptyStateView(
-                            message = if (confirmedMvQuery.isNotEmpty() || mvActiveFilterCount > 0) {
-                                "未找到匹配的视频，请调整搜索词或筛选条件"
-                            } else {
-                                "暂无 MV 视频\n服务端扫描到视频文件后将在此展示"
-                            }
-                        )
-                    } else {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            mvError?.let { err ->
-                                InlineErrorBanner(
-                                    message = err,
-                                    onRetry = {
-                                        val version = ++mvQueryVersion
-                                        executeMvQuery(1, mvSearchQuery, append = false, version)
-                                    }
-                                )
-                            }
-                            LazyColumn(
-                                state = mvListState,
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(bottom = 16.dp)
-                            ) {
-                                itemsIndexed(mvList) { index, mv ->
-                                    val isFav = favoriteSongIds.contains(mv.id)
-                                    val isDownloaded = remember(mv.id, offlineRefreshTrigger, tokenManager.token) {
-                                        OfflineDownloadManager.isDownloaded(context, tokenManager.serverUrl, tokenManager.username, mv.id)
-                                    }
-                                    val downloadTaskKey = remember(mv.id, tokenManager.serverUrl, tokenManager.username) {
-                                        OfflineDownloadManager.taskKeyFor(tokenManager.serverUrl, tokenManager.username, mv.id)
-                                    }
-                                    val downloadProgress = downloadStates[downloadTaskKey]
-
-                                    ListItem(
-                                        headlineContent = {
-                                            Text(
-                                                text = mv.title ?: "未知 MV",
-                                                color = Color.White,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        },
-                                        supportingContent = {
-                                            val tagPreview = mv.genre?.takeIf { it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) }
-                                            Text(
-                                                text = buildString {
-                                                    append(tagPreview ?: mv.artist ?: "未知艺术家")
-                                                    if (!mv.duration.isNullOrEmpty() && mv.duration != "00:00:00") {
-                                                        append(" • ${mv.duration}")
-                                                    }
-                                                },
-                                                color = Color.Gray,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        },
-                                        leadingContent = {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(44.dp)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(DarkSurface),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.PlayCircleOutline,
-                                                    contentDescription = "播放 MV",
-                                                    tint = GreenPrimary,
-                                                    modifier = Modifier.size(26.dp)
-                                                )
-                                            }
-                                        },
-                                        trailingContent = {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                IconButton(
-                                                    onClick = { videoToEditTags = mv },
-                                                    modifier = Modifier.size(34.dp)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.Label,
-                                                        contentDescription = "编辑标签",
-                                                        tint = if (VideoProgressStore.parseTags(mv.genre).any { it !in builtInMvCategories }) GreenPrimary else Color.Gray,
-                                                        modifier = Modifier.size(19.dp)
-                                                    )
-                                                }
-                                                IconButton(
-                                                    onClick = { toggleFavorite(mv.id) },
-                                                    modifier = Modifier.size(34.dp)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                                        contentDescription = if (isFav) "取消收藏" else "收藏",
-                                                        tint = if (isFav) Color(0xFFE91E63) else Color.Gray,
-                                                        modifier = Modifier.size(20.dp)
-                                                    )
-                                                }
-                                                IconButton(
-                                                    onClick = { songToAddToPlaylist = mv },
-                                                    modifier = Modifier.size(36.dp)
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Default.PlaylistAdd,
-                                                        contentDescription = "添加到歌单",
-                                                        tint = Color.Gray,
-                                                        modifier = Modifier.size(22.dp)
-                                                    )
-                                                }
-                                                SongDownloadAction(
-                                                    isDownloaded = isDownloaded,
-                                                    progress = downloadProgress,
-                                                    onStartDownload = { startDownload(mv) }
-                                                )
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .clickable {
-                                                if (isPlaying) {
-                                                    onPlayPauseClick()
-                                                }
-                                                openVideo(mv, mvList)
-                                            }
-                                            .padding(horizontal = 8.dp)
-                                    )
-                                }
-
-                                if (isMvLoading) {
-                                    item {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(16.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            CircularProgressIndicator(color = GreenPrimary, modifier = Modifier.size(28.dp))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    VideoTabContainer(
+                        viewModel = videoViewModel,
+                        tokenManager = tokenManager,
+                        favoriteSongIds = favoriteSongIds,
+                        offlineRefreshTrigger = offlineRefreshTrigger,
+                        downloadStates = downloadStates,
+                        onPlayVideo = { mv, ctx, candidates ->
+                            if (isPlaying) onPlayPauseClick()
+                            openVideo(
+                                song = mv,
+                                candidates = candidates,
+                                playbackContext = ctx,
+                                startFromBeginning = false
+                            )
+                        },
+                        onRestartVideo = { mv, ctx, candidates ->
+                            if (isPlaying) onPlayPauseClick()
+                            openVideo(
+                                song = mv,
+                                candidates = candidates,
+                                playbackContext = ctx,
+                                startFromBeginning = true
+                            )
+                        },
+                        onToggleFavorite = { toggleFavorite(it) },
+                        onAddToPlaylist = { songToAddToPlaylist = it },
+                        onStartDownload = { startDownload(it) },
+                        onEditTags = { videoToEditTags = it }
+                    )
                 }
                 1 -> {
                     val favSongDtos = favoriteList.mapNotNull { it.mediaFile?.toMediaFileDto() }
@@ -2436,7 +1990,7 @@ fun MainAppScreen(
                                     if (isPlaying) {
                                         onPlayPauseClick()
                                     }
-                                    openVideo(song, songs)
+                                    openVideo(song, songs, playbackContext = VideoPlaybackContext.forPlaylist())
                                 } else {
                                     val audioList = songs.filter { !it.isVideo() }
                                     audioList.forEach { knownSongDetails[it.id] = it }
@@ -2933,7 +2487,13 @@ fun MainAppScreen(
                                                 if (isPlaying) {
                                                     onPlayPauseClick()
                                                 }
-                                                openVideo(song.toMediaFileDto(), offlineDtoList, explicitLocalPath = song.localFilePath)
+                                                val dto = song.toMediaFileDto()
+                                                openVideo(
+                                                    dto,
+                                                    offlineDtoList,
+                                                    explicitLocalPath = song.localFilePath,
+                                                    playbackContext = VideoPlaybackContext.forOffline(dto)
+                                                )
                                             } else {
                                                 val audioList = offlineDtoList.filter { !it.isVideo() }
                                                 val audioIndex = audioList.indexOfFirst { it.id == song.id }
@@ -3285,7 +2845,6 @@ fun MainAppScreen(
         confirmedQuery = ""
         isDebouncingSearch = false
         libraryError = null
-        mvError = null
         favoritesError = null
         playlistsError = null
         historyError = null
@@ -3293,8 +2852,7 @@ fun MainAppScreen(
         loadFavoriteIds()
         val v = ++queryVersion
         executeQuery(1, null, append = false, v)
-        val mvV = ++mvQueryVersion
-        executeMvQuery(1, null, append = false, mvV)
+        videoViewModel.bind(tokenManager)
     }
 
     // 观察 Activity lifecycleScope 完成的 Pocket ID 回调结果（不会因重组取消兑换）
@@ -3329,10 +2887,6 @@ fun MainAppScreen(
                 activeFetchJob = null
                 queryVersion++
 
-                activeMvFetchJob?.cancel()
-                activeMvFetchJob = null
-                mvQueryVersion++
-
                 // 2. 取消所有在途下载任务，阻断旧会话网络与写入
                 OfflineDownloadManager.cancelAllDownloads()
 
@@ -3358,21 +2912,12 @@ fun MainAppScreen(
                 confirmedAudioCriteria = null
                 knownSongDetails.clear()
 
-                mvList.clear()
-                currentMvPage = 1
-                totalMvs = 0
-                mvSearchQuery = ""
-                confirmedMvQuery = ""
-                isDebouncingMvSearch = false
-                mvError = null
-                mvFilterExpanded = false
-                mvSelectedCategory = null
-                mvSelectedQuality = null
-                mvSelectedFormat = null
-                mvSortDescending = false
+                videoViewModel.onSessionCleared()
                 activeVideoSong = null
                 activeVideoLocalPath = null
                 activeVideoPlaylist = emptyList()
+                activeVideoContext = null
+                activeVideoStartFromBeginning = false
 
                 offlineRefreshTrigger++
                 favoriteSongIds = emptySet()
@@ -3404,8 +2949,8 @@ fun MainAppScreen(
         }
         var newTagText by remember(targetVideo.id) { mutableStateOf("") }
         var isSavingTags by remember(targetVideo.id) { mutableStateOf(false) }
-        val suggestedTags = remember(customMvTags, editingTags) {
-            (listOf("精选", "待看", "下饭", "4K珍藏") + customMvTags)
+        val suggestedTags = remember(videoViewModel.customTags, editingTags) {
+            (listOf("精选", "待看", "下饭", "4K珍藏") + videoViewModel.customTags)
                 .distinct()
                 .filter { it !in editingTags }
         }
@@ -3506,19 +3051,10 @@ fun MainAppScreen(
                                     api.updateMedia(targetVideo.id, UpdateMediaRequest(genre = joined))
                                 }
                                 if (resp.isSuccessful) {
-                                    val idx = mvList.indexOfFirst { it.id == targetVideo.id }
-                                    if (idx >= 0) {
-                                        mvList[idx] = mvList[idx].copy(genre = joined)
-                                    }
+                                    videoViewModel.onVideoTagsUpdated(targetVideo.id, joined, finalTags)
                                     if (activeVideoSong?.id == targetVideo.id) {
                                         activeVideoSong = activeVideoSong?.copy(genre = joined)
                                     }
-                                    customMvTags = VideoProgressStore.rememberCustomVideoTags(
-                                        context = context,
-                                        canonicalServerUrl = tokenManager.serverUrl,
-                                        tags = finalTags,
-                                        builtInCategories = builtInMvCategories.toSet()
-                                    )
                                     Toast.makeText(context, "标签已保存", Toast.LENGTH_SHORT).show()
                                     videoToEditTags = null
                                 } else {
@@ -3551,21 +3087,46 @@ fun MainAppScreen(
     // 播放器是 Activity 窗口内的一层全屏浮层（不是独立 Dialog 窗口）：
     // Dialog 窗口会被系统 inset 收窄，导致全屏仍有大黑边，详见 VideoPlayerDialog 注释
     if (activeVideoSong != null) {
+        val currentVideo = activeVideoSong!!
+        val currentCtx = activeVideoContext ?: VideoPlaybackContext.forMediaItem(currentVideo)
         Box(modifier = Modifier.fillMaxSize()) {
             VideoPlayerDialog(
-                song = activeVideoSong!!,
+                song = currentVideo,
                 serverUrl = tokenManager.activeServerUrl,
                 token = tokenManager.token,
+                username = tokenManager.username,
                 localFilePath = activeVideoLocalPath,
                 storageServerUrl = tokenManager.serverUrl,
                 playlist = activeVideoPlaylist,
+                playbackContext = currentCtx,
+                watchRepository = videoViewModel.watchRepository,
+                startFromBeginning = activeVideoStartFromBeginning,
                 onSelectEpisode = { next ->
-                    openVideo(next, activeVideoPlaylist)
+                    openVideo(
+                        song = next,
+                        candidates = activeVideoPlaylist,
+                        playbackContext = currentCtx,
+                        startFromBeginning = false
+                    )
+                },
+                onSelectRecent = { recentRecord ->
+                    openVideo(
+                        song = recentRecord.toMediaFileDto(),
+                        candidates = listOf(recentRecord.toMediaFileDto()),
+                        playbackContext = recentRecord.toPlaybackContext(),
+                        startFromBeginning = false
+                    )
+                },
+                onWatchStateChanged = {
+                    videoViewModel.refreshLocalStores()
                 },
                 onDismiss = {
                     activeVideoSong = null
                     activeVideoLocalPath = null
                     activeVideoPlaylist = emptyList()
+                    activeVideoContext = null
+                    activeVideoStartFromBeginning = false
+                    videoViewModel.refreshLocalStores()
                 }
             )
         }
