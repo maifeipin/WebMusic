@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using WebMusic.Backend.Common;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Models;
 using WebMusic.Backend.Services;
@@ -13,11 +15,15 @@ namespace WebMusic.Backend.Controllers;
 public class UsersController : ControllerBase
 {
     private readonly AppDbContext _context;
+    private readonly IOptionsMonitor<OidcAuthSettings> _oidcSettingsMonitor;
 
-    public UsersController(AppDbContext context)
+    public UsersController(AppDbContext context, IOptionsMonitor<OidcAuthSettings> oidcSettingsMonitor)
     {
         _context = context;
+        _oidcSettingsMonitor = oidcSettingsMonitor;
     }
+
+    private bool IsPasswordManagementDisabled => !_oidcSettingsMonitor.CurrentValue.EffectiveLegacyPasswordLoginEnabled;
 
     // LIST USERS
     [HttpGet]
@@ -33,6 +39,9 @@ public class UsersController : ControllerBase
     [HttpDelete("{id}")]
     public async Task<IActionResult> DeleteUser(int id)
     {
+        if (IsPasswordManagementDisabled)
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "User management is disabled while Pocket ID SSO is enabled." });
+
         var user = await _context.Users.FindAsync(id);
         if (user == null) return NotFound("User not found");
 
@@ -47,6 +56,9 @@ public class UsersController : ControllerBase
     [HttpPost]
     public async Task<IActionResult> CreateUser([FromBody] CreateUserRequest req)
     {
+        if (IsPasswordManagementDisabled)
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "User creation is disabled while Pocket ID SSO is enabled." });
+
         if (string.IsNullOrWhiteSpace(req.Username) || string.IsNullOrWhiteSpace(req.Password))
             return BadRequest("Username and Password are required.");
         if (req.Password.Length < 12)
@@ -72,6 +84,9 @@ public class UsersController : ControllerBase
     [HttpPost("{id}/reset-password")]
     public async Task<IActionResult> ResetPassword(int id, [FromBody] ResetPasswordRequest req)
     {
+        if (IsPasswordManagementDisabled)
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Password reset is disabled while Pocket ID SSO is enabled." });
+
         var user = await _context.Users.FindAsync(id);
         if (user == null) return NotFound("User not found");
 

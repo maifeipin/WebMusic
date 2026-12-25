@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { usePlayer, type Song } from '../context/PlayerContext';
 import { useAuth } from '../context/AuthContext';
+import { createStreamTicket } from '../services/api';
 import { Pagination } from './Pagination';
 import { TaxonomyTreeSidebar } from './TaxonomyTreeSidebar';
 import { VirtualCollectionsPanel } from './VirtualCollectionsPanel';
@@ -48,7 +49,8 @@ const PERSON_ROLES = ['Singer', 'Featured', 'Composer', 'Speaker', 'Narrator', '
 
 export function CatalogExplorer() {
     const { playSong, playQueue } = usePlayer();
-    const { token } = useAuth();
+    const { isAuthenticated, authType } = useAuth();
+    const [legacyVideoTicket, setLegacyVideoTicket] = useState<{ fileId: number; ticket: string } | null>(null);
 
     const [activeTab, setActiveTab] = useState<ExplorerTab>('search');
 
@@ -97,6 +99,21 @@ export function CatalogExplorer() {
 
     // Video preview modal state
     const [videoPreview, setVideoPreview] = useState<{ title: string; fileId: number } | null>(null);
+
+    // In legacy JWT dev mode, <video> cannot attach Authorization headers, so mint a single-media stream_ticket.
+    useEffect(() => {
+        if (!videoPreview || !isAuthenticated || authType !== 'legacy_jwt') {
+            setLegacyVideoTicket(null);
+            return;
+        }
+        let cancelled = false;
+        createStreamTicket(videoPreview.fileId)
+            .then((res) => {
+                if (!cancelled) setLegacyVideoTicket({ fileId: videoPreview.fileId, ticket: res.ticket });
+            })
+            .catch((err) => console.error('Failed to acquire legacy video stream ticket', err));
+        return () => { cancelled = true; };
+    }, [videoPreview?.fileId, isAuthenticated, authType]);
 
     const loadTaxonomy = useCallback(async () => {
         try {
@@ -1097,7 +1114,7 @@ export function CatalogExplorer() {
             </div>
 
             {/* Video Stream Preview Modal */}
-            {videoPreview && token && (
+            {videoPreview && isAuthenticated && (
                 <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4">
                     <div className="bg-gray-900 border border-gray-800 rounded-2xl w-full max-w-4xl overflow-hidden shadow-2xl">
                         <div className="flex items-center justify-between px-4 py-3 border-b border-gray-800">
@@ -1110,12 +1127,22 @@ export function CatalogExplorer() {
                                 <X size={18} />
                             </button>
                         </div>
-                        <video
-                            controls
-                            autoPlay
-                            className="w-full max-h-[75vh] bg-black"
-                            src={`/api/media/stream/${videoPreview.fileId}?access_token=${token}`}
-                        />
+                        {(() => {
+                            if (authType === 'legacy_jwt' && (!legacyVideoTicket || legacyVideoTicket.fileId !== videoPreview.fileId)) {
+                                return <div className="p-8 text-center text-gray-400 text-sm">Loading video stream...</div>;
+                            }
+                            const videoSrc = authType === 'legacy_jwt' && legacyVideoTicket
+                                ? `/api/media/stream/${videoPreview.fileId}?stream_ticket=${encodeURIComponent(legacyVideoTicket.ticket)}`
+                                : `/api/media/stream/${videoPreview.fileId}`;
+                            return (
+                                <video
+                                    controls
+                                    autoPlay
+                                    className="w-full max-h-[75vh] bg-black"
+                                    src={videoSrc}
+                                />
+                            );
+                        })()}
                     </div>
                 </div>
             )}

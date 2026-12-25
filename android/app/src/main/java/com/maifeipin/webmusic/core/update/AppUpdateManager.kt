@@ -122,13 +122,11 @@ object AppUpdateManager {
             append("&packageName=").append(Uri.encode(context.packageName))
         }
 
+        // /api/app/version 是匿名公开接口，不附带管理员会话令牌
         val request = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
             .header("Cache-Control", "no-cache")
-            .apply {
-                if (!token.isNullOrEmpty()) header("Authorization", "Bearer $token")
-            }
             .build()
 
         client.newCall(request).execute().use { response ->
@@ -198,11 +196,11 @@ object AppUpdateManager {
         retryUpdateTransfer {
             // 3. 断点续传
             var existing = if (partial.exists()) partial.length() else 0L
+            // /api/app/download/* 是匿名公开安装包分发接口，不附带管理员会话令牌
             val requestBuilder = Request.Builder()
                 .url(url)
                 .header("Accept-Encoding", "identity")
                 .apply {
-                    if (!token.isNullOrEmpty() && Uri.parse(url).host == Uri.parse(serverUrl).host) header("Authorization", "Bearer $token")
                     if (existing > 0L) header("Range", "bytes=$existing-")
                 }
 

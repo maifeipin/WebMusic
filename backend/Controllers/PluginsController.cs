@@ -14,15 +14,46 @@ namespace WebMusic.Backend.Controllers;
 [Authorize]
 public class PluginsController : ControllerBase
 {
+    private static readonly HashSet<string> BlockedForwardRequestHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Host",
+        "Content-Type",
+        "Content-Length",
+        "Cookie",
+        "Authorization",
+        "X-CSRF-Token",
+        "Origin",
+        "Referer",
+        "X-Forwarded-For",
+        "X-Forwarded-Proto",
+        "X-Forwarded-Host",
+        "X-Real-IP"
+    };
+
+    private static readonly HashSet<string> BlockedForwardResponseHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Set-Cookie",
+        "Transfer-Encoding",
+        "Connection",
+        "Keep-Alive",
+        "Proxy-Authenticate",
+        "Proxy-Authorization",
+        "TE",
+        "Trailers",
+        "Upgrade"
+    };
+
     private readonly AppDbContext _context;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<PluginsController> _logger;
+    private readonly IHostEnvironment _env;
 
-    public PluginsController(AppDbContext context, IHttpClientFactory httpClientFactory, ILogger<PluginsController> logger)
+    public PluginsController(AppDbContext context, IHttpClientFactory httpClientFactory, ILogger<PluginsController> logger, IHostEnvironment env)
     {
         _context = context;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
+        _env = env;
     }
 
     [HttpGet]
@@ -86,13 +117,10 @@ public class PluginsController : ControllerBase
                  requestMessage.Content.Headers.TryAddWithoutValidation("Content-Type", Request.Headers["Content-Type"].ToArray());
         }
 
-        // Copy Headers (Selectively)
-        // Don't forward Host or Length
+        // Copy Headers (Selectively — NEVER forward admin Cookie, Authorization, CSRF, or proxy headers)
         foreach (var header in Request.Headers)
         {
-            if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) || 
-                header.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) ||
-                header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+            if (BlockedForwardRequestHeaders.Contains(header.Key)) continue;
                 
             requestMessage.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
         }
@@ -101,16 +129,18 @@ public class PluginsController : ControllerBase
         {
             var response = await client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead);
             
-            // Stream back response
+            // Stream back response (strip Set-Cookie & hop-by-hop headers)
             Response.StatusCode = (int)response.StatusCode;
             
             foreach (var header in response.Headers)
             {
+                if (BlockedForwardResponseHeaders.Contains(header.Key)) continue;
                 Response.Headers[header.Key] = header.Value.ToArray();
             }
             foreach (var header in response.Content.Headers)
             {
-                 Response.Headers[header.Key] = header.Value.ToArray();
+                if (BlockedForwardResponseHeaders.Contains(header.Key)) continue;
+                Response.Headers[header.Key] = header.Value.ToArray();
             }
 
             var stream = await response.Content.ReadAsStreamAsync();
@@ -118,8 +148,8 @@ public class PluginsController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, $"Plugin Proxy Failed for {targetUrl}");
-            return StatusCode(502, $"Plugin Proxy Error: {ex.Message}");
+            _logger.LogError(ex, "Plugin Proxy Failed for plugin {PluginId}", id);
+            return StatusCode(502, _env.IsDevelopment() ? $"Plugin Proxy Error: {ex.Message}" : "Plugin upstream unavailable.");
         }
     }
 }

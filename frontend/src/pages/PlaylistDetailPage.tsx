@@ -418,7 +418,7 @@ export default function PlaylistDetailPage() {
                                         Copy Link
                                     </button>
                                     <button
-                                        onClick={() => window.open(shareResult.url, '_blank')}
+                                        onClick={() => window.open(shareResult.url, '_blank', 'noopener,noreferrer')}
                                         className="flex-1 px-4 py-3 bg-gray-700 hover:bg-gray-600 text-white rounded-lg font-medium flex items-center justify-center gap-2 transition"
                                     >
                                         <ExternalLink size={18} />

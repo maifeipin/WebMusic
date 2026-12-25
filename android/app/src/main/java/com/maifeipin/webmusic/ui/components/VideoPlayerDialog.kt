@@ -82,7 +82,10 @@ import androidx.media3.exoplayer.source.ForwardingTimeline
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.AdtsExtractor
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.maifeipin.webmusic.core.cache.MediaCacheManager
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
@@ -120,6 +123,7 @@ fun VideoPlayerDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
     // 打开视频播放器时自动收起搜索框软键盘，避免键盘遮挡底部画面与控制栏
@@ -685,13 +689,15 @@ fun VideoPlayerDialog(
                     Button(
                         onClick = {
                             exoPlayer.pause()
-                            openInExternalPlayer(
-                                context = context,
-                                song = song,
-                                serverUrl = serverUrl,
-                                token = token,
-                                localFilePath = localFilePath
-                            )
+                            scope.launch {
+                                openInExternalPlayer(
+                                    context = context,
+                                    song = song,
+                                    serverUrl = serverUrl,
+                                    token = token,
+                                    localFilePath = localFilePath
+                                )
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = GreenPrimary,
@@ -764,13 +770,15 @@ fun VideoPlayerDialog(
                     IconButton(
                         onClick = {
                             exoPlayer.pause()
-                            openInExternalPlayer(
-                                context = context,
-                                song = song,
-                                serverUrl = serverUrl,
-                                token = token,
-                                localFilePath = localFilePath
-                            )
+                            scope.launch {
+                                openInExternalPlayer(
+                                    context = context,
+                                    song = song,
+                                    serverUrl = serverUrl,
+                                    token = token,
+                                    localFilePath = localFilePath
+                                )
+                            }
                         }
                     ) {
                         Icon(
@@ -1465,8 +1473,34 @@ private fun resolveVideoMimeType(filePath: String?): String {
     }
 }
 
-/** 构造本地 FileProvider URI 或带鉴权参数的远端流地址，交由系统/第三方播放器打开。 */
-private fun openInExternalPlayer(
+/**
+ * 申请单曲目、短时效、受主会话吊销约束的签名流票据（避免把主会话 Bearer Token 暴露到 URL / 外部播放器 Intent）。
+ */
+private suspend fun resolveScopedStreamUrl(
+    serverUrl: String,
+    mediaId: Int,
+    token: String?
+): Result<String> {
+    val base = "${serverUrl.trimEnd('/')}/api/media/stream/$mediaId"
+    if (token.isNullOrBlank()) {
+        return Result.failure(IllegalStateException("尚未登录，无法播放远端视频"))
+    }
+    return try {
+        val res = withContext(Dispatchers.IO) {
+            WebMusicNetwork.createApi(serverUrl, token, readTimeoutSeconds = 15).createStreamTicket(mediaId)
+        }
+        if (res.ticket.isBlank()) {
+            Result.failure(IllegalStateException("服务端未返回有效流媒体票据"))
+        } else {
+            Result.success("$base?stream_ticket=${Uri.encode(res.ticket)}")
+        }
+    } catch (ex: Exception) {
+        Result.failure(ex)
+    }
+}
+
+/** 构造本地 FileProvider URI 或带单曲目签名票据的远端流地址，交由系统/第三方播放器打开。 */
+private suspend fun openInExternalPlayer(
     context: Context,
     song: MediaFileDto,
     serverUrl: String,
@@ -1490,8 +1524,12 @@ private fun openInExternalPlayer(
     } else {
         null
     } ?: run {
-        val base = "${serverUrl.trimEnd('/')}/api/media/stream/${song.id}"
-        val url = if (!token.isNullOrBlank()) "$base?access_token=${Uri.encode(token)}" else base
+        val resolved = resolveScopedStreamUrl(serverUrl, song.id, token)
+        val url = resolved.getOrElse { err ->
+            Log.e(FULLSCREEN_TAG, "Failed to obtain scoped stream ticket for external player", err)
+            Toast.makeText(context, "获取视频播放票据失败：${err.message ?: "请重新登录"}", Toast.LENGTH_SHORT).show()
+            return
+        }
         Uri.parse(url)
     }
 
@@ -1562,6 +1600,27 @@ private fun VlcVideoPlayerView(
     var isSeeking by remember { mutableStateOf(false) }
     var savedVideoTrackId by remember { mutableIntStateOf(-1) }
     var surfaceEpoch by remember { mutableIntStateOf(0) }
+    var remoteTicketUrl by remember(song.id, localFilePath, retryTrigger, serverUrl, token) {
+        mutableStateOf<String?>(null)
+    }
+
+    LaunchedEffect(song.id, localFilePath, retryTrigger, serverUrl, token) {
+        if (!localFilePath.isNullOrEmpty()) {
+            remoteTicketUrl = null
+            return@LaunchedEffect
+        }
+        isBufferingLocal = true
+        onBufferingChanged(true)
+        val resolved = resolveScopedStreamUrl(serverUrl, song.id, token)
+        resolved.onSuccess { url ->
+            remoteTicketUrl = url
+        }.onFailure { err ->
+            Log.e(FULLSCREEN_TAG, "Failed to obtain stream ticket for LibVLC song=${song.id}", err)
+            isBufferingLocal = false
+            onBufferingChanged(false)
+            onError("获取视频流票据失败：${err.message ?: "请检查登录状态"}")
+        }
+    }
 
     val libVlc = remember {
         LibVLC(
@@ -1644,8 +1703,11 @@ private fun VlcVideoPlayerView(
         }
     }
 
-    // 绑定事件监听并加载媒体（本地文件 / content:// / 远端鉴权流）
-    DisposableEffect(song.id, localFilePath, retryTrigger, vlcPlayer) {
+    // 绑定事件监听并加载媒体（本地文件 / content:// / 带单曲目签名票据的远端流）
+    DisposableEffect(song.id, localFilePath, remoteTicketUrl, retryTrigger, vlcPlayer) {
+        if (localFilePath.isNullOrEmpty() && remoteTicketUrl.isNullOrBlank()) {
+            return@DisposableEffect onDispose { }
+        }
         var pfd: ParcelFileDescriptor? = null
         val initialResumeMs = VideoProgressStore.getSavedPositionMs(context, storageServerUrl, song.id)
         var restoredInitialSeek = false
@@ -1776,8 +1838,7 @@ private fun VlcVideoPlayerView(
                     Media(libVlc, trimmed.removePrefix("file://"))
                 }
             } else {
-                val base = "${serverUrl.trimEnd('/')}/api/media/stream/${song.id}"
-                val url = if (!token.isNullOrBlank()) "$base?access_token=${Uri.encode(token)}" else base
+                val url = remoteTicketUrl ?: throw IllegalStateException("视频流票据未就绪")
                 Media(libVlc, Uri.parse(url))
             }
             media.setHWDecoderEnabled(true, false)

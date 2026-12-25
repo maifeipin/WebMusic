@@ -227,11 +227,10 @@ object OfflineDownloadManager {
             onProgress(0f)
 
             val streamUrl = "${session.serverUrl}/api/media/stream/${song.id}"
-            // 使用凭据快照创建独立的网络客户端，防止后续切账号时混用
+            // 使用凭据快照创建独立的网络客户端（内置 VPN Socket 绑定与传输安全拦截器）
             val client = WebMusicNetwork.createClientWithToken(session.token)
             val request = Request.Builder()
                 .url(streamUrl)
-                .addHeader("Authorization", "Bearer ${session.token}")
                 .build()
 
             val newCall = client.newCall(request)

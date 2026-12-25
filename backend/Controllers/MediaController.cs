@@ -22,6 +22,7 @@ public class MediaController : ControllerBase
     private readonly IShareAccessService _shareAccess;
     private readonly IMediaReplicaSelectorService _replicaSelector;
     private readonly IStorageReadRouter? _readRouter;
+    private readonly IStreamTicketService? _streamTicketService;
 
     public MediaController(
         AppDbContext context,
@@ -30,7 +31,8 @@ public class MediaController : ControllerBase
         DataManagementService dataService,
         IShareAccessService shareAccess,
         IMediaReplicaSelectorService? replicaSelector = null,
-        IStorageReadRouter? readRouter = null)
+        IStorageReadRouter? readRouter = null,
+        IStreamTicketService? streamTicketService = null)
     {
         _context = context;
         _smbService = smbService;
@@ -39,6 +41,7 @@ public class MediaController : ControllerBase
         _shareAccess = shareAccess;
         _replicaSelector = replicaSelector ?? new MediaReplicaSelectorService(context);
         _readRouter = readRouter;
+        _streamTicketService = streamTicketService;
     }
 
     private (Stream? Stream, string Backend) OpenMediaStream(ScanSource source, MediaFile media)
@@ -785,11 +788,80 @@ public class MediaController : ControllerBase
         }
     }
 
-    [HttpGet("stream/{id}")]
-    public async Task<IActionResult> StreamFile(int id, [FromQuery] bool transcode = false, [FromQuery] double startTime = 0)
+    [HttpPost("stream/{id}/ticket")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> CreateStreamTicket(int id)
     {
+        if (_streamTicketService == null)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Stream tickets are not configured." });
+
         var userId = GetUserId();
         var isAdmin = User.IsInRole("Admin");
+
+        var media = await _context.MediaFiles
+            .Include(m => m.StorageEndpoint)
+            .Include(m => m.ScanSource)
+            .FirstOrDefaultAsync(m => m.Id == id);
+
+        if (media == null || (media.ScanSource == null && media.StorageEndpoint == null))
+            return NotFound();
+
+        var hasAccess = media.StorageEndpoint != null
+            ? (isAdmin || media.StorageEndpoint.UserId == null || media.StorageEndpoint.UserId == userId)
+            : (media.ScanSource != null && CanAccess(media.ScanSource));
+        if (!hasAccess) return Forbid();
+
+        var sessionHash = User.FindFirst(WebMusicAuthSchemes.ClaimSessionHash)?.Value;
+        var grant = _streamTicketService.IssueTicket(id, userId, isAdmin, sessionHash);
+        return Ok(new
+        {
+            ticket = grant.Ticket,
+            expiresAt = grant.ExpiresAtUtc,
+            expiresAtEpochSec = new DateTimeOffset(grant.ExpiresAtUtc).ToUnixTimeSeconds()
+        });
+    }
+
+    [AllowAnonymous]
+    [HttpGet("stream/{id}")]
+    public async Task<IActionResult> StreamFile(
+        int id,
+        [FromQuery] bool transcode = false,
+        [FromQuery] double startTime = 0,
+        [FromQuery(Name = "stream_ticket")] string? streamTicket = null)
+    {
+        int userId;
+        bool isAdmin;
+
+        if (!string.IsNullOrWhiteSpace(streamTicket))
+        {
+            if (_streamTicketService == null) return Unauthorized();
+            ValidatedStreamTicket? validatedTicket;
+            try
+            {
+                validatedTicket = await _streamTicketService.ValidateTicketAsync(streamTicket, id, HttpContext.RequestAborted);
+            }
+            catch (Exception)
+            {
+                Response.Headers["Cache-Control"] = "no-store";
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                {
+                    error = "auth_storage_unavailable",
+                    message = "Authentication storage is temporarily unavailable. Please retry."
+                });
+            }
+            if (validatedTicket == null) return Unauthorized();
+            userId = validatedTicket.UserId;
+            isAdmin = validatedTicket.IsAdmin;
+        }
+        else if (User.Identity?.IsAuthenticated == true && !User.IsInRole("Worker"))
+        {
+            userId = GetUserId();
+            isAdmin = User.IsInRole("Admin");
+        }
+        else
+        {
+            return Unauthorized();
+        }
 
         var media = await _context.MediaFiles
             .Include(m => m.StorageEndpoint)
@@ -802,7 +874,7 @@ public class MediaController : ControllerBase
         // Check access on StorageEndpoint (if bound) or legacy ScanSource.
         var hasAccess = media.StorageEndpoint != null
             ? (isAdmin || media.StorageEndpoint.UserId == null || media.StorageEndpoint.UserId == userId)
-            : (media.ScanSource != null && CanAccess(media.ScanSource));
+            : (media.ScanSource != null && (media.ScanSource.UserId == null || media.ScanSource.UserId == userId || isAdmin));
         if (!hasAccess) return Forbid();
 
         MediaFile? resolvedMedia = null;
@@ -1324,9 +1396,21 @@ public class MediaController : ControllerBase
     [HttpGet("cover/{fileName}")]
     public IActionResult GetCover(string fileName)
     {
-        var folder = Path.Combine(Directory.GetCurrentDirectory(), "data", "covers");
-        var filePath = Path.Combine(folder, fileName);
-        
+        if (string.IsNullOrWhiteSpace(fileName) ||
+            fileName.Contains('/') ||
+            fileName.Contains('\\') ||
+            fileName.Contains(".."))
+        {
+            return BadRequest("Invalid cover filename");
+        }
+
+        var folder = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "data", "covers"));
+        var filePath = Path.GetFullPath(Path.Combine(folder, fileName));
+        if (!filePath.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            return BadRequest("Invalid cover filename");
+        }
+
         if (!System.IO.File.Exists(filePath)) return NotFound();
         
         var ext = Path.GetExtension(fileName).ToLower();

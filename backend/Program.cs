@@ -1,11 +1,17 @@
+using System.Net;
 using System.Text;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.EntityFrameworkCore;
-using Microsoft.IdentityModel.Tokens;
-using WebMusic.Backend.Data;
-using System.Threading.Tasks;
-using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
+using WebMusic.Backend.Common;
+using WebMusic.Backend.Data;
+using WebMusic.Backend.Services;
 
 // EF tooling must not execute migration/bootstrap code from this top-level
 // program. AppDbContextFactory supplies the design-time context instead.
@@ -85,9 +91,64 @@ if (builder.Environment.IsProduction() && (jwtKey.Length < 32 || jwtKey.StartsWi
     throw new InvalidOperationException("A unique JWT_KEY of at least 32 characters is required in production.");
 }
 
-// Authentication
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(options =>
+// Pocket ID OIDC Settings + startup fail-closed validation
+builder.Services.Configure<OidcAuthSettings>(builder.Configuration.GetSection(OidcAuthSettings.SectionName));
+var oidcStartupSettings = builder.Configuration.GetSection(OidcAuthSettings.SectionName).Get<OidcAuthSettings>() ?? new OidcAuthSettings();
+oidcStartupSettings.ValidateOrThrow(builder.Environment.IsProduction());
+
+// Reverse proxy headers (trusted loopback, RFC1918 private networks, and Tailscale CGNAT 100.64.0.0/10)
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto | ForwardedHeaders.XForwardedHost;
+    options.ForwardLimit = 2;
+    options.KnownNetworks.Add(new Microsoft.AspNetCore.HttpOverrides.IPNetwork(IPAddress.Parse("10.0.0.0"), 8));
+    options.KnownNetworks.Add(new Microsoft.AspNetCore.HttpOverrides.IPNetwork(IPAddress.Parse("172.16.0.0"), 12));
+    options.KnownNetworks.Add(new Microsoft.AspNetCore.HttpOverrides.IPNetwork(IPAddress.Parse("192.168.0.0"), 16));
+    options.KnownNetworks.Add(new Microsoft.AspNetCore.HttpOverrides.IPNetwork(IPAddress.Parse("100.64.0.0"), 10));
+});
+
+// Authentication: Smart policy scheme routes opaque OIDC session tokens/cookies to OidcSession
+// and JWT tokens (Worker-only when LegacyJwtEnabled=false) to JwtBearer.
+builder.Services.AddAuthentication(options =>
+    {
+        options.DefaultScheme = WebMusicAuthSchemes.Smart;
+        options.DefaultAuthenticateScheme = WebMusicAuthSchemes.Smart;
+        options.DefaultChallengeScheme = WebMusicAuthSchemes.Smart;
+    })
+    .AddPolicyScheme(WebMusicAuthSchemes.Smart, "Smart OIDC/Worker Auth", options =>
+    {
+        options.ForwardDefaultSelector = context =>
+        {
+            var settings = context.RequestServices.GetRequiredService<IOptionsMonitor<OidcAuthSettings>>().CurrentValue;
+            if (!settings.Enabled)
+            {
+                return JwtBearerDefaults.AuthenticationScheme;
+            }
+
+            if (context.Request.Headers.TryGetValue("Authorization", out var authValues))
+            {
+                var raw = authValues.ToString();
+                if (raw.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    var token = raw.Substring("Bearer ".Length).Trim();
+                    if (token.Contains('.'))
+                    {
+                        return JwtBearerDefaults.AuthenticationScheme;
+                    }
+                    return WebMusicAuthSchemes.OidcSession;
+                }
+            }
+
+            if (settings.EffectiveLegacyJwtEnabled && !string.IsNullOrEmpty(context.Request.Query["access_token"]))
+            {
+                return JwtBearerDefaults.AuthenticationScheme;
+            }
+
+            return WebMusicAuthSchemes.OidcSession;
+        };
+    })
+    .AddScheme<AuthenticationSchemeOptions, OidcSessionAuthenticationHandler>(WebMusicAuthSchemes.OidcSession, _ => { })
+    .AddJwtBearer(JwtBearerDefaults.AuthenticationScheme, options =>
     {
         options.TokenValidationParameters = new TokenValidationParameters
         {
@@ -99,35 +160,108 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ValidAudience = jwtAudience,
             IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey))
         };
-        
+
         options.Events = new JwtBearerEvents
         {
             OnMessageReceived = context =>
             {
+                var settings = context.HttpContext.RequestServices.GetRequiredService<IOptionsMonitor<OidcAuthSettings>>().CurrentValue;
+                if (!settings.EffectiveLegacyJwtEnabled)
+                {
+                    return Task.CompletedTask;
+                }
+
                 var accessToken = context.Request.Query["access_token"];
                 var path = context.HttpContext.Request.Path;
-                
-                // Read token from query string for Stream and File Download endpoints
-                if (!string.IsNullOrEmpty(accessToken) && 
+
+                // Legacy query token is strictly limited to LegacyJwtEnabled=true mode
+                if (!string.IsNullOrEmpty(accessToken) &&
                     (path.StartsWithSegments("/api/media/stream") || path.StartsWithSegments("/api/files/download")))
                 {
                     context.Token = accessToken;
+                }
+                return Task.CompletedTask;
+            },
+            OnTokenValidated = context =>
+            {
+                var settings = context.HttpContext.RequestServices.GetRequiredService<IOptionsMonitor<OidcAuthSettings>>().CurrentValue;
+                if (!settings.EffectiveLegacyJwtEnabled)
+                {
+                    var isWorker = context.Principal?.IsInRole("Worker") == true
+                                   && !string.IsNullOrWhiteSpace(context.Principal.FindFirst("worker_node")?.Value);
+                    if (!isWorker)
+                    {
+                        context.Fail("Legacy JWT authentication is disabled.");
+                    }
                 }
                 return Task.CompletedTask;
             }
         };
     });
 
-// CORS
-builder.Services.AddCors(options =>
+// Authorization: strictly isolate Worker nodes to WorkerEnrichmentController only.
+builder.Services.AddAuthorization(options =>
 {
-    options.AddPolicy("AllowAll", policy =>
+    options.DefaultPolicy = new AuthorizationPolicyBuilder()
+        .RequireAuthenticatedUser()
+        .RequireAssertion(ctx => !ctx.User.IsInRole("Worker"))
+        .Build();
+
+    options.AddPolicy(WebMusicAuthSchemes.WorkerOnlyPolicy, policy =>
     {
-        policy.AllowAnyOrigin()
-              .AllowAnyMethod()
-              .AllowAnyHeader();
+        policy.AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme);
+        policy.RequireAuthenticatedUser();
+        policy.RequireRole("Worker");
     });
 });
+
+// CORS: lock down origins when OIDC cookie auth is enabled.
+builder.Services.AddCors(options =>
+{
+    if (oidcStartupSettings.Enabled)
+    {
+        var origins = oidcStartupSettings.GetAllowedOriginSet();
+        if (builder.Environment.IsDevelopment())
+        {
+            origins.Add("http://localhost:5173");
+            origins.Add("http://127.0.0.1:5173");
+        }
+
+        options.AddPolicy("WebMusicCors", policy =>
+        {
+            if (origins.Count > 0)
+            {
+                policy.WithOrigins(origins.ToArray())
+                      .AllowAnyMethod()
+                      .AllowAnyHeader()
+                      .AllowCredentials();
+            }
+        });
+    }
+    else
+    {
+        options.AddPolicy("WebMusicCors", policy =>
+        {
+            policy.AllowAnyOrigin()
+                  .AllowAnyMethod()
+                  .AllowAnyHeader();
+        });
+    }
+});
+
+// Pocket ID OIDC Services
+builder.Services.AddHttpClient(OidcProviderClient.HttpClientName, client =>
+    {
+        client.Timeout = TimeSpan.FromSeconds(15);
+    })
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false
+    });
+builder.Services.AddScoped<IOidcSessionService, OidcSessionService>();
+builder.Services.AddSingleton<IOidcProviderClient, OidcProviderClient>();
+builder.Services.AddScoped<IStreamTicketService, StreamTicketService>();
+builder.Services.AddHostedService<OidcCleanupHostedService>();
 
 // Services
 builder.Services.AddScoped<WebMusic.Backend.Services.ISmbService, WebMusic.Backend.Services.SmbService>();
@@ -764,38 +898,24 @@ if (args.Contains("reconcile-media-items", StringComparer.OrdinalIgnoreCase))
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    db.Database.Migrate();
+    if (db.Database.IsSqlite())
+    {
+        db.Database.EnsureCreated();
+    }
+    else
+    {
+        db.Database.Migrate();
+    }
 
     if (!db.Users.Any())
     {
-        var adminUsername = builder.Configuration["BootstrapAdmin:Username"];
-        var adminPassword = builder.Configuration["BootstrapAdmin:Password"];
-        if (string.IsNullOrWhiteSpace(adminUsername) || string.IsNullOrWhiteSpace(adminPassword) || adminPassword.Length < 12)
+        if (oidcStartupSettings.Enabled && !oidcStartupSettings.EffectiveLegacyPasswordLoginEnabled)
         {
-            throw new InvalidOperationException("The first startup requires BOOTSTRAP_ADMIN_USERNAME and a BOOTSTRAP_ADMIN_PASSWORD of at least 12 characters.");
-        }
-
-        db.Users.Add(new WebMusic.Backend.Models.User
-        {
-            Username = adminUsername,
-            PasswordHash = WebMusic.Backend.Services.PasswordService.Hash(adminPassword),
-            IsAdmin = true
-        });
-        db.SaveChanges();
-    }
-
-    // 1. Maintain Legacy Enrichment Bot as Admin (for existing run_enrichment_task.sh)
-    var botUsername = builder.Configuration["AutomationBot:Username"] ?? "enrichment-bot";
-    var botPassword = builder.Configuration["AutomationBot:Password"] ?? Environment.GetEnvironmentVariable("ENRICHMENT_BOT_PASSWORD");
-    if (!string.IsNullOrWhiteSpace(botPassword) && botPassword.Length >= 12)
-    {
-        var botUser = db.Users.FirstOrDefault(u => u.Username == botUsername);
-        if (botUser == null)
-        {
+            // SSO-only fresh bootstrap: create the local admin record with a random unusable password hash.
             db.Users.Add(new WebMusic.Backend.Models.User
             {
-                Username = botUsername,
-                PasswordHash = WebMusic.Backend.Services.PasswordService.Hash(botPassword),
+                Username = oidcStartupSettings.LocalAdminUsername,
+                PasswordHash = WebMusic.Backend.Services.PasswordService.Hash(OidcSessionService.GenerateRandomToken(48)),
                 IsAdmin = true,
                 Role = "Admin"
             });
@@ -803,10 +923,50 @@ using (var scope = app.Services.CreateScope())
         }
         else
         {
-            botUser.PasswordHash = WebMusic.Backend.Services.PasswordService.Hash(botPassword);
-            botUser.Role = "Admin";
-            botUser.IsAdmin = true;
+            var adminUsername = builder.Configuration["BootstrapAdmin:Username"];
+            var adminPassword = builder.Configuration["BootstrapAdmin:Password"];
+            if (string.IsNullOrWhiteSpace(adminUsername) || string.IsNullOrWhiteSpace(adminPassword) || adminPassword.Length < 12)
+            {
+                throw new InvalidOperationException("The first startup requires BOOTSTRAP_ADMIN_USERNAME and a BOOTSTRAP_ADMIN_PASSWORD of at least 12 characters.");
+            }
+
+            db.Users.Add(new WebMusic.Backend.Models.User
+            {
+                Username = adminUsername,
+                PasswordHash = WebMusic.Backend.Services.PasswordService.Hash(adminPassword),
+                IsAdmin = true,
+                Role = "Admin"
+            });
             db.SaveChanges();
+        }
+    }
+
+    // 1. Maintain Legacy Enrichment Bot as Admin ONLY when legacy password login is still enabled
+    if (oidcStartupSettings.EffectiveLegacyPasswordLoginEnabled)
+    {
+        var botUsername = builder.Configuration["AutomationBot:Username"] ?? "enrichment-bot";
+        var botPassword = builder.Configuration["AutomationBot:Password"] ?? Environment.GetEnvironmentVariable("ENRICHMENT_BOT_PASSWORD");
+        if (!string.IsNullOrWhiteSpace(botPassword) && botPassword.Length >= 12)
+        {
+            var botUser = db.Users.FirstOrDefault(u => u.Username == botUsername);
+            if (botUser == null)
+            {
+                db.Users.Add(new WebMusic.Backend.Models.User
+                {
+                    Username = botUsername,
+                    PasswordHash = WebMusic.Backend.Services.PasswordService.Hash(botPassword),
+                    IsAdmin = true,
+                    Role = "Admin"
+                });
+                db.SaveChanges();
+            }
+            else
+            {
+                botUser.PasswordHash = WebMusic.Backend.Services.PasswordService.Hash(botPassword);
+                botUser.Role = "Admin";
+                botUser.IsAdmin = true;
+                db.SaveChanges();
+            }
         }
     }
 
@@ -873,9 +1033,12 @@ static void BootstrapWorkerNodeUser(WebMusic.Backend.Data.AppDbContext db, strin
     }
 }
 
-app.UseCors("AllowAll");
+app.UseForwardedHeaders();
+
+app.UseCors("WebMusicCors");
 
 app.UseAuthentication();
+app.UseMiddleware<WebMusic.Backend.Middleware.OidcCsrfMiddleware>();
 app.UseAuthorization();
 
 // Optional: API Logging Middleware (Configurable)

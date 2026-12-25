@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
 import { browseFiles, createDirectory, uploadFile, deleteFile, createFileShareLink, type FileItem } from '../services/files';
+import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { DuplicateCleanerModal } from './DuplicateCleanerModal';
 import { X, Folder, FileText, HardDrive, ArrowLeft, Upload, Plus, Trash2, Download, Share2, AlertTriangle, Music, Video, Image as ImageIcon, FileCode } from 'lucide-react';
 
@@ -29,6 +31,7 @@ interface UploadTask {
 }
 
 export const FileManager: React.FC<FileManagerProps> = ({ onClose }) => {
+    const { authType } = useAuth();
     const [currentPath, setCurrentPath] = useState('');
     const [currentSourceId, setCurrentSourceId] = useState<number | undefined>(undefined);
     const [items, setItems] = useState<FileItem[]>([]);
@@ -289,19 +292,33 @@ export const FileManager: React.FC<FileManagerProps> = ({ onClose }) => {
         }
     };
 
-    const handleDownload = (e: React.MouseEvent, item: FileItem) => {
+    const handleDownload = async (e: React.MouseEvent, item: FileItem) => {
         e.stopPropagation();
         if (!currentSourceId) return;
 
-        // Construct URL with access_token for browser native download
         const params = new URLSearchParams();
         params.append('sourceId', currentSourceId.toString());
         params.append('path', item.path);
-        const token = localStorage.getItem('token');
-        if (token) {
-            params.append('access_token', token);
+
+        if (authType === 'legacy_jwt') {
+            try {
+                const resp = await api.get(`/files/download?${params.toString()}`, { responseType: 'blob' });
+                const blobUrl = URL.createObjectURL(resp.data);
+                const link = document.createElement('a');
+                link.href = blobUrl;
+                link.download = item.name;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+            } catch (err) {
+                console.error('Download failed', err);
+                alert('Failed to download file');
+            }
+            return;
         }
 
+        // Same-origin __Host- session cookie authenticates browser native downloads without leaking tokens in URLs
         const url = `/api/files/download?${params.toString()}`;
 
         const link = document.createElement('a');

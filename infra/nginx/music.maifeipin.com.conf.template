@@ -1,0 +1,170 @@
+# /etc/nginx/conf.d/music.conf (managed for Pocket ID Native OIDC Web + Android)
+# Replace <VPS1_PUBLIC_IP> with the actual VPS1 public IP during deployment (never commit real public IPs).
+server {
+    listen 80;
+    server_name music.maifeipin.com;
+    access_log off;
+    return 301 https://$host$request_uri;
+}
+
+upstream music_frontend {
+    server 100.115.42.126:8090;
+}
+
+upstream music_api {
+    server 100.115.42.126:5080;
+}
+
+server {
+    listen 443 ssl;
+    server_name music.maifeipin.com;
+    client_max_body_size 0;
+
+    ssl_certificate /etc/letsencrypt/live/music.maifeipin.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/music.maifeipin.com/privkey.pem;
+
+    include /etc/nginx/snippets/sso-security-headers.conf;
+
+    # 1. Android App Links verification manifest (bound strictly to private release signing cert SHA-256)
+    location = /.well-known/assetlinks.json {
+        default_type application/json;
+        alias /var/www/assetlinks/music-assetlinks.json;
+        include /etc/nginx/snippets/sso-security-headers.conf;
+        add_header Cache-Control "public, max-age=3600" always;
+    }
+
+    # 2. Android App Links redirect URI guard: never log query params (code/state) or leak Referer
+    location ~* ^/android/oauth2redirect(?:/.*)?$ {
+        access_log off;
+        include /etc/nginx/snippets/sso-security-headers-no-referrer.conf;
+        add_header Cache-Control "no-store" always;
+        return 404;
+    }
+
+    # 3. Pocket ID Back-Channel Logout: exact route restricted to loopback, Pocket ID container IP, and VPS1 NAT hairpin IP
+    location = /api/auth/oidc/backchannel-logout {
+        access_log off;
+        allow 127.0.0.1;
+        allow 172.18.0.2;
+        allow <VPS1_PUBLIC_IP>;
+        deny all;
+        limit_except POST {
+            deny all;
+        }
+        include /etc/nginx/snippets/sso-strip-headers.conf;
+        include /etc/nginx/snippets/sso-proxy-params.conf;
+        include /etc/nginx/snippets/sso-security-headers-no-referrer.conf;
+        add_header Cache-Control "no-store" always;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_pass http://music_api;
+    }
+
+    # Block case/trailing-slash variants of BCL from bypassing exact IP allowlist
+    location ~* ^/api/auth/oidc/backchannel-logout(?:/.*)?$ {
+        access_log off;
+        return 403;
+    }
+
+    # 4. Web OIDC login / callback: exact lowercase routes, GET only, rate-limited, zero access logs, no-referrer
+    location ~ ^/api/auth/oidc/(?:login|callback)$ {
+        access_log off;
+        limit_req zone=sso_auth_req burst=10 nodelay;
+        limit_except GET {
+            deny all;
+        }
+        include /etc/nginx/snippets/sso-strip-headers.conf;
+        include /etc/nginx/snippets/sso-proxy-params.conf;
+        include /etc/nginx/snippets/sso-security-headers-no-referrer.conf;
+        add_header Cache-Control "no-store" always;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_pass http://music_api;
+    }
+
+    # Block case/trailing-slash variants of Web OIDC login/callback
+    location ~* ^/api/auth/oidc/(?:login|callback)(?:/.*)?$ {
+        access_log off;
+        return 403;
+    }
+
+    # 5. Android OIDC PKCE start / exchange: exact lowercase routes, POST only, rate-limited, zero access logs, no-referrer
+    location ~ ^/api/auth/oidc/android/(?:start|exchange)$ {
+        access_log off;
+        limit_req zone=sso_auth_req burst=10 nodelay;
+        limit_except POST {
+            deny all;
+        }
+        include /etc/nginx/snippets/sso-strip-headers.conf;
+        include /etc/nginx/snippets/sso-proxy-params.conf;
+        include /etc/nginx/snippets/sso-security-headers-no-referrer.conf;
+        add_header Cache-Control "no-store" always;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_pass http://music_api;
+    }
+
+    # Block case/trailing-slash variants of Android OIDC endpoints
+    location ~* ^/api/auth/oidc/android/(?:start|exchange)(?:/.*)?$ {
+        access_log off;
+        return 403;
+    }
+
+    # 6. Remaining /api/auth/* (me, config, logout, refresh, worker login): direct to backend, no access log, no-store
+    location ~* ^/api/auth/ {
+        access_log off;
+        include /etc/nginx/snippets/sso-strip-headers.conf;
+        include /etc/nginx/snippets/sso-proxy-params.conf;
+        include /etc/nginx/snippets/sso-security-headers.conf;
+        add_header Cache-Control "no-store" always;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_pass http://music_api;
+    }
+
+    # 7. Dedicated minimal health check for uptime monitoring (direct to backend)
+    location ~* ^/api/health/?$ {
+        limit_except GET HEAD {
+            deny all;
+        }
+        include /etc/nginx/snippets/sso-strip-headers.conf;
+        include /etc/nginx/snippets/sso-proxy-params.conf;
+        include /etc/nginx/snippets/sso-security-headers.conf;
+        add_header Cache-Control "no-store" always;
+        proxy_pass http://music_api;
+    }
+
+    # 8. Audio/Video streaming: direct to media:5080, zero buffering, 1h timeout, disable access_log
+    #    (avoids disk I/O on range requests and prevents single-media stream_ticket query params from hitting logs)
+    location ~* ^/api/media/stream/ {
+        access_log off;
+        include /etc/nginx/snippets/sso-strip-headers.conf;
+        include /etc/nginx/snippets/sso-proxy-params.conf;
+        include /etc/nginx/snippets/sso-security-headers.conf;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_pass http://music_api;
+    }
+
+    # 9. Preserved legacy /api/v1/ upstream on media:5380: strip WebMusic credentials and block upstream Set-Cookie
+    location /api/v1/ {
+        include /etc/nginx/snippets/sso-strip-headers.conf;
+        include /etc/nginx/snippets/sso-proxy-params.conf;
+        proxy_set_header Cookie "";
+        proxy_set_header X-CSRF-Token "";
+        proxy_set_header Authorization "";
+        proxy_hide_header Set-Cookie;
+        include /etc/nginx/snippets/sso-security-headers.conf;
+        proxy_pass http://100.115.42.126:5380/api/v1/;
+        proxy_redirect off;
+    }
+
+    # 10. Frontend SPA & general API proxy
+    location / {
+        include /etc/nginx/snippets/sso-strip-headers.conf;
+        include /etc/nginx/snippets/sso-proxy-params.conf;
+        include /etc/nginx/snippets/sso-security-headers.conf;
+        proxy_pass http://music_frontend/;
+    }
+}

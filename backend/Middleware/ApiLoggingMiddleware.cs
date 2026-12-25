@@ -21,10 +21,13 @@ public class ApiLoggingMiddleware
         var path = context.Request.Path;
         
         // Filter: only log /api requests
-        // Also skip noisy endpoints like Stream and Cover Art
-        if (!path.StartsWithSegments("/api") || 
-            path.Value.Contains("/stream") || 
-            path.Value.Contains("/cover"))
+        // Skip auth endpoints (to avoid leaking OIDC/session timing or paths), health probes, and noisy streams/covers
+        var pathValue = path.Value ?? string.Empty;
+        if (!path.StartsWithSegments("/api") ||
+            path.StartsWithSegments("/api/auth", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWithSegments("/api/health", StringComparison.OrdinalIgnoreCase) ||
+            pathValue.Contains("/stream", StringComparison.OrdinalIgnoreCase) ||
+            pathValue.Contains("/cover", StringComparison.OrdinalIgnoreCase))
         {
             await _next(context);
             return;

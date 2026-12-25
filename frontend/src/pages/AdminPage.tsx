@@ -5,8 +5,7 @@ import { Shield, Key, User, Plus, Trash2, Sparkles, LoaderCircle, RotateCcw, Arc
 import { Pagination } from '../components/Pagination';
 
 export default function AdminPage() {
-    const { username } = useAuth();
-    const isAdmin = username === 'admin';
+    const { isAdmin, legacyPasswordLoginEnabled } = useAuth();
     const [users, setUsers] = useState<{ id: number, username: string }[]>([]);
     const [loading, setLoading] = useState(false);
     const [enrichmentPreview, setEnrichmentPreview] = useState<number | null>(null);
@@ -287,13 +286,21 @@ export default function AdminPage() {
                     <h2 className="text-xl font-bold text-white flex items-center gap-2">
                         <User size={20} /> User Management
                     </h2>
-                    <button
-                        onClick={handleCreate}
-                        className="flex items-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-bold transition"
-                    >
-                        <Plus size={16} /> Add User
-                    </button>
+                    {legacyPasswordLoginEnabled && (
+                        <button
+                            onClick={handleCreate}
+                            className="flex items-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-bold transition"
+                        >
+                            <Plus size={16} /> Add User
+                        </button>
+                    )}
                 </div>
+
+                {!legacyPasswordLoginEnabled && (
+                    <div className="mb-4 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                        已启用 Pocket ID 单管理员 SSO，本地密码账号创建、改密与删除已停用。
+                    </div>
+                )}
 
                 {loading ? (
                     <div className="text-gray-500 text-sm">Loading users...</div>
@@ -313,24 +320,26 @@ export default function AdminPage() {
                                         <div className="text-xs text-gray-500">ID: {u.id}</div>
                                     </div>
                                 </div>
-                                <div className="flex items-center gap-2">
-                                    <button
-                                        onClick={() => handleReset(u.id, u.username)}
-                                        className="px-3 py-1.5 bg-gray-700 hover:bg-yellow-600 hover:text-white text-gray-300 rounded-lg text-xs font-bold transition flex items-center gap-1"
-                                        title="Reset Password"
-                                    >
-                                        <Key size={14} /> Reset
-                                    </button>
-                                    {u.id !== 1 && (
+                                {legacyPasswordLoginEnabled && (
+                                    <div className="flex items-center gap-2">
                                         <button
-                                            onClick={() => handleDelete(u.id, u.username)}
-                                            className="p-1.5 bg-gray-700 hover:bg-red-600 hover:text-white text-gray-300 rounded-lg transition"
-                                            title="Delete User"
+                                            onClick={() => handleReset(u.id, u.username)}
+                                            className="px-3 py-1.5 bg-gray-700 hover:bg-yellow-600 hover:text-white text-gray-300 rounded-lg text-xs font-bold transition flex items-center gap-1"
+                                            title="Reset Password"
                                         >
-                                            <Trash2 size={14} />
+                                            <Key size={14} /> Reset
                                         </button>
-                                    )}
-                                </div>
+                                        {u.id !== 1 && (
+                                            <button
+                                                onClick={() => handleDelete(u.id, u.username)}
+                                                className="p-1.5 bg-gray-700 hover:bg-red-600 hover:text-white text-gray-300 rounded-lg transition"
+                                                title="Delete User"
+                                            >
+                                                <Trash2 size={14} />
+                                            </button>
+                                        )}
+                                    </div>
+                                )}
                             </div>
                         ))}
                     </div>

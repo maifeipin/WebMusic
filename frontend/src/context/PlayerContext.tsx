@@ -148,11 +148,11 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
 
     // Use Auth Context to react to login/logout
-    const { token } = useAuth(); // Assume useAuth is available from AuthContext
+    const { isAuthenticated } = useAuth();
 
     useEffect(() => {
         const loadFavorites = async () => {
-            if (!token) {
+            if (!isAuthenticated) {
                 setFavorites(new Set()); // Clear favorites on logout
                 return;
             }
@@ -167,7 +167,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             }
         };
         loadFavorites();
-    }, [token]);
+    }, [isAuthenticated]);
 
     // Record History on Song Change
     useEffect(() => {

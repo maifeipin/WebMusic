@@ -31,6 +31,26 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+        create("release") {
+            val storePath = providers.gradleProperty("releaseStoreFile")
+                .orElse(providers.environmentVariable("WEBMUSIC_RELEASE_STORE_FILE"))
+                .orNull
+            val storePass = providers.gradleProperty("releaseStorePassword")
+                .orElse(providers.environmentVariable("WEBMUSIC_RELEASE_STORE_PASSWORD"))
+                .orNull
+            val alias = providers.gradleProperty("releaseKeyAlias")
+                .orElse(providers.environmentVariable("WEBMUSIC_RELEASE_KEY_ALIAS"))
+                .orNull
+            val keyPass = providers.gradleProperty("releaseKeyPassword")
+                .orElse(providers.environmentVariable("WEBMUSIC_RELEASE_KEY_PASSWORD"))
+                .orNull
+            if (!storePath.isNullOrBlank()) {
+                storeFile = file(storePath)
+                storePassword = storePass
+                keyAlias = alias
+                keyPassword = keyPass
+            }
+        }
     }
 
     buildTypes {
@@ -40,6 +60,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            val releaseCfg = signingConfigs.getByName("release")
+            if (releaseCfg.storeFile != null) {
+                signingConfig = releaseCfg
+            }
         }
         debug {
             applicationIdSuffix = ".debug"
@@ -84,6 +108,7 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.browser)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.ui)
     implementation(libs.androidx.ui.graphics)

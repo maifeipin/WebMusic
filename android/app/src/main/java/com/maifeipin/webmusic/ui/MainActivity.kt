@@ -57,7 +57,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -107,9 +110,51 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+sealed class OidcCallbackUiState {
+    object Idle : OidcCallbackUiState()
+    object Exchanging : OidcCallbackUiState()
+    data class Success(val seq: Long) : OidcCallbackUiState()
+    data class Error(val seq: Long, val message: String) : OidcCallbackUiState()
+}
+
+/**
+ * Activity-recreation-safe ViewModel owning the Pocket ID authorization code exchange.
+ * Duplicate Intent deliveries while an exchange is already in flight are ignored so
+ * an active network call is never canceled mid-flight.
+ */
+class OidcAuthViewModel : ViewModel() {
+    val uiState = mutableStateOf<OidcCallbackUiState>(OidcCallbackUiState.Idle)
+    private var exchangeJob: Job? = null
+    private var seq: Long = 0L
+
+    fun handleRedirect(tokenManager: TokenManager, callbackUri: Uri) {
+        if (exchangeJob?.isActive == true) {
+            return
+        }
+        uiState.value = OidcCallbackUiState.Exchanging
+        exchangeJob = viewModelScope.launch {
+            val result = PocketIdOidcManager.completeCallback(tokenManager, callbackUri)
+            val nextSeq = ++seq
+            uiState.value = result.fold(
+                onSuccess = { OidcCallbackUiState.Success(nextSeq) },
+                onFailure = { err ->
+                    OidcCallbackUiState.Error(nextSeq, err.message ?: "Pocket ID 登录失败，请重试")
+                }
+            )
+        }
+    }
+
+    fun resetState() {
+        if (uiState.value !is OidcCallbackUiState.Exchanging) {
+            uiState.value = OidcCallbackUiState.Idle
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
 
     private lateinit var tokenManager: TokenManager
+    private lateinit var oidcAuthViewModel: OidcAuthViewModel
     private lateinit var updateController: UpdateController
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
@@ -175,6 +220,8 @@ class MainActivity : ComponentActivity() {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
         tokenManager = TokenManager(this)
+        oidcAuthViewModel = ViewModelProvider(this)[OidcAuthViewModel::class.java]
+        captureOidcRedirectIntent(intent)
         updateController = UpdateController(this, tokenManager, lifecycleScope) {
             PlaybackService.saveForUpdate()
         }
@@ -186,6 +233,8 @@ class MainActivity : ComponentActivity() {
                 MainAppScreen(
                     tokenManager = tokenManager,
                     updateController = updateController,
+                    oidcCallbackState = oidcAuthViewModel.uiState.value,
+                    onOidcCallbackReset = { oidcAuthViewModel.resetState() },
                     isPlaying = isPlayingState.value,
                     currentMediaItem = currentMediaItemState.value,
                     progress = progressState.value,
@@ -253,6 +302,22 @@ class MainActivity : ComponentActivity() {
 
         // 启动即静默检查一次更新（失败不打扰用户，登录前也能工作）
         updateController.autoCheckOnce()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureOidcRedirectIntent(intent)
+    }
+
+    private fun captureOidcRedirectIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (PocketIdOidcManager.isOidcCallbackUri(data)) {
+            // Clear Intent data immediately to prevent replay on Activity recreation
+            intent.data = null
+            // Delegate exchange to OidcAuthViewModel (survives Activity recreation & ignores duplicate intents)
+            oidcAuthViewModel.handleRedirect(tokenManager, data)
+        }
     }
 
     override fun onResume() {
@@ -632,6 +697,8 @@ class MainActivity : ComponentActivity() {
 fun MainAppScreen(
     tokenManager: TokenManager,
     updateController: UpdateController,
+    oidcCallbackState: OidcCallbackUiState = OidcCallbackUiState.Idle,
+    onOidcCallbackReset: () -> Unit = {},
     isPlaying: Boolean,
     currentMediaItem: MediaItem?,
     progress: Float,
@@ -784,17 +851,18 @@ fun MainAppScreen(
     // 歌词管理面板的目标曲目（网易云匹配 / AI 生成）
     var lyricsManagerSong by remember { mutableStateOf<MediaFileDto?>(null) }
     var showLoginDialog by remember {
-        mutableStateOf(
-            tokenManager.token == null || WebMusicNetwork.isTokenExpired(tokenManager.token)
-        )
+        mutableStateOf(tokenManager.token == null)
     }
+    var oidcLoginError by remember { mutableStateOf<String?>(null) }
+    val isCompletingOidcLogin = oidcCallbackState is OidcCallbackUiState.Exchanging
 
     // 全局 401 监听：任意接口返回 401（Token 失效）时自动清理过期凭据并弹出登录框
     LaunchedEffect(Unit) {
         SessionAuthEvents.unauthorizedEvents.collect {
             if (!showLoginDialog) {
-                // 仅清除 Token，保留用户名以便登录框预填
+                // 仅清除 Token，保留用户名以便界面提示
                 tokenManager.token = null
+                tokenManager.tokenExpiresAtEpochSec = 0L
                 onClearSession()
                 showLoginDialog = true
                 Toast.makeText(context, "登录已过期，请重新登录", Toast.LENGTH_SHORT).show()
@@ -802,26 +870,28 @@ fun MainAppScreen(
         }
     }
 
-    // 启动自动续活：若本地 Token 已过期立即跳登录；未过期则静默调 /api/auth/refresh 滑动续期
-    // 注意：key 必须为 Unit。tokenManager.token 是 SharedPreferences 普通属性，若作为 key，
-    // 续期写入新 Token（每次 jti 不同）后，下一次重组（如播放进度每秒刷新）会重启本 Effect，形成续期循环。
+    // 启动自动续活：始终优先向服务端请求 /api/auth/refresh 同步最新滑动过期时间；
+    // 仅在服务端明确返回 401 时清理本地凭据（离线或临时 5xx 不误删仍有效的会话）。
     LaunchedEffect(Unit) {
         val currentToken = tokenManager.token ?: return@LaunchedEffect
-        if (WebMusicNetwork.isTokenExpired(currentToken)) {
-            tokenManager.token = null
-            onClearSession()
-            showLoginDialog = true
-            Toast.makeText(context, "登录已过期，请重新登录", Toast.LENGTH_SHORT).show()
-            return@LaunchedEffect
-        }
         try {
             val api = WebMusicNetwork.createApi(tokenManager)
             val refreshed = withContext(Dispatchers.IO) { api.refreshToken() }
             if (refreshed.token.isNotBlank()) {
                 tokenManager.token = refreshed.token
+                refreshed.expiresAtEpochSec?.let { tokenManager.tokenExpiresAtEpochSec = it }
+                refreshed.username?.takeIf { it.isNotBlank() }?.let { tokenManager.username = it }
+            }
+        } catch (e: retrofit2.HttpException) {
+            if (e.code() == 401) {
+                tokenManager.token = null
+                tokenManager.tokenExpiresAtEpochSec = 0L
+                onClearSession()
+                showLoginDialog = true
+                Toast.makeText(context, "登录已过期，请重新登录", Toast.LENGTH_SHORT).show()
             }
         } catch (_: Throwable) {
-            // 兼容旧版服务端尚无 /api/auth/refresh（404）或临时断网：不阻断当前会话
+            // 离线或临时网络异常：保留本地会话以支持离线曲库播放，待联网后由服务端裁决
         }
     }
 
@@ -3018,27 +3088,50 @@ fun MainAppScreen(
         )
     }
 
-    // 登录与设置对话框 (密码掩码 + 显隐切换)
+    val onPostLoginRefresh: () -> Unit = {
+        showLoginDialog = false
+        oidcLoginError = null
+        onClearSession()
+        mediaList.clear()
+        currentPage = 1
+        totalSongs = 0
+        searchQuery = ""
+        confirmedQuery = ""
+        isDebouncingSearch = false
+        offlineRefreshTrigger++
+        loadFavoriteIds()
+        val v = ++queryVersion
+        executeQuery(1, null, append = false, v)
+        val mvV = ++mvQueryVersion
+        executeMvQuery(1, null, append = false, mvV)
+    }
+
+    // 观察 Activity lifecycleScope 完成的 Pocket ID 回调结果（不会因重组取消兑换）
+    LaunchedEffect(oidcCallbackState) {
+        when (val st = oidcCallbackState) {
+            is OidcCallbackUiState.Success -> {
+                onOidcCallbackReset()
+                Toast.makeText(context, "Pocket ID 登录成功", Toast.LENGTH_SHORT).show()
+                onPostLoginRefresh()
+            }
+            is OidcCallbackUiState.Error -> {
+                onOidcCallbackReset()
+                oidcLoginError = st.message
+                showLoginDialog = true
+            }
+            else -> Unit
+        }
+    }
+
+    // 登录与设置对话框 (Pocket ID Passkey + 服务器/内网设置)
     if (showLoginDialog) {
         LoginSettingDialog(
             tokenManager = tokenManager,
+            externalError = oidcLoginError,
+            isCompletingOidcLogin = isCompletingOidcLogin,
+            onClearExternalError = { oidcLoginError = null },
             onDismiss = { showLoginDialog = false },
-            onLoginSuccess = {
-                showLoginDialog = false
-                onClearSession()
-                mediaList.clear()
-                currentPage = 1
-                totalSongs = 0
-                searchQuery = ""
-                confirmedQuery = ""
-                isDebouncingSearch = false
-                offlineRefreshTrigger++
-                loadFavoriteIds()
-                val v = ++queryVersion
-                executeQuery(1, null, append = false, v)
-                val mvV = ++mvQueryVersion
-                executeMvQuery(1, null, append = false, mvV)
-            },
+            onLoginSuccess = onPostLoginRefresh,
             onLogout = {
                 // 1. 取消在途列表请求并递增版本，防止旧响应在退出后回填
                 activeFetchJob?.cancel()
@@ -3288,6 +3381,9 @@ fun MainAppScreen(
 @Composable
 fun LoginSettingDialog(
     tokenManager: TokenManager,
+    externalError: String? = null,
+    isCompletingOidcLogin: Boolean = false,
+    onClearExternalError: () -> Unit = {},
     onDismiss: () -> Unit,
     onLoginSuccess: () -> Unit,
     onLogout: () -> Unit,
@@ -3304,17 +3400,107 @@ fun LoginSettingDialog(
     var username by remember { mutableStateOf(tokenManager.username ?: "") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("") }
+    var statusText by remember { mutableStateOf(externalError ?: "") }
     var isLoggingIn by remember { mutableStateOf(false) }
+    var isLoggingOut by remember { mutableStateOf(false) }
+    var logoutFailedNeedsForce by remember { mutableStateOf(false) }
+    var legacyPasswordAllowed by remember { mutableStateOf(false) }
     var isClearingCache by remember { mutableStateOf(false) }
 
     var isLoggedIn by remember { mutableStateOf(tokenManager.token != null) }
+
+    LaunchedEffect(externalError) {
+        if (!externalError.isNullOrBlank()) {
+            statusText = externalError
+        }
+    }
+
+    LaunchedEffect(isLoggedIn, serverUrl) {
+        if (!isLoggedIn && PkceHelper.isAllowedPublicHttpsOrigin(serverUrl)) {
+            runCatching {
+                val cfg = withContext(Dispatchers.IO) {
+                    WebMusicNetwork.createAnonymousApi(serverUrl).getAuthConfig()
+                }
+                legacyPasswordAllowed = cfg.legacyPasswordLoginEnabled
+            }
+        }
+    }
 
     var autoCacheEnabled by remember { mutableStateOf(settings.autoCacheEnabled) }
     var autoCacheWifiOnly by remember { mutableStateOf(settings.autoCacheWifiOnly) }
 
     var cacheSizeBytes by remember {
         mutableLongStateOf(com.maifeipin.webmusic.core.cache.MediaCacheManager.getCacheSizeBytes(context))
+    }
+
+    val doPocketIdLogin: () -> Unit = {
+        onClearExternalError()
+        var finalServerUrl = serverUrl.trim()
+        if (finalServerUrl.isEmpty()) {
+            finalServerUrl = TokenManager.DEFAULT_PUBLIC_URL
+            serverUrl = finalServerUrl
+        } else if (!finalServerUrl.startsWith("http://") && !finalServerUrl.startsWith("https://")) {
+            finalServerUrl = "https://$finalServerUrl"
+            serverUrl = finalServerUrl
+        }
+        val finalIntranetUrl = TokenManager.normalizeIntranetUrl(intranetUrl)
+        intranetUrl = finalIntranetUrl
+
+        if (!PkceHelper.isAllowedPublicHttpsOrigin(finalServerUrl)) {
+            statusText = "服务器地址必须使用 HTTPS（如 https://music.maifeipin.com）"
+        } else if (useIntranet && !PkceHelper.isTrustedIntranetUrl(finalIntranetUrl)) {
+            statusText = "内网直连仅允许 HTTPS 或 Tailscale (100.64.0.0/10) 地址，禁止普通局域网明文 HTTP"
+        } else {
+            scope.launch {
+                isLoggingIn = true
+                statusText = "正在拉起 Pocket ID (Passkey)..."
+                tokenManager.serverUrl = finalServerUrl
+                if (PkceHelper.isTrustedIntranetUrl(finalIntranetUrl)) {
+                    tokenManager.intranetUrl = finalIntranetUrl
+                }
+                tokenManager.useIntranet = useIntranet
+
+                val res = PocketIdOidcManager.startLogin(context, tokenManager, finalServerUrl)
+                isLoggingIn = false
+                res.fold(
+                    onSuccess = {
+                        statusText = "请在浏览器中完成 Passkey 验证，完成后将自动返回应用"
+                    },
+                    onFailure = { e ->
+                        statusText = "拉起 Pocket ID 失败: ${e.message ?: "请检查网络或服务器地址"}"
+                    }
+                )
+            }
+        }
+    }
+
+    val doServerLogout: (Boolean) -> Unit = { forceLocal ->
+        scope.launch {
+            isLoggingOut = true
+            logoutFailedNeedsForce = false
+            var canClearLocal = forceLocal
+            if (!forceLocal) {
+                try {
+                    val api = WebMusicNetwork.createApi(tokenManager)
+                    val resp = withContext(Dispatchers.IO) { api.logout() }
+                    if (resp.isSuccessful || resp.code() == 401) {
+                        canClearLocal = true
+                    } else {
+                        statusText = "服务端退出失败 (HTTP ${resp.code()})，会话可能仍有效，请重试"
+                        logoutFailedNeedsForce = true
+                    }
+                } catch (e: Exception) {
+                    statusText = "无法连接服务端吊销会话（${e.message ?: "网络异常"}），可重试或强制清除本机"
+                    logoutFailedNeedsForce = true
+                }
+            }
+            isLoggingOut = false
+            if (canClearLocal) {
+                onLogout()
+                isLoggedIn = false
+                statusText = if (forceLocal) "已清除本机登录态（若需吊销服务端会话请在 Pocket ID 注销）" else "已安全退出登录"
+            }
+        }
     }
 
     val doLogin: () -> Unit = {
@@ -3347,7 +3533,8 @@ fun LoginSettingDialog(
                         api.login(LoginRequest(trimmedUser, trimmedPass))
                     }
                     tokenManager.token = res.token
-                    tokenManager.username = trimmedUser
+                    tokenManager.tokenExpiresAtEpochSec = res.expiresAtEpochSec ?: 0L
+                    tokenManager.username = res.username?.ifBlank { trimmedUser } ?: trimmedUser
                     isLoggedIn = true
                     statusText = "登录成功！"
                     delay(350)
@@ -3504,11 +3691,8 @@ fun LoginSettingDialog(
                                 }
                             }
                             OutlinedButton(
-                                onClick = {
-                                    onLogout()
-                                    isLoggedIn = false
-                                    statusText = "已退出当前登录"
-                                },
+                                onClick = { doServerLogout(false) },
+                                enabled = !isLoggingOut,
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(
                                     contentColor = Color(0xFFFF5252)
@@ -3516,7 +3700,35 @@ fun LoginSettingDialog(
                                 border = BorderStroke(1.dp, Color(0xFFFF5252).copy(alpha = 0.5f)),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                             ) {
-                                Text("退出", fontSize = 12.sp)
+                                Text(if (isLoggingOut) "退出中..." else "退出", fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    if (logoutFailedNeedsForce) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF2B1616),
+                            border = BorderStroke(1.dp, Color(0xFF6B2B2B))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = statusText,
+                                    color = Color(0xFFFF8A80),
+                                    fontSize = 12.sp
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { doServerLogout(false) }) {
+                                        Text("重试退出", color = GreenPrimary, fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = { doServerLogout(true) }) {
+                                        Text("强制清除本机", color = Color(0xFFFF5252), fontSize = 12.sp)
+                                    }
+                                }
                             }
                         }
                     }
@@ -3560,7 +3772,7 @@ fun LoginSettingDialog(
                                     }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
-                                        text = "直连后端端口（Tailscale/局域网），绕过公网与 Nginx 缓冲，不丢离线曲库",
+                                        text = "优先推荐 Tailscale HTTPS (https://*.ts.net)；HTTP 仅在活跃 VPN 单播路由校验通过时生效，断开自动回退公网 HTTPS",
                                         color = Color.Gray,
                                         fontSize = 11.sp
                                     )
@@ -3570,13 +3782,23 @@ fun LoginSettingDialog(
                                     checked = useIntranet,
                                     onCheckedChange = { checked ->
                                         val normalized = TokenManager.normalizeIntranetUrl(intranetUrl)
+                                        if (checked && !PkceHelper.isTrustedIntranetUrl(normalized)) {
+                                            Toast.makeText(
+                                                context,
+                                                "内网直连仅允许 HTTPS 或 Tailscale (100.64.0.0/10) 地址",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            return@Switch
+                                        }
                                         intranetUrl = normalized
-                                        tokenManager.intranetUrl = normalized
+                                        if (PkceHelper.isTrustedIntranetUrl(normalized)) {
+                                            tokenManager.intranetUrl = normalized
+                                        }
                                         useIntranet = checked
                                         tokenManager.useIntranet = checked
                                         Toast.makeText(
                                             context,
-                                            if (checked) "已切换内网直连: $normalized（当前播放列表需重新点播生效）" else "已切回公网地址（当前播放列表需重新点播生效）",
+                                            if (checked) "已切换 Tailscale 直连: $normalized（当前播放列表需重新点播生效）" else "已切回公网 HTTPS 地址（当前播放列表需重新点播生效）",
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     },
@@ -3634,9 +3856,18 @@ fun LoginSettingDialog(
                                 keyboardActions = KeyboardActions(
                                     onDone = {
                                         val normalized = TokenManager.normalizeIntranetUrl(intranetUrl)
-                                        intranetUrl = normalized
-                                        tokenManager.intranetUrl = normalized
-                                        Toast.makeText(context, "内网地址已保存: $normalized", Toast.LENGTH_SHORT).show()
+                                        if (!PkceHelper.isTrustedIntranetUrl(normalized)) {
+                                            Toast.makeText(
+                                                context,
+                                                "仅允许 HTTPS 或 Tailscale (100.64.0.0/10) 地址，未保存不安全的明文内网地址",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            intranetUrl = tokenManager.intranetUrl
+                                        } else {
+                                            intranetUrl = normalized
+                                            tokenManager.intranetUrl = normalized
+                                            Toast.makeText(context, "Tailscale 直连地址已保存: $normalized", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
                                 ),
                                 modifier = Modifier.fillMaxWidth()
@@ -3958,138 +4189,168 @@ fun LoginSettingDialog(
                         }
                     }
 
-                    // 控件组：账号 -> 密码 -> 服务器地址
+                    // Pocket ID (Passkey) 主登录按钮 + 服务器/内网配置
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        // 1. 账号输入
-                        OutlinedTextField(
-                            value = username,
-                            onValueChange = {
-                                username = it
-                                if (statusText.isNotEmpty()) statusText = ""
-                            },
-                            label = { Text("账号") },
-                            placeholder = { Text("请输入用户名", color = Color(0xFF666666), fontSize = 14.sp) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Default.Person,
-                                    contentDescription = null,
-                                    tint = if (username.isNotEmpty()) GreenPrimary else Color(0xFF888888),
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            },
-                            trailingIcon = {
-                                if (username.isNotEmpty()) {
-                                    IconButton(
-                                        onClick = { username = "" },
-                                        modifier = Modifier.size(24.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Clear,
-                                            contentDescription = "清空",
-                                            tint = Color(0xFF888888),
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
-                                }
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = GreenPrimary,
-                                unfocusedBorderColor = Color(0xFF2E2E2E),
-                                focusedContainerColor = Color(0xFF1E1E1E),
-                                unfocusedContainerColor = Color(0xFF161616),
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                cursorColor = GreenPrimary,
-                                focusedLabelColor = GreenPrimary,
-                                unfocusedLabelColor = Color(0xFF888888)
-                            ),
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Text,
-                                imeAction = ImeAction.Next
-                            ),
+                        Button(
+                            onClick = { doPocketIdLogin() },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .autofill(
-                                    autofillTypes = listOf(AutofillType.Username),
-                                    onFill = {
-                                        username = it
-                                        if (statusText.isNotEmpty()) statusText = ""
-                                    }
+                                .height(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = GreenPrimary,
+                                contentColor = Color.Black
+                            ),
+                            enabled = !isLoggingIn && !isCompletingOidcLogin
+                        ) {
+                            if (isLoggingIn || isCompletingOidcLogin) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = Color.Black,
+                                    strokeWidth = 2.dp
                                 )
-                        )
-
-                        // 2. 密码输入
-                        OutlinedTextField(
-                            value = password,
-                            onValueChange = {
-                                password = it
-                                if (statusText.isNotEmpty()) statusText = ""
-                            },
-                            label = { Text("密码") },
-                            placeholder = { Text("请输入登录密码", color = Color(0xFF666666), fontSize = 14.sp) },
-                            leadingIcon = {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    if (isCompletingOidcLogin) "正在完成登录..." else "正在连接 Pocket ID...",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp
+                                )
+                            } else {
                                 Icon(
-                                    imageVector = Icons.Default.Lock,
+                                    imageVector = Icons.Default.Key,
                                     contentDescription = null,
-                                    tint = if (password.isNotEmpty()) GreenPrimary else Color(0xFF888888),
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
-                            },
-                            trailingIcon = {
-                                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("使用 Pocket ID (Passkey) 登录", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            }
+                        }
+
+                        // 仅当服务端显式开启旧版密码登录（开发调试模式）时展示账号密码表单
+                        if (legacyPasswordAllowed) {
+                            OutlinedTextField(
+                                value = username,
+                                onValueChange = {
+                                    username = it
+                                    if (statusText.isNotEmpty()) statusText = ""
+                                },
+                                label = { Text("账号") },
+                                placeholder = { Text("请输入用户名", color = Color(0xFF666666), fontSize = 14.sp) },
+                                leadingIcon = {
                                     Icon(
-                                        imageVector = if (passwordVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
-                                        contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
-                                        tint = if (passwordVisible) GreenPrimary else Color(0xFF888888),
+                                        imageVector = Icons.Default.Person,
+                                        contentDescription = null,
+                                        tint = if (username.isNotEmpty()) GreenPrimary else Color(0xFF888888),
                                         modifier = Modifier.size(20.dp)
                                     )
-                                }
-                            },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = GreenPrimary,
-                                unfocusedBorderColor = Color(0xFF2E2E2E),
-                                focusedContainerColor = Color(0xFF1E1E1E),
-                                unfocusedContainerColor = Color(0xFF161616),
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                cursorColor = GreenPrimary,
-                                focusedLabelColor = GreenPrimary,
-                                unfocusedLabelColor = Color(0xFF888888)
-                            ),
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                imeAction = ImeAction.Done
-                            ),
-                            keyboardActions = KeyboardActions(
-                                onDone = { doLogin() }
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .autofill(
-                                    autofillTypes = listOf(AutofillType.Password),
-                                    onFill = {
-                                        password = it
-                                        if (statusText.isNotEmpty()) statusText = ""
-                                    }
-                                )
-                        )
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = GreenPrimary,
+                                    unfocusedBorderColor = Color(0xFF2E2E2E),
+                                    focusedContainerColor = Color(0xFF1E1E1E),
+                                    unfocusedContainerColor = Color(0xFF161616),
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    cursorColor = GreenPrimary,
+                                    focusedLabelColor = GreenPrimary,
+                                    unfocusedLabelColor = Color(0xFF888888)
+                                ),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Text,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .autofill(
+                                        autofillTypes = listOf(AutofillType.Username),
+                                        onFill = {
+                                            username = it
+                                            if (statusText.isNotEmpty()) statusText = ""
+                                        }
+                                    )
+                            )
 
-                        // 3. 服务器地址
+                            OutlinedTextField(
+                                value = password,
+                                onValueChange = {
+                                    password = it
+                                    if (statusText.isNotEmpty()) statusText = ""
+                                },
+                                label = { Text("密码") },
+                                placeholder = { Text("请输入登录密码", color = Color(0xFF666666), fontSize = 14.sp) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = null,
+                                        tint = if (password.isNotEmpty()) GreenPrimary else Color(0xFF888888),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                },
+                                trailingIcon = {
+                                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                        Icon(
+                                            imageVector = if (passwordVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                                            contentDescription = if (passwordVisible) "隐藏密码" else "显示密码",
+                                            tint = if (passwordVisible) GreenPrimary else Color(0xFF888888),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = GreenPrimary,
+                                    unfocusedBorderColor = Color(0xFF2E2E2E),
+                                    focusedContainerColor = Color(0xFF1E1E1E),
+                                    unfocusedContainerColor = Color(0xFF161616),
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    cursorColor = GreenPrimary,
+                                    focusedLabelColor = GreenPrimary,
+                                    unfocusedLabelColor = Color(0xFF888888)
+                                ),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    imeAction = ImeAction.Done
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onDone = { doLogin() }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .autofill(
+                                        autofillTypes = listOf(AutofillType.Password),
+                                        onFill = {
+                                            password = it
+                                            if (statusText.isNotEmpty()) statusText = ""
+                                        }
+                                    )
+                            )
+
+                            OutlinedButton(
+                                onClick = { doLogin() },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                enabled = !isLoggingIn
+                            ) {
+                                Text("使用密码登录（调试模式）", fontSize = 13.sp)
+                            }
+                        }
+
+                        // 3. 服务器地址（Pocket ID 登录固定走此公网 HTTPS 地址）
                         OutlinedTextField(
                             value = serverUrl,
                             onValueChange = {
                                 serverUrl = it
                                 if (statusText.isNotEmpty()) statusText = ""
                             },
-                            label = { Text("服务器地址") },
+                            label = { Text("服务器地址 (HTTPS)") },
                             placeholder = { Text("https://music.maifeipin.com", color = Color(0xFF666666), fontSize = 14.sp) },
                             leadingIcon = {
                                 Icon(
@@ -4127,7 +4388,7 @@ fun LoginSettingDialog(
                                 imeAction = ImeAction.Done
                             ),
                             keyboardActions = KeyboardActions(
-                                onDone = { doLogin() }
+                                onDone = { doPocketIdLogin() }
                             ),
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -4148,7 +4409,7 @@ fun LoginSettingDialog(
                                     fontWeight = FontWeight.Medium
                                 )
                                 Text(
-                                    text = "开启后直接请求内网后端端口，绕过公网与 Nginx",
+                                    text = "登录走公网 HTTPS，曲库与无损播放直连内网后端端口",
                                     color = Color.Gray,
                                     fontSize = 11.sp
                                 )
@@ -4214,7 +4475,7 @@ fun LoginSettingDialog(
                                     imeAction = ImeAction.Done
                                 ),
                                 keyboardActions = KeyboardActions(
-                                    onDone = { doLogin() }
+                                    onDone = { doPocketIdLogin() }
                                 ),
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -4223,7 +4484,7 @@ fun LoginSettingDialog(
 
                     // 状态与错误提示横幅
                     if (statusText.isNotEmpty()) {
-                        val isError = statusText.contains("失败") || statusText.contains("错误") || statusText.contains("请输入")
+                        val isError = statusText.contains("失败") || statusText.contains("错误") || statusText.contains("取消") || statusText.contains("超时") || statusText.contains("不匹配") || statusText.contains("无权")
                         val bannerBg = if (isError) Color(0xFF2B1616) else Color(0xFF132A1A)
                         val bannerBorder = if (isError) Color(0xFF6B2B2B) else Color(0xFF1E6030)
                         val bannerContentColor = if (isError) Color(0xFFFF6B6B) else GreenPrimary
@@ -4264,31 +4525,6 @@ fun LoginSettingDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Button(
-                            onClick = { doLogin() },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(46.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = GreenPrimary,
-                                contentColor = Color.Black
-                            ),
-                            enabled = !isLoggingIn
-                        ) {
-                            if (isLoggingIn) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = Color.Black,
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("正在连接登录...", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                            } else {
-                                Text("立即登录", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            }
-                        }
-
                         TextButton(
                             onClick = onDismiss,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)

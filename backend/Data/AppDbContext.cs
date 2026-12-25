@@ -44,6 +44,12 @@ public class AppDbContext : DbContext
     public DbSet<VirtualCollection> VirtualCollections { get; set; }
     public DbSet<AutoTagRule> AutoTagRules { get; set; }
 
+    // Pocket ID OIDC server-side auth flows, sessions, and BCL anti-replay/tombstones
+    public DbSet<OidcAuthFlow> OidcAuthFlows { get; set; }
+    public DbSet<OidcSession> OidcSessions { get; set; }
+    public DbSet<OidcRevokedJti> OidcRevokedJtis { get; set; }
+    public DbSet<OidcRevocation> OidcRevocations { get; set; }
+
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
         base.ConfigureConventions(configurationBuilder);
@@ -430,5 +436,27 @@ public class AppDbContext : DbContext
 
         modelBuilder.Entity<MediaExternalReference>()
             .HasIndex(r => new { r.MediaItemId, r.Provider, r.SubjectType });
+
+        // Pocket ID OIDC tables
+        modelBuilder.Entity<OidcAuthFlow>()
+            .HasIndex(f => f.ExpiresAtUtc);
+
+        modelBuilder.Entity<OidcSession>()
+            .HasIndex(s => new { s.Sub, s.RevokedAtUtc });
+
+        modelBuilder.Entity<OidcSession>()
+            .HasIndex(s => new { s.IdpSid, s.RevokedAtUtc });
+
+        modelBuilder.Entity<OidcSession>()
+            .HasIndex(s => s.ExpiresAtUtc);
+
+        modelBuilder.Entity<OidcRevokedJti>()
+            .HasIndex(j => j.ExpiresAtUtc);
+
+        modelBuilder.Entity<OidcRevocation>()
+            .HasKey(r => new { r.Scope, r.Target });
+
+        modelBuilder.Entity<OidcRevocation>()
+            .HasIndex(r => r.ExpiresAtUtc);
     }
 }

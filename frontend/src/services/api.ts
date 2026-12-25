@@ -1,33 +1,117 @@
 import axios from 'axios';
 
+let currentCsrfToken: string | null = null;
+let csrfHydrationPromise: Promise<string | null> | null = null;
+
+export function setCsrfToken(token: string | null) {
+    currentCsrfToken = token;
+}
+
+export function getCsrfToken(): string | null {
+    return currentCsrfToken;
+}
+
 export const api = axios.create({
     baseURL: '/api',
+    withCredentials: true,
 });
 
-api.interceptors.request.use((config: any) => {
-    const token = localStorage.getItem('token');
-    if (token) {
-        config.headers.Authorization = `Bearer ${token}`;
+export interface AuthMeResponse {
+    authenticated: boolean;
+    username?: string;
+    role?: string;
+    isAdmin?: boolean;
+    authType?: string;
+    csrfToken?: string | null;
+    expiresAtEpochSec?: number | null;
+    oidcEnabled: boolean;
+    legacyPasswordLoginEnabled: boolean;
+}
+
+export const getAuthMe = async (): Promise<AuthMeResponse> => {
+    const res = await api.get<AuthMeResponse>('/auth/me');
+    setCsrfToken(res.data.authenticated ? (res.data.csrfToken ?? null) : null);
+    return res.data;
+};
+
+export const hydrateCsrfToken = async (): Promise<string | null> => {
+    if (csrfHydrationPromise) return csrfHydrationPromise;
+    csrfHydrationPromise = getAuthMe()
+        .then((data) => (data.authenticated ? (data.csrfToken ?? null) : null))
+        .catch(() => null)
+        .finally(() => {
+            csrfHydrationPromise = null;
+        });
+    return csrfHydrationPromise;
+};
+
+const isUnsafeMethod = (method?: string) => {
+    const upper = (method || 'GET').toUpperCase();
+    return upper !== 'GET' && upper !== 'HEAD' && upper !== 'OPTIONS';
+};
+
+api.interceptors.request.use(async (config: any) => {
+    config.withCredentials = true;
+
+    const legacyToken = localStorage.getItem('token');
+    if (legacyToken) {
+        config.headers.Authorization = `Bearer ${legacyToken}`;
     }
+
+    if (isUnsafeMethod(config.method)) {
+        let csrf = currentCsrfToken;
+        if (!csrf && !legacyToken && !String(config.url || '').includes('/auth/login')) {
+            csrf = await hydrateCsrfToken();
+        }
+        if (csrf) {
+            config.headers['X-CSRF-Token'] = csrf;
+        }
+    }
+
     return config;
 });
 
-// Response Interceptor for 401 handling
+// Response Interceptor for 401 & stale CSRF recovery
 api.interceptors.response.use(
     (response) => response,
-    (error) => {
-        if (error.response && error.response.status === 401) {
-            // Token expired or invalid
-            localStorage.removeItem('token');
-            if (window.location.pathname !== '/login') {
-                window.location.href = '/login';
+    async (error) => {
+        const status = error.response?.status;
+        const originalConfig = error.config;
+
+        // If a CSRF token went stale (e.g., cross-tab login), refresh once and retry safely
+        if (
+            status === 403 &&
+            originalConfig &&
+            !originalConfig._csrfRetried &&
+            isUnsafeMethod(originalConfig.method) &&
+            typeof error.response?.data?.message === 'string' &&
+            error.response.data.message.toLowerCase().includes('csrf')
+        ) {
+            originalConfig._csrfRetried = true;
+            const refreshedCsrf = await hydrateCsrfToken();
+            if (refreshedCsrf) {
+                originalConfig.headers = originalConfig.headers || {};
+                originalConfig.headers['X-CSRF-Token'] = refreshedCsrf;
+                return api.request(originalConfig);
+            }
+        }
+
+        if (status === 401) {
+            const reqUrl = String(originalConfig?.url || '');
+            if (!reqUrl.includes('/auth/me') && !reqUrl.includes('/auth/login')) {
+                setCsrfToken(null);
+                localStorage.removeItem('token');
+                window.dispatchEvent(new CustomEvent('webmusic:auth-unauthorized'));
             }
         }
         return Promise.reject(error);
     }
 );
 
+export const getAuthConfig = () => api.get<{ oidcEnabled: boolean; legacyPasswordLoginEnabled: boolean }>('/auth/config');
 export const login = (username: string, password: string, captchaId?: string, captchaAnswer?: string) => api.post('/auth/login', { username, password, captchaId, captchaAnswer });
+export const logoutSession = () => api.post<{ ok: boolean; endSessionUrl?: string | null }>('/auth/logout');
+export const createStreamTicket = (mediaId: number) => api.post<{ ticket: string; expiresAt: string; expiresAtEpochSec: number }>(`/media/stream/${mediaId}/ticket`).then(r => r.data);
 export const changePassword = (data: any) => api.post('/auth/change-password', data);
 export const getStats = () => api.get('/media/stats');
 export const getFiles = (params: any, signal?: AbortSignal) => api.get('/media', { params, signal });
@@ -102,10 +186,11 @@ export const removeSongsFromPlaylist = (id: number, mediaFileIds: number[]) => a
 export const sharePlaylist = (id: number, options?: { name?: string; songIds?: number[]; password?: string; expiresInDays?: number }) =>
     api.post(`/playlist/${id}/share`, options || {});
 export const revokePlaylistShare = (id: number) => api.delete(`/playlist/${id}/share`);
-// Note: getSharedPlaylist doesn't need auth, so we use a plain axios call
-export const getSharedPlaylist = (token: string) => axios.get(`/api/playlist/shared/${token}`);
+// Note: getSharedPlaylist doesn't need auth; grantSharedPlaylistAccess uses `api` so logged-in admins
+// testing a password-protected share link in the same browser also attach X-CSRF-Token automatically.
+export const getSharedPlaylist = (token: string) => axios.get(`/api/playlist/shared/${token}`, { withCredentials: true });
 export const grantSharedPlaylistAccess = (token: string, password: string) =>
-    axios.post(`/api/playlist/shared/${token}/access`, { password });
+    api.post(`/playlist/shared/${token}/access`, { password });
 
 // Tags
 export const suggestTags = (songIds: number[], prompt: string, model = 'gemini-2.0-flash-exp') => api.post('/tags/suggest', { songIds, prompt, model });

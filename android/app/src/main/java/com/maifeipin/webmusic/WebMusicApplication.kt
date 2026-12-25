@@ -4,11 +4,13 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import com.maifeipin.webmusic.core.network.TailscaleVpnGuard
 
 class WebMusicApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        TailscaleVpnGuard.init(this)
         createNotificationChannel()
     }
 

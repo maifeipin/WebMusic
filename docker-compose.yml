@@ -38,6 +38,26 @@ services:
       # Storage read routing (default: smb; set auto + STORAGE_LOCAL_MOUNTS_JSON in host .env to enable local CIFS mount reads)
       - STORAGE_READ_MODE=${STORAGE_READ_MODE:-smb}
       - STORAGE_LOCAL_MOUNTS_JSON=${STORAGE_LOCAL_MOUNTS_JSON:-}
+      # Pocket ID Native OIDC SSO (Web HttpOnly Cookie + Android Confidential PKCE)
+      - OidcAuth__Enabled=${OIDC_AUTH_ENABLED:-false}
+      # Leave unset to follow !OidcAuth__Enabled automatically; production fails closed if true while OIDC is enabled.
+      - OidcAuth__LegacyPasswordLoginEnabled=${OIDC_LEGACY_PASSWORD_LOGIN_ENABLED:-}
+      - OidcAuth__LegacyJwtEnabled=${OIDC_LEGACY_JWT_ENABLED:-}
+      - OidcAuth__EndSessionRedirectEnabled=${OIDC_END_SESSION_REDIRECT_ENABLED:-false}
+      - OidcAuth__Authority=${OIDC_AUTHORITY:-}
+      - OidcAuth__ClientId=${OIDC_CLIENT_ID:-}
+      - OidcAuth__ClientSecret=${OIDC_CLIENT_SECRET:-}
+      - OidcAuth__PublicOrigin=${OIDC_PUBLIC_ORIGIN:-}
+      - OidcAuth__RedirectUri=${OIDC_REDIRECT_URI:-}
+      - OidcAuth__AndroidRedirectUri=${OIDC_ANDROID_REDIRECT_URI:-}
+      - OidcAuth__AllowedSubsCsv=${OIDC_ALLOWED_SUBS:-}
+      - OidcAuth__AllowedOriginsCsv=${OIDC_ALLOWED_ORIGINS:-}
+      - OidcAuth__LocalAdminUsername=${OIDC_LOCAL_ADMIN_USERNAME:-admin}
+      - OidcAuth__CookieSecure=${OIDC_COOKIE_SECURE:-true}
+      - OidcAuth__WebSessionIdleMinutes=${OIDC_WEB_SESSION_IDLE_MINUTES:-1440}
+      - OidcAuth__WebSessionAbsoluteMinutes=${OIDC_WEB_SESSION_ABSOLUTE_MINUTES:-10080}
+      - OidcAuth__AndroidSessionIdleMinutes=${OIDC_ANDROID_SESSION_IDLE_MINUTES:-43200}
+      - OidcAuth__AndroidSessionAbsoluteMinutes=${OIDC_ANDROID_SESSION_ABSOLUTE_MINUTES:-129600}
     ports:
       - "5080:8080"
     volumes:

@@ -32,6 +32,7 @@ public class FilesController : ControllerBase
     private readonly ILogger<FilesController> _logger;
     private readonly IDataProtector _shareProtector;
     private readonly IStorageReadRouter? _readRouter;
+    private readonly IHostEnvironment? _env;
 
     public FilesController(
         AppDbContext context,
@@ -39,7 +40,8 @@ public class FilesController : ControllerBase
         ScannerService scannerService,
         ILogger<FilesController> logger,
         IDataProtectionProvider dataProtectionProvider,
-        IStorageReadRouter? readRouter = null)
+        IStorageReadRouter? readRouter = null,
+        IHostEnvironment? env = null)
     {
         _context = context;
         _smbService = smbService;
@@ -47,7 +49,11 @@ public class FilesController : ControllerBase
         _logger = logger;
         _shareProtector = dataProtectionProvider.CreateProtector("WebMusic.FileShare.v1");
         _readRouter = readRouter;
+        _env = env;
     }
+
+    private string SafeErrorMessage(Exception ex, string fallback) =>
+        _env?.IsDevelopment() == true ? ex.Message : fallback;
 
     private int GetUserId() => int.TryParse(User.FindFirst("sub")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var userId) ? userId : 0;
     private bool CanAccess(ScanSource source) => source.UserId == null || source.UserId == GetUserId() || User.IsInRole("Admin");
@@ -137,7 +143,8 @@ public class FilesController : ControllerBase
         }
         catch (Exception ex)
         {
-            return StatusCode(500, ex.Message);
+            _logger.LogError(ex, "Browse Failed for source {SourceId}", sourceId);
+            return StatusCode(500, SafeErrorMessage(ex, "Failed to browse directory."));
         }
     }
 
@@ -175,7 +182,7 @@ public class FilesController : ControllerBase
                 return Unauthorized("Invalid or expired share link.");
             }
         }
-        else if (User.Identity?.IsAuthenticated != true)
+        else if (User.Identity?.IsAuthenticated != true || User.IsInRole("Worker"))
         {
             return Unauthorized();
         }
@@ -223,7 +230,7 @@ public class FilesController : ControllerBase
         catch (Exception ex)
         {
             _logger.LogError(ex, "Download Failed");
-            return StatusCode(500, ex.Message);
+            return StatusCode(500, SafeErrorMessage(ex, "Download failed."));
         }
     }
 
@@ -265,7 +272,7 @@ public class FilesController : ControllerBase
         catch (Exception ex)
         {
             _logger.LogError(ex, "Delete Failed");
-            return StatusCode(500, ex.Message);
+            return StatusCode(500, SafeErrorMessage(ex, "Delete failed."));
         }
     }
     
@@ -291,7 +298,8 @@ public class FilesController : ControllerBase
         }
         catch (Exception ex)
         {
-            return StatusCode(500, ex.Message);
+            _logger.LogError(ex, "Mkdir Failed");
+            return StatusCode(500, SafeErrorMessage(ex, "Create directory failed."));
         }
     }
 
@@ -335,8 +343,8 @@ public class FilesController : ControllerBase
         }
         catch (Exception ex)
         {
-             _logger.LogError(ex, $"Upload CopyToAsync Failed: {ex.Message}");
-             return StatusCode(500, $"Upload Failed: {ex.Message}");
+             _logger.LogError(ex, "Upload CopyToAsync Failed");
+             return StatusCode(500, SafeErrorMessage(ex, "Upload failed."));
         }
         finally
         {

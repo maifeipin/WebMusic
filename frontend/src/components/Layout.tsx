@@ -10,8 +10,7 @@ import { Logo } from './Logo';
 import { Menu, X } from 'lucide-react';
 
 export const Layout = () => {
-    const { logout, username } = useAuth();
-    const isAdmin = username === 'admin';
+    const { logout, username, isAdmin, legacyPasswordLoginEnabled } = useAuth();
     const navigate = useNavigate();
     const [showPasswordModal, setShowPasswordModal] = useState(false);
 
@@ -20,9 +19,18 @@ export const Layout = () => {
     // Mobile: Open / Closed (Drawer)
     const [isMobileOpen, setIsMobileOpen] = useState(false);
 
-    const handleLogout = () => {
-        logout();
-        navigate('/login');
+    const handleLogout = async () => {
+        try {
+            const endSessionUrl = await logout();
+            if (endSessionUrl) {
+                window.location.assign(endSessionUrl);
+            } else {
+                navigate('/login', { replace: true });
+            }
+        } catch (err: any) {
+            const msg = err?.response?.data?.message || err?.message || '网络或服务端异常';
+            alert(`退出登录失败（服务端会话可能仍有效），请重试：${msg}`);
+        }
     };
 
     return (
@@ -91,14 +99,24 @@ export const Layout = () => {
                     {/* Tools Group */}
 
 
-                    <button
-                        onClick={() => setShowPasswordModal(true)}
-                        className={`flex items-center gap-3 text-gray-400 hover:text-white w-full p-3 rounded-lg transition hover:bg-white/5 ${isCollapsed ? 'justify-center' : ''}`}
-                        title="Profile"
-                    >
-                        <User size={20} />
-                        {!isCollapsed && <span className="truncate max-w-[120px]">{username || 'Profile'}</span>}
-                    </button>
+                    {legacyPasswordLoginEnabled ? (
+                        <button
+                            onClick={() => setShowPasswordModal(true)}
+                            className={`flex items-center gap-3 text-gray-400 hover:text-white w-full p-3 rounded-lg transition hover:bg-white/5 ${isCollapsed ? 'justify-center' : ''}`}
+                            title="Profile"
+                        >
+                            <User size={20} />
+                            {!isCollapsed && <span className="truncate max-w-[120px]">{username || 'Profile'}</span>}
+                        </button>
+                    ) : (
+                        <div
+                            className={`flex items-center gap-3 text-gray-400 w-full p-3 rounded-lg ${isCollapsed ? 'justify-center' : ''}`}
+                            title={username || 'Admin (Pocket ID)'}
+                        >
+                            <User size={20} />
+                            {!isCollapsed && <span className="truncate max-w-[120px]">{username || 'Admin'}</span>}
+                        </div>
+                    )}
 
                     <NavLink
                         to="/backup"
@@ -129,7 +147,7 @@ export const Layout = () => {
             <GlobalPlayer />
             <MobileTabBar />
 
-            {showPasswordModal && <ChangePasswordModal onClose={() => setShowPasswordModal(false)} />}
+            {legacyPasswordLoginEnabled && showPasswordModal && <ChangePasswordModal onClose={() => setShowPasswordModal(false)} />}
         </div>
     );
 };

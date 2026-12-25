@@ -9,6 +9,10 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: ['logo.svg'],
+      workbox: {
+        // Never intercept OIDC/API navigation, Android App Links redirect, or .well-known manifests
+        navigateFallbackDenylist: [/^\/api\//i, /^\/android\//i, /^\/\.well-known\//i],
+      },
       manifest: {
         name: 'WebMusic Personal Cloud',
         short_name: 'WebMusic',

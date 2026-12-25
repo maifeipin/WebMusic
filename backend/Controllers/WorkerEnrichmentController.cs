@@ -12,7 +12,7 @@ namespace WebMusic.Backend.Controllers;
 
 [ApiController]
 [Route("api/enrichment/worker")]
-[Authorize(Roles = "Worker")]
+[Authorize(Policy = WebMusicAuthSchemes.WorkerOnlyPolicy)]
 public class WorkerEnrichmentController : ControllerBase
 {
     private readonly AppDbContext _context;

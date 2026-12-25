@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { usePlayer } from '../context/PlayerContext';
 import { useAuth } from '../context/AuthContext';
+import { createStreamTicket } from '../services/api';
 import SmbImage from './SmbImage';
 import { Play, Pause, Music, SkipBack, SkipForward, AlertTriangle, Minimize2, Maximize2, Heart, ListPlus, Edit2, ListOrdered, Mic2, ChevronDown } from 'lucide-react';
 import { LyricsPanel } from './LyricsPanel';
@@ -12,8 +13,9 @@ export default function GlobalPlayer() {
         currentSong, isPlaying, togglePlay, showTranscodePrompt, confirmTranscode, transcodeMode, nextSong, prevSong,
         isFavorite, toggleLike, updateCurrentSong, restoredTime, saveProgress, queue, playQueue, currentIndex
     } = usePlayer();
-    const { token } = useAuth();
+    const { isAuthenticated, authType } = useAuth();
     const audioRef = useRef<HTMLAudioElement>(null);
+    const [legacyStreamTicket, setLegacyStreamTicket] = useState<{ songId: number; ticket: string } | null>(null);
 
     // Desktop State
     const [isMinimized, setIsMinimized] = useState(false);
@@ -156,12 +158,38 @@ export default function GlobalPlayer() {
         return `${minutes}:${seconds.toString().padStart(2, '0')}`;
     };
 
+    // In legacy JWT dev mode, <audio> cannot attach Authorization headers, so mint a scoped single-media stream_ticket.
+    useEffect(() => {
+        if (!currentSong || !isAuthenticated || authType !== 'legacy_jwt') {
+            setLegacyStreamTicket(null);
+            return;
+        }
+        let cancelled = false;
+        createStreamTicket(currentSong.id)
+            .then((res) => {
+                if (!cancelled) setLegacyStreamTicket({ songId: currentSong.id, ticket: res.ticket });
+            })
+            .catch((err) => console.error('Failed to acquire legacy stream ticket', err));
+        return () => { cancelled = true; };
+    }, [currentSong?.id, isAuthenticated, authType]);
+
     const displayTime = transcodeMode ? (seekOffset + currentTime) : currentTime;
     const totalDuration = currentSong?.duration || duration || 0;
 
-    const streamUrl = (currentSong && token)
-        ? `/api/media/stream/${currentSong.id}?access_token=${token}${transcodeMode ? `&transcode=true&startTime=${seekOffset}` : ''}`
-        : undefined;
+    const streamUrl = (() => {
+        if (!currentSong || !isAuthenticated) return undefined;
+        const params = new URLSearchParams();
+        if (authType === 'legacy_jwt') {
+            if (!legacyStreamTicket || legacyStreamTicket.songId !== currentSong.id) return undefined;
+            params.set('stream_ticket', legacyStreamTicket.ticket);
+        }
+        if (transcodeMode) {
+            params.set('transcode', 'true');
+            params.set('startTime', String(seekOffset));
+        }
+        const qs = params.toString();
+        return `/api/media/stream/${currentSong.id}${qs ? `?${qs}` : ''}`;
+    })();
 
     return (
         <>

@@ -18,7 +18,46 @@ import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
 
 data class LoginRequest(val username: String, val password: String)
-data class LoginResponse(val token: String)
+data class LoginResponse(
+    val token: String,
+    val username: String? = null,
+    val expiresAtEpochSec: Long? = null
+)
+
+data class AuthConfigResponse(
+    val oidcEnabled: Boolean = false,
+    val legacyPasswordLoginEnabled: Boolean = true
+)
+
+data class AndroidOidcStartRequest(
+    val codeChallenge: String
+)
+
+data class AndroidOidcStartResponse(
+    val authorizationUrl: String,
+    val state: String,
+    val expiresInSeconds: Int = 300
+)
+
+data class AndroidOidcExchangeRequest(
+    val code: String,
+    val state: String,
+    val codeVerifier: String
+)
+
+data class AndroidOidcExchangeResponse(
+    val token: String,
+    val username: String? = null,
+    val role: String? = null,
+    val expiresAt: String? = null,
+    val expiresAtEpochSec: Long? = null
+)
+
+data class StreamTicketResponse(
+    val ticket: String,
+    val expiresAt: String? = null,
+    val expiresAtEpochSec: Long? = null
+)
 
 data class UpdateMediaRequest(
     val genre: String? = null
@@ -252,6 +291,21 @@ data class UpdateMediaCoverBody(
 data class AiStatusDto(val available: Boolean = false)
 
 interface WebMusicApi {
+    @GET("api/auth/config")
+    suspend fun getAuthConfig(): AuthConfigResponse
+
+    @POST("api/auth/oidc/android/start")
+    suspend fun startAndroidOidc(@Body req: AndroidOidcStartRequest): AndroidOidcStartResponse
+
+    @POST("api/auth/oidc/android/exchange")
+    suspend fun exchangeAndroidOidc(@Body req: AndroidOidcExchangeRequest): AndroidOidcExchangeResponse
+
+    @POST("api/auth/logout")
+    suspend fun logout(): retrofit2.Response<Unit>
+
+    @POST("api/media/stream/{id}/ticket")
+    suspend fun createStreamTicket(@Path("id") id: Int): StreamTicketResponse
+
     @POST("api/auth/login")
     suspend fun login(@Body req: LoginRequest): LoginResponse
 
@@ -409,14 +463,19 @@ object SessionAuthEvents {
 object WebMusicNetwork {
 
     /**
-     * 检查 JWT 的 exp 声明是否已过期（纯本地 Base64 解析，不依赖网络）。
-     * 无法解析时返回 false，交由服务端 401 兜底。
+     * 检查本地会话是否已过期：
+     * 1) 优先使用服务端下发的 opaque session 过期时间戳（expiresAtEpochSec）；
+     * 2) 兼容旧版 3 段 JWT 时按 exp 声明判断；
+     * 3) 无本地过期时间戳的 opaque token 交由服务端 401 兜底。
      */
-    fun isTokenExpired(token: String?): Boolean {
+    fun isTokenExpired(token: String?, expiresAtEpochSec: Long = 0L): Boolean {
         if (token.isNullOrBlank()) return true
+        if (expiresAtEpochSec > 0L) {
+            return (System.currentTimeMillis() / 1000L) >= (expiresAtEpochSec - 30L)
+        }
         return try {
             val parts = token.split(".")
-            if (parts.size < 2) return false
+            if (parts.size != 3) return false
             val payloadBytes = android.util.Base64.decode(
                 parts[1],
                 android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
@@ -430,7 +489,10 @@ object WebMusicNetwork {
     }
 
     private fun handleUnauthorizedIfNeeded(requestPath: String, response: Response): Response {
-        if (response.code == 401 && !requestPath.endsWith("/api/auth/login", ignoreCase = true)) {
+        val ignored = requestPath.endsWith("/api/auth/login", ignoreCase = true) ||
+            requestPath.contains("/api/auth/oidc/", ignoreCase = true) ||
+            requestPath.endsWith("/api/auth/logout", ignoreCase = true)
+        if (response.code == 401 && !ignored) {
             SessionAuthEvents.notifyUnauthorized()
         }
         return response
@@ -442,6 +504,16 @@ object WebMusicNetwork {
             val token = tokenManager.token
             val requestBuilder = original.newBuilder()
             if (!token.isNullOrEmpty()) {
+                val configuredHost = TailscaleVpnGuard.extractHost(tokenManager.intranetUrl)
+                val allowed = PkceHelper.isTrustedBearerTarget(
+                    scheme = original.url.scheme,
+                    host = original.url.host,
+                    configuredIntranetHost = configuredHost,
+                    isVpnRouteVerified = { h -> TailscaleVpnGuard.isHostRoutedOverTailscaleVpn(h) }
+                )
+                if (!allowed) {
+                    throw java.io.IOException("拒绝在未验证 HTTPS / Tailscale VPN 路由的明文链路发送管理员会话令牌: ${original.url.host}")
+                }
                 requestBuilder.header("Authorization", "Bearer $token")
             }
             val response = chain.proceed(requestBuilder.build())
@@ -454,6 +526,16 @@ object WebMusicNetwork {
             val original = chain.request()
             val requestBuilder = original.newBuilder()
             if (!token.isNullOrEmpty()) {
+                val configuredHost = TailscaleVpnGuard.currentConfiguredIntranetHost()
+                val allowed = PkceHelper.isTrustedBearerTarget(
+                    scheme = original.url.scheme,
+                    host = original.url.host,
+                    configuredIntranetHost = configuredHost,
+                    isVpnRouteVerified = { h -> TailscaleVpnGuard.isHostRoutedOverTailscaleVpn(h) }
+                )
+                if (!allowed) {
+                    throw java.io.IOException("拒绝在未验证 HTTPS / Tailscale VPN 路由的明文链路发送管理员会话令牌: ${original.url.host}")
+                }
                 requestBuilder.header("Authorization", "Bearer $token")
             }
             val response = chain.proceed(requestBuilder.build())
@@ -468,6 +550,8 @@ object WebMusicNetwork {
             redactHeader("Cookie")
         }
         return OkHttpClient.Builder()
+            .proxy(java.net.Proxy.NO_PROXY)
+            .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
             .addInterceptor(StaticAuthInterceptor(token))
             .addInterceptor(logging)
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -483,6 +567,8 @@ object WebMusicNetwork {
             redactHeader("Cookie")
         }
         return OkHttpClient.Builder()
+            .proxy(java.net.Proxy.NO_PROXY)
+            .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
             .addInterceptor(AuthInterceptor(tokenManager))
             .addInterceptor(logging)
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -493,6 +579,30 @@ object WebMusicNetwork {
     fun createApi(serverUrl: String, token: String?, readTimeoutSeconds: Long = 30): WebMusicApi {
         val baseUrl = if (serverUrl.endsWith("/")) serverUrl else "$serverUrl/"
         val client = createClientWithToken(token, readTimeoutSeconds)
+        return Retrofit.Builder()
+            .baseUrl(baseUrl)
+            .client(client)
+            .addConverterFactory(GsonConverterFactory.create())
+            .build()
+            .create(WebMusicApi::class.java)
+    }
+
+    /**
+     * 匿名无 Cookie、无 Authorization 客户端：专用于 Pocket ID Android PKCE start/exchange
+     * 与 /api/auth/config（绝不记录敏感响应体，且不附带任何凭据头）。
+     */
+    fun createAnonymousApi(serverUrl: String): WebMusicApi {
+        val baseUrl = if (serverUrl.endsWith("/")) serverUrl else "$serverUrl/"
+        val logging = HttpLoggingInterceptor().apply {
+            level = HttpLoggingInterceptor.Level.BASIC
+            redactHeader("Authorization")
+            redactHeader("Cookie")
+        }
+        val client = OkHttpClient.Builder()
+            .addInterceptor(logging)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
         return Retrofit.Builder()
             .baseUrl(baseUrl)
             .client(client)
