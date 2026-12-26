@@ -24,6 +24,20 @@ android {
         }
     }
 
+    flavorDimensions += "engine"
+    productFlavors {
+        create("lite") {
+            dimension = "engine"
+            buildConfigField("String", "PLAYER_FLAVOR", "\"lite\"")
+            buildConfigField("boolean", "HAS_LIBVLC", "false")
+        }
+        create("full") {
+            dimension = "engine"
+            buildConfigField("String", "PLAYER_FLAVOR", "\"full\"")
+            buildConfigField("boolean", "HAS_LIBVLC", "true")
+        }
+    }
+
     signingConfigs {
         getByName("debug") {
             storeFile = file("debug.keystore")
@@ -118,13 +132,14 @@ dependencies {
     implementation(libs.androidx.material3)
     implementation(libs.androidx.material.icons.extended)
 
-    // Media3 播放内核与 Session 后台服务
+    // Media3 播放内核与 Session 后台服务（Lite / Full 共享 FFmpeg 音频软解扩展）
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media3.ui)
     implementation(libs.androidx.media3.datasource.okhttp)
     implementation(libs.jellyfin.media3.ffmpeg.decoder)
-    implementation(libs.libvlc.all)
+    // LibVLC 仅编入 Full 变体，Lite 变体彻底零依赖、零原生库、零 DEX 引用
+    "fullImplementation"(libs.libvlc.all)
 
     // 网络与 API
     implementation(libs.okhttp)

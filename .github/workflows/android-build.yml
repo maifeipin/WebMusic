@@ -5,11 +5,13 @@ on:
     paths:
       - 'android/**'
       - 'scripts/create_android_update_manifest.py'
+      - 'scripts/verify_lite_apk_purity.py'
       - '.github/workflows/android-build.yml'
   pull_request:
     paths:
       - 'android/**'
       - 'scripts/create_android_update_manifest.py'
+      - 'scripts/verify_lite_apk_purity.py'
   workflow_dispatch:
 
 permissions:
@@ -21,7 +23,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build Android Debug APK
+    name: Build Android Debug APKs (Full + Lite)
     runs-on: ubuntu-latest
 
     steps:
@@ -47,34 +49,61 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
 
+      - name: Run Update Manifest Script Tests
+        run: python3 -m unittest scripts/test_create_android_update_manifest.py
+
       - name: Set cloud version
         run: |
           echo "APP_CODE=$((100000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
 
-      - name: Build Debug APK
+      - name: Test and Build Debug APKs (Full + Lite)
         working-directory: android
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
+        run: |
+          ./gradlew testFullDebugUnitTest testLiteDebugUnitTest assembleFullDebug assembleLiteDebug --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
+          ./gradlew :app:dependencies --configuration liteDebugRuntimeClasspath --no-daemon > /tmp/lite-debug-deps.txt
 
-      - name: Upload Debug APK Artifact
+      - name: Verify Lite Debug APK 3-Layer Purity
+        run: |
+          python3 scripts/verify_lite_apk_purity.py \
+            --lite-apk android/app/build/outputs/apk/lite/debug/app-lite-debug.apk \
+            --full-apk android/app/build/outputs/apk/full/debug/app-full-debug.apk \
+            --deps-file /tmp/lite-debug-deps.txt
+
+      - name: Upload Debug Full APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: android/app/build/outputs/apk/full/debug/app-full-debug.apk
           retention-days: 7
 
-      - name: Publish persistent debug update
+      - name: Upload Debug Lite APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webmusic-debug-lite-apk
+          path: android/app/build/outputs/apk/lite/debug/app-lite-debug.apk
+          retention-days: 7
+
+      - name: Publish persistent debug updates (Full + Lite)
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/debug/app-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY"
+          # Full debug channel (preserved: debug)
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/full/debug/app-full-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug
           tag="android-debug-$APP_CODE"
-          gh release create "$tag" "build_apk/webmusic-debug-$APP_CODE.apk" --title "Android debug $APP_CODE" --notes "Internal debug build. Source: $GITHUB_SHA" --prerelease
-          gh release view android-debug-latest >/dev/null 2>&1 || gh release create android-debug-latest --title "Android debug update feed" --notes "Internal testing channel" --prerelease
-          gh release upload android-debug-latest build_apk/update.json --clobber
+          gh release create "$tag" "build_apk/debug/webmusic-debug-$APP_CODE.apk" --title "Android debug $APP_CODE (Full)" --notes "Internal debug build (Full). Source: $GITHUB_SHA" --prerelease
+          gh release view android-debug-latest >/dev/null 2>&1 || gh release create android-debug-latest --title "Android debug update feed" --notes "Internal testing channel (Full)" --prerelease
+          gh release upload android-debug-latest build_apk/debug/update.json --clobber
+
+          # Lite debug channel (isolated: debug-lite)
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/lite/debug/app-lite-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug-lite
+          tag_lite="android-debug-lite-$APP_CODE"
+          gh release create "$tag_lite" "build_apk/debug-lite/webmusic-debug-lite-$APP_CODE.apk" --title "Android debug-lite $APP_CODE (Lite)" --notes "Internal debug build (Lite, no LibVLC). Source: $GITHUB_SHA" --prerelease
+          gh release view android-debug-lite-latest >/dev/null 2>&1 || gh release create android-debug-lite-latest --title "Android debug-lite update feed" --notes "Internal testing channel (Lite)" --prerelease
+          gh release upload android-debug-lite-latest build_apk/debug-lite/update.json --clobber
 
   build_release:
-    name: Build Signed Android Release APK
+    name: Build Signed Android Release APKs (Full + Lite)
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     steps:
@@ -97,7 +126,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v3
 
-      - name: Build Signed Release APK (when release keystore secrets are configured)
+      - name: Build Signed Release APKs (Full + Lite)
         working-directory: android
         env:
           WEBMUSIC_RELEASE_KEYSTORE_BASE64: ${{ secrets.WEBMUSIC_RELEASE_KEYSTORE_BASE64 }}
@@ -115,24 +144,49 @@ jobs:
           trap 'rm -f "$KEYSTORE_PATH"' EXIT
           printf '%s' "$WEBMUSIC_RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
           export WEBMUSIC_RELEASE_STORE_FILE="$KEYSTORE_PATH"
-          ./gradlew testReleaseUnitTest assembleRelease --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
+          ./gradlew testFullReleaseUnitTest testLiteReleaseUnitTest assembleFullRelease assembleLiteRelease --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
+          ./gradlew :app:dependencies --configuration liteReleaseRuntimeClasspath --no-daemon > /tmp/lite-release-deps.txt
           echo "RELEASE_BUILT=true" >> "$GITHUB_ENV"
 
-      - name: Upload Release APK Artifact
+      - name: Verify Lite Release APK 3-Layer Purity
+        if: env.RELEASE_BUILT == 'true'
+        run: |
+          python3 scripts/verify_lite_apk_purity.py \
+            --lite-apk android/app/build/outputs/apk/lite/release/app-lite-release.apk \
+            --full-apk android/app/build/outputs/apk/full/release/app-full-release.apk \
+            --deps-file /tmp/lite-release-deps.txt
+
+      - name: Upload Release Full APK Artifact
         if: env.RELEASE_BUILT == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-release-apk
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: android/app/build/outputs/apk/full/release/app-full-release.apk
           retention-days: 14
 
-      - name: Publish persistent release update
+      - name: Upload Release Lite APK Artifact
+        if: env.RELEASE_BUILT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: webmusic-release-lite-apk
+          path: android/app/build/outputs/apk/lite/release/app-lite-release.apk
+          retention-days: 14
+
+      - name: Publish persistent release updates (Full + Lite)
         if: env.RELEASE_BUILT == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/release/app-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release
+          # Full release channel (preserved: release -> existing users upgrade smoothly)
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/full/release/app-full-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release
           tag="android-release-$APP_CODE"
-          gh release create "$tag" "build_apk/webmusic-release-$APP_CODE.apk" --title "Android release $APP_CODE" --notes "Signed release build. Source: $GITHUB_SHA"
-          gh release view android-release-latest >/dev/null 2>&1 || gh release create android-release-latest --title "Android release update feed" --notes "Signed release channel"
-          gh release upload android-release-latest build_apk/update.json --clobber
+          gh release create "$tag" "build_apk/release/webmusic-release-$APP_CODE.apk" --title "Android release $APP_CODE (Full)" --notes "Signed release build (Full, with LibVLC). Source: $GITHUB_SHA"
+          gh release view android-release-latest >/dev/null 2>&1 || gh release create android-release-latest --title "Android release update feed" --notes "Signed release channel (Full)"
+          gh release upload android-release-latest build_apk/release/update.json --clobber
+
+          # Lite release channel (isolated: release-lite -> Lite users never auto-upgrade to Full)
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/lite/release/app-lite-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release-lite
+          tag_lite="android-release-lite-$APP_CODE"
+          gh release create "$tag_lite" "build_apk/release-lite/webmusic-release-lite-$APP_CODE.apk" --title "Android release-lite $APP_CODE (Lite)" --notes "Signed release build (Lite, Media3 + FFmpeg audio, no LibVLC). Source: $GITHUB_SHA"
+          gh release view android-release-lite-latest >/dev/null 2>&1 || gh release create android-release-lite-latest --title "Android release-lite update feed" --notes "Signed release channel (Lite)"
+          gh release upload android-release-lite-latest build_apk/release-lite/update.json --clobber

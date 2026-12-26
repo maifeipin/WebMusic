@@ -3521,7 +3521,7 @@ fun LoginSettingDialog(
                                         fontWeight = FontWeight.Medium
                                     )
                                     Text(
-                                        text = "版本 v${AppUpdateManager.currentVersionName} (${AppUpdateManager.currentVersionCode})",
+                                        text = "版本 v${AppUpdateManager.currentVersionName} (${AppUpdateManager.currentVersionCode}) · ${AppUpdateManager.flavorLabel}",
                                         color = Color.Gray,
                                         fontSize = 11.sp
                                     )
@@ -3983,7 +3983,7 @@ fun LoginSettingDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "WebMusic v${AppUpdateManager.currentVersionName} (${AppUpdateManager.currentVersionCode})",
+                            text = "WebMusic v${AppUpdateManager.currentVersionName} (${AppUpdateManager.currentVersionCode}) · ${AppUpdateManager.flavorLabel}",
                             color = Color(0xFF666666),
                             fontSize = 11.sp
                         )

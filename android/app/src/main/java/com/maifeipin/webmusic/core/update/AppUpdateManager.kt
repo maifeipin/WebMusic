@@ -72,12 +72,30 @@ object AppUpdateManager {
     private val gson = Gson()
 
     /**
-     * 更新通道与安装包一一对应：
-     * debug 构建 applicationId 带 .debug 后缀、使用仓库内置固定 debug keystore 签名，
-     * 因此必须与正式渠道分开分发，否则会因签名/包名不一致安装失败。
+     * 更新通道与安装包一一对应（含 Lite / Full 变体隔离）：
+     * - fullRelease -> "release"（沿用存量正式渠道，零中断兼容）
+     * - liteRelease -> "release-lite"（独立精简渠道，绝不自动升级回 Full）
+     * - fullDebug   -> "debug"
+     * - liteDebug   -> "debug-lite"
      */
+    fun resolveUpdateChannel(isDebug: Boolean, playerFlavor: String): String {
+        val base = if (isDebug) "debug" else "release"
+        return if (playerFlavor.equals("lite", ignoreCase = true)) "$base-lite" else base
+    }
+
+    fun resolveCloudFeedUrl(targetChannel: String): String? = when (targetChannel) {
+        "debug" -> "https://github.com/maifeipin/WebMusic/releases/download/android-debug-latest/update.json"
+        "debug-lite" -> "https://github.com/maifeipin/WebMusic/releases/download/android-debug-lite-latest/update.json"
+        "release" -> "https://github.com/maifeipin/WebMusic/releases/download/android-release-latest/update.json"
+        "release-lite" -> "https://github.com/maifeipin/WebMusic/releases/download/android-release-lite-latest/update.json"
+        else -> null
+    }
+
     val channel: String
-        get() = if (BuildConfig.DEBUG) "debug" else "release"
+        get() = resolveUpdateChannel(BuildConfig.DEBUG, BuildConfig.PLAYER_FLAVOR)
+
+    val flavorLabel: String
+        get() = if (BuildConfig.PLAYER_FLAVOR.equals("lite", ignoreCase = true)) "Lite" else "Full"
 
     val currentVersionCode: Int
         get() = BuildConfig.VERSION_CODE
@@ -102,12 +120,9 @@ object AppUpdateManager {
         serverUrl: String,
         token: String?
     ): AppVersionDto = withContext(Dispatchers.IO) {
-        // Cloud release feeds (debug & signed release) work independently of backend deployment.
-        val cloudFeedUrl = when (channel) {
-            "debug" -> "https://github.com/maifeipin/WebMusic/releases/download/android-debug-latest/update.json"
-            "release" -> "https://github.com/maifeipin/WebMusic/releases/download/android-release-latest/update.json"
-            else -> null
-        }
+        // Cloud release feeds work independently of backend deployment and stay strictly scoped to the current channel.
+        // Note: if a Lite channel feed is unavailable, we NEVER fall back to the Full channel.
+        val cloudFeedUrl = resolveCloudFeedUrl(channel)
         if (cloudFeedUrl != null) {
             try {
                 val feed = Request.Builder().url(cloudFeedUrl)
@@ -118,7 +133,7 @@ object AppUpdateManager {
                 }
                 if (info.packageName == context.packageName && info.channel == channel) return@withContext info
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { /* Fall back to the configured server. */ }
+            catch (_: Exception) { /* Fall back to the configured server on the SAME channel. */ }
         }
         val url = buildString {
             append(serverUrl.trimEnd('/'))
@@ -140,15 +155,23 @@ object AppUpdateManager {
                     val feed = Request.Builder().url(cloudFeedUrl).build()
                     return@withContext client.newCall(feed).execute().use { result ->
                         if (!result.isSuccessful) throw IOException("更新源尚未发布：HTTP ${result.code}")
-                        gson.fromJson(result.body?.string() ?: throw IOException("更新清单为空"), AppVersionDto::class.java)
+                        val info = gson.fromJson(result.body?.string() ?: throw IOException("更新清单为空"), AppVersionDto::class.java)
+                        if (info.packageName != context.packageName || info.channel != channel) {
+                            throw IOException("更新渠道或包名不匹配")
+                        }
+                        info
                     }
                 }
                 throw IOException("版本检查失败：HTTP ${response.code}")
             }
             val body = response.body?.string()
                 ?: throw IOException("版本检查响应为空")
-            gson.fromJson(body, AppVersionDto::class.java)
+            val parsed = gson.fromJson(body, AppVersionDto::class.java)
                 ?: throw IOException("版本检查响应无法解析")
+            if (parsed.hasUpdate && (parsed.channel != channel || (parsed.packageName != null && parsed.packageName != context.packageName))) {
+                return@withContext AppVersionDto(hasUpdate = false, channel = channel)
+            }
+            parsed
         }
     }
 

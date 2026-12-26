@@ -1,14 +1,12 @@
 package com.maifeipin.webmusic.ui.components
 
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
-import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.net.Uri
-import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
@@ -33,8 +31,6 @@ import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.OpenInNew
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SkipNext
@@ -57,7 +53,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
-import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -67,25 +62,22 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.source.ForwardingTimeline
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.AdtsExtractor
 import androidx.media3.ui.PlayerView
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import com.maifeipin.webmusic.BuildConfig
 import com.maifeipin.webmusic.core.cache.MediaCacheManager
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
@@ -97,12 +89,12 @@ import com.maifeipin.webmusic.core.player.VideoWatchRecord
 import com.maifeipin.webmusic.core.player.VideoWatchRepository
 import com.maifeipin.webmusic.service.PlaybackService
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
-import org.videolan.libvlc.LibVLC
-import org.videolan.libvlc.Media
-import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
-import org.videolan.libvlc.util.VLCVideoLayout
+import com.maifeipin.webmusic.ui.video.player.ClassifiedVideoError
+import com.maifeipin.webmusic.ui.video.player.VIDEO_PERF_TAG
+import com.maifeipin.webmusic.ui.video.player.VideoFallbackEngine
+import com.maifeipin.webmusic.ui.video.player.classifyExoPlaybackError
+import com.maifeipin.webmusic.ui.video.player.openInExternalPlayer
 import java.io.File
-import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * 格式化视频播放器顶部副标题：
@@ -294,12 +286,18 @@ fun VideoPlayerDialog(
             }
     }
 
-    val vlcBridgePlayer = remember(exoPlayer) { VlcSessionBridgePlayer(exoPlayer) }
+    val sessionBridge = remember(exoPlayer) { VideoFallbackEngine.createSessionBridge(exoPlayer) }
+    var mediaOpenAtMs by remember(song.id, retryTrigger) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
 
     LaunchedEffect(song.id, localFilePath, retryTrigger) {
         playbackError = null
         nativeError = null
         isBuffering = true
+        mediaOpenAtMs = SystemClock.elapsedRealtime()
+        Log.i(
+            VIDEO_PERF_TAG,
+            "flavor=${BuildConfig.PLAYER_FLAVOR} event=open song=${song.id} ext=${song.filePath?.substringAfterLast('.', "")?.lowercase().orEmpty()}"
+        )
         val metadata = MediaMetadata.Builder()
             .setTitle(song.title ?: "未知 MV")
             .setArtist(song.artist ?: "未知艺术家")
@@ -310,16 +308,15 @@ fun VideoPlayerDialog(
             .setMediaId("video_${song.id}")
             .setMediaMetadata(metadata)
             .build()
-        // .avi / .flv 等 ExoPlayer 原生不支持的容器直接走内置 LibVLC，避免先报错再切换的等待
-        if (isVlcPreferredFormat(localFilePath ?: song.filePath)) {
+        // Full 变体：.avi / .flv 等旧规则直通 LibVLC；Lite 变体：一律交由 Media3 真实尝试解码
+        if (VideoFallbackEngine.SUPPORTS_VLC_FALLBACK && VideoFallbackEngine.isFallbackPreferredFormat(localFilePath ?: song.filePath)) {
             exoPlayer.stop()
-            // 仅注入单条目 Timeline 与元数据（不调用 prepare），供 PlaybackService 的 MediaSession 渲染锁屏卡片
             exoPlayer.setMediaItem(placeholderItem)
-            vlcBridgePlayer.setVlcMode(true)
+            sessionBridge.setFallbackActive(true)
             useNativeFallback = true
             return@LaunchedEffect
         }
-        vlcBridgePlayer.setVlcMode(false)
+        sessionBridge.setFallbackActive(false)
         useNativeFallback = false
         val resumePosMs = if (startFromBeginning) 0L else repo.getSavedResumePositionMs(storageServerUrl, username, song.id)
         if (!localFilePath.isNullOrEmpty()) {
@@ -369,10 +366,10 @@ fun VideoPlayerDialog(
     // 接入 PlaybackService 的唯一 MediaSession：
     // 1. 打开视频时自动暂停后台音频并由视频播放器接管系统锁屏/通知栏控制卡片；
     // 2. 关闭视频时自动将 MediaSession 归还给音频播放器，保留原音频队列与进度。
-    DisposableEffect(vlcBridgePlayer) {
-        PlaybackService.attachVideoPlayer(vlcBridgePlayer)
+    DisposableEffect(sessionBridge) {
+        PlaybackService.attachVideoPlayer(sessionBridge.sessionPlayer)
         onDispose {
-            PlaybackService.detachVideoPlayer(vlcBridgePlayer)
+            PlaybackService.detachVideoPlayer(sessionBridge.sessionPlayer)
         }
     }
 
@@ -386,8 +383,73 @@ fun VideoPlayerDialog(
 
     // 记录一次真实视频尺寸，并监听缓冲/播放/错误状态，避免不支持的视频静默黑屏或卡死
     val latestUseNativeFallback by rememberUpdatedState(useNativeFallback)
+    val latestMediaOpenAtMs by rememberUpdatedState(mediaOpenAtMs)
     DisposableEffect(exoPlayer, song.id) {
         var reachedEnd = false
+        var firstFrameLogged = false
+        var pendingSeekStartMs = 0L
+        var totalDroppedFrames = 0L
+
+        val analyticsListener = object : AnalyticsListener {
+            override fun onRenderedFirstFrame(
+                eventTime: AnalyticsListener.EventTime,
+                output: Any,
+                renderTimeMs: Long
+            ) {
+                if (!firstFrameLogged) {
+                    firstFrameLogged = true
+                    val costMs = SystemClock.elapsedRealtime() - latestMediaOpenAtMs
+                    val vFmt = exoPlayer.videoFormat
+                    val aFmt = exoPlayer.audioFormat
+                    Log.i(
+                        VIDEO_PERF_TAG,
+                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=first-frame song=${song.id} cost=${costMs}ms " +
+                            "v=${vFmt?.sampleMimeType ?: "none"}(${vFmt?.width ?: 0}x${vFmt?.height ?: 0}) " +
+                            "a=${aFmt?.sampleMimeType ?: "none"}(ch=${aFmt?.channelCount ?: 0})"
+                    )
+                }
+            }
+
+            override fun onDroppedVideoFrames(
+                eventTime: AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long
+            ) {
+                totalDroppedFrames += droppedFrames
+                if (droppedFrames > 0) {
+                    Log.i(
+                        VIDEO_PERF_TAG,
+                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=dropped-frames song=${song.id} batch=$droppedFrames total=$totalDroppedFrames"
+                    )
+                }
+            }
+
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                Log.i(
+                    VIDEO_PERF_TAG,
+                    "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=video-decoder song=${song.id} name=$decoderName init=${initializationDurationMs}ms"
+                )
+            }
+
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                Log.i(
+                    VIDEO_PERF_TAG,
+                    "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=audio-decoder song=${song.id} name=$decoderName init=${initializationDurationMs}ms"
+                )
+            }
+        }
+        exoPlayer.addAnalyticsListener(analyticsListener)
+
         val listener = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
@@ -403,10 +465,32 @@ fun VideoPlayerDialog(
                 isVideoPlaying = isPlaying
             }
 
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    pendingSeekStartMs = SystemClock.elapsedRealtime()
+                    Log.i(
+                        VIDEO_PERF_TAG,
+                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=seek-start song=${song.id} targetMs=${newPosition.positionMs}"
+                    )
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playbackError = null
+                    if (pendingSeekStartMs > 0L) {
+                        val seekCost = SystemClock.elapsedRealtime() - pendingSeekStartMs
+                        pendingSeekStartMs = 0L
+                        Log.i(
+                            VIDEO_PERF_TAG,
+                            "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=seek-ready song=${song.id} cost=${seekCost}ms posMs=${exoPlayer.currentPosition}"
+                        )
+                    }
                 } else if (playbackState == Player.STATE_ENDED) {
                     reachedEnd = true
                     repo.markCompleted(
@@ -431,11 +515,16 @@ fun VideoPlayerDialog(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                Log.e(FULLSCREEN_TAG, "video playback error: ${error.errorCodeName}", error)
+                val classified = classifyExoPlaybackError(error)
+                Log.e(
+                    VIDEO_PERF_TAG,
+                    "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=error song=${song.id} category=${classified.category} code=${error.errorCodeName} cause=${classified.causeDetail}",
+                    error
+                )
                 isBuffering = false
                 isVideoPlaying = false
-                if (!useNativeFallback && shouldFallbackToVlc(error)) {
-                    Log.w(FULLSCREEN_TAG, "Switching to LibVLC fallback for song=${song.id}")
+                if (!useNativeFallback && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK && VideoFallbackEngine.shouldFallbackOnError(error)) {
+                    Log.w(FULLSCREEN_TAG, "Switching to fallback decoder for song=${song.id}")
                     val metadata = MediaMetadata.Builder()
                         .setTitle(song.title ?: "未知 MV")
                         .setArtist(song.artist ?: "未知艺术家")
@@ -448,7 +537,7 @@ fun VideoPlayerDialog(
                         .build()
                     exoPlayer.stop()
                     exoPlayer.setMediaItem(placeholderItem)
-                    vlcBridgePlayer.setVlcMode(true)
+                    sessionBridge.setFallbackActive(true)
                     playbackError = null
                     nativeError = null
                     isBuffering = true
@@ -480,6 +569,7 @@ fun VideoPlayerDialog(
                 }
             }
             runCatching { exoPlayer.removeListener(listener) }
+            runCatching { exoPlayer.removeAnalyticsListener(analyticsListener) }
         }
     }
 
@@ -592,9 +682,9 @@ fun VideoPlayerDialog(
             .zIndex(1f)
             .background(Color.Black)
     ) {
-        // 视频渲染器视图：.avi/.flv 等直走 LibVLC；其余优先 ExoPlayer，遇到编码/容器异常自动切 LibVLC
-        if (useNativeFallback) {
-            VlcVideoPlayerView(
+        // 视频渲染器视图：Full 变体保留 LibVLC 兜底；Lite 变体全程纯 Media3 + FFmpeg 音频扩展
+        if (useNativeFallback && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
+            VideoFallbackEngine.FallbackVideoPlayerView(
                 song = song,
                 serverUrl = serverUrl,
                 storageServerUrl = storageServerUrl,
@@ -606,7 +696,7 @@ fun VideoPlayerDialog(
                 startFromBeginning = startFromBeginning,
                 retryTrigger = retryTrigger,
                 playbackSpeed = playbackSpeed,
-                bridgePlayer = vlcBridgePlayer,
+                sessionBridge = sessionBridge,
                 onBufferingChanged = { isBuffering = it },
                 onPlayingChanged = { isVideoPlaying = it },
                 onVideoSizeKnown = { w, h ->
@@ -685,15 +775,25 @@ fun VideoPlayerDialog(
             )
         }
 
-        val activeErrorMessage = nativeError ?: playbackError?.let { formatPlaybackErrorMessage(it) }
-        if (isBuffering && activeErrorMessage == null) {
+        val classifiedError: ClassifiedVideoError? = remember(playbackError, nativeError) {
+            when {
+                nativeError != null -> ClassifiedVideoError(
+                    category = com.maifeipin.webmusic.ui.video.player.VideoErrorCategory.UNKNOWN,
+                    headline = "视频播放失败",
+                    message = nativeError!!
+                )
+                playbackError != null -> classifyExoPlaybackError(playbackError!!)
+                else -> null
+            }
+        }
+        if (isBuffering && classifiedError == null) {
             CircularProgressIndicator(
                 color = GreenPrimary,
                 modifier = Modifier.align(Alignment.Center)
             )
         }
 
-        if (activeErrorMessage != null) {
+        if (classifiedError != null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -710,35 +810,34 @@ fun VideoPlayerDialog(
                     modifier = Modifier.size(44.dp)
                 )
                 Text(
-                    text = "视频播放失败",
+                    text = classifiedError.headline,
                     color = Color.White,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = activeErrorMessage,
+                    text = classifiedError.message,
                     color = Color.LightGray,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
                 )
-                playbackError?.let { error ->
+                classifiedError.codeLabel?.let { codeLabel ->
                     Text(
-                        text = "错误代码：${error.errorCodeName}",
+                        text = "错误代码：$codeLabel",
                         color = Color.Gray,
                         fontSize = 11.sp,
                         textAlign = TextAlign.Center
                     )
-                    val causeDetail = remember(error) { formatPlaybackErrorCause(error) }
-                    if (causeDetail.isNotEmpty()) {
-                        Text(
-                            text = causeDetail,
-                            color = Color.Gray,
-                            fontSize = 11.sp,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center
-                        )
-                    }
+                }
+                classifiedError.causeDetail?.let { causeDetail ->
+                    Text(
+                        text = causeDetail,
+                        color = Color.Gray,
+                        fontSize = 11.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
                 }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1507,814 +1606,3 @@ private fun restoreOrientation(activity: Activity?, original: Int, wasPortrait: 
 }
 
 private const val ORIENTATION_SETTLE_MS = 400L
-
-/** 将 Media3 PlaybackException 映射为简洁可读的中文错误提示。 */
-private fun formatPlaybackErrorMessage(error: PlaybackException): String {
-    return when (error.errorCode) {
-        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
-        PlaybackException.ERROR_CODE_DECODING_FAILED,
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ->
-            "当前视频封装或编码格式不受内置播放器支持，可尝试使用外部播放器（如 VLC / MX Player）打开。"
-
-        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
-            "视频流请求失败或网络超时，请检查网络连接后重试。"
-
-        PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
-            "视频文件不存在或暂无访问权限。"
-
-        else -> error.localizedMessage ?: "播放遇到未知异常，可尝试重试或使用外部播放器打开。"
-    }
-}
-
-/** 提取底层异常原因（如 SocketTimeoutException / HttpDataSourceException），方便无 ADB 时直接排查。 */
-private fun formatPlaybackErrorCause(error: PlaybackException): String {
-    val root = generateSequence<Throwable>(error) { it.cause }.lastOrNull()
-    if (root == null || root === error) return ""
-    val name = root.javaClass.simpleName
-    val msg = root.message?.takeIf { it.isNotBlank() }
-    return if (msg != null) "$name: $msg" else name
-}
-
-/** 根据文件路径后缀推断视频 MIME 类型，用于拉起外部播放器。 */
-private fun resolveVideoMimeType(filePath: String?): String {
-    val ext = filePath?.substringAfterLast('.', "")?.lowercase() ?: ""
-    return when (ext) {
-        "mp4", "m4v" -> "video/mp4"
-        "mkv" -> "video/x-matroska"
-        "webm" -> "video/webm"
-        "mov" -> "video/quicktime"
-        "avi" -> "video/x-msvideo"
-        "flv" -> "video/x-flv"
-        "ts" -> "video/mp2t"
-        else -> "video/*"
-    }
-}
-
-/**
- * 申请单曲目、短时效、受主会话吊销约束的签名流票据（避免把主会话 Bearer Token 暴露到 URL / 外部播放器 Intent）。
- */
-private suspend fun resolveScopedStreamUrl(
-    serverUrl: String,
-    mediaId: Int,
-    token: String?
-): Result<String> {
-    val base = "${serverUrl.trimEnd('/')}/api/media/stream/$mediaId"
-    if (token.isNullOrBlank()) {
-        return Result.failure(IllegalStateException("尚未登录，无法播放远端视频"))
-    }
-    return try {
-        val res = withContext(Dispatchers.IO) {
-            WebMusicNetwork.createApi(serverUrl, token, readTimeoutSeconds = 15).createStreamTicket(mediaId)
-        }
-        if (res.ticket.isBlank()) {
-            Result.failure(IllegalStateException("服务端未返回有效流媒体票据"))
-        } else {
-            Result.success("$base?stream_ticket=${Uri.encode(res.ticket)}")
-        }
-    } catch (ex: Exception) {
-        Result.failure(ex)
-    }
-}
-
-/** 构造本地 FileProvider URI 或带单曲目签名票据的远端流地址，交由系统/第三方播放器打开。 */
-private suspend fun openInExternalPlayer(
-    context: Context,
-    song: MediaFileDto,
-    serverUrl: String,
-    token: String?,
-    localFilePath: String?
-) {
-    val mimeType = resolveVideoMimeType(localFilePath ?: song.filePath)
-    val uri = if (!localFilePath.isNullOrEmpty()) {
-        val trimmed = localFilePath.trim()
-        if (trimmed.startsWith("content://")) {
-            Uri.parse(trimmed)
-        } else {
-            val file = File(trimmed.removePrefix("file://"))
-            try {
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            } catch (ex: IllegalArgumentException) {
-                Log.w(FULLSCREEN_TAG, "FileProvider failed for $trimmed, fallback to stream", ex)
-                null
-            }
-        }
-    } else {
-        null
-    } ?: run {
-        val resolved = resolveScopedStreamUrl(serverUrl, song.id, token)
-        val url = resolved.getOrElse { err ->
-            Log.e(FULLSCREEN_TAG, "Failed to obtain scoped stream ticket for external player", err)
-            Toast.makeText(context, "获取视频播放票据失败：${err.message ?: "请重新登录"}", Toast.LENGTH_SHORT).show()
-            return
-        }
-        Uri.parse(url)
-    }
-
-    val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(uri, mimeType)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    try {
-        context.startActivity(Intent.createChooser(intent, "选择视频播放器"))
-    } catch (_: ActivityNotFoundException) {
-        Toast.makeText(context, "未找到可用的外部视频播放器", Toast.LENGTH_SHORT).show()
-    } catch (ex: Exception) {
-        Log.e(FULLSCREEN_TAG, "Failed to launch external player", ex)
-        Toast.makeText(context, "无法打开外部播放器：${ex.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
-    }
-}
-
-/** 判断文件扩展名是否属于 ExoPlayer 原生不支持、应直接交由 LibVLC 播放的容器格式。 */
-private fun isVlcPreferredFormat(filePath: String?): Boolean {
-    val ext = filePath?.substringAfterLast('.', "")?.lowercase() ?: ""
-    return ext in setOf("avi", "flv", "wmv", "rmvb", "rm", "vob", "mpg", "mpeg", "divx", "asf")
-}
-
-/** 判断 ExoPlayer 异常是否属于解码/封装/渲染兼容性问题，适合自动切换至 LibVLC 兜底。 */
-private fun shouldFallbackToVlc(error: PlaybackException): Boolean {
-    return when (error.errorCode) {
-        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
-        PlaybackException.ERROR_CODE_DECODING_FAILED,
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
-        PlaybackException.ERROR_CODE_UNSPECIFIED -> true
-        else -> false
-    }
-}
-
-/**
- * 基于 LibVLC 的全能视频兜底播放器：
- * 内置完整 FFmpeg 解复用与软/硬解能力，通吃 .avi / .mkv / .ts / .flv 等冷门容器与编码。
- */
-@Composable
-private fun VlcVideoPlayerView(
-    song: MediaFileDto,
-    serverUrl: String,
-    storageServerUrl: String,
-    username: String?,
-    token: String?,
-    localFilePath: String?,
-    playbackContext: VideoPlaybackContext,
-    watchRepository: VideoWatchRepository,
-    startFromBeginning: Boolean,
-    retryTrigger: Int,
-    playbackSpeed: Float,
-    bridgePlayer: VlcSessionBridgePlayer,
-    onBufferingChanged: (Boolean) -> Unit,
-    onPlayingChanged: (Boolean) -> Unit,
-    onVideoSizeKnown: (Int, Int) -> Unit = { _, _ -> },
-    onControlsVisibilityChanged: (Boolean) -> Unit = {},
-    onProgressSaved: () -> Unit = {},
-    onWatchCompletionChanged: () -> Unit = {},
-    onEnded: () -> Unit,
-    onError: (String) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var isPlaying by remember { mutableStateOf(false) }
-    var isBufferingLocal by remember { mutableStateOf(true) }
-    var showControls by remember { mutableStateOf(true) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var positionMs by remember { mutableLongStateOf(0L) }
-    var isSeeking by remember { mutableStateOf(false) }
-    var savedVideoTrackId by remember { mutableIntStateOf(-1) }
-    var surfaceEpoch by remember { mutableIntStateOf(0) }
-    var remoteTicketUrl by remember(song.id, localFilePath, retryTrigger, serverUrl, token) {
-        mutableStateOf<String?>(null)
-    }
-
-    LaunchedEffect(song.id, localFilePath, retryTrigger, serverUrl, token) {
-        if (!localFilePath.isNullOrEmpty()) {
-            remoteTicketUrl = null
-            return@LaunchedEffect
-        }
-        isBufferingLocal = true
-        onBufferingChanged(true)
-        val resolved = resolveScopedStreamUrl(serverUrl, song.id, token)
-        resolved.onSuccess { url ->
-            remoteTicketUrl = url
-        }.onFailure { err ->
-            Log.e(FULLSCREEN_TAG, "Failed to obtain stream ticket for LibVLC song=${song.id}", err)
-            isBufferingLocal = false
-            onBufferingChanged(false)
-            onError("获取视频流票据失败：${err.message ?: "请检查登录状态"}")
-        }
-    }
-
-    val libVlc = remember {
-        LibVLC(
-            context.applicationContext,
-            arrayListOf(
-                "--no-drop-late-frames",
-                "--no-skip-frames",
-                "--network-caching=1500"
-            )
-        )
-    }
-    val vlcPlayer = remember(libVlc) { VlcMediaPlayer(libVlc) }
-    val hostView = LocalView.current
-    val latestOnEnded by rememberUpdatedState(onEnded)
-    val latestPlaybackSpeed by rememberUpdatedState(playbackSpeed)
-    LaunchedEffect(playbackSpeed, song.id, vlcPlayer) {
-        runCatching { vlcPlayer.rate = playbackSpeed }
-    }
-
-    LaunchedEffect(showControls) {
-        onControlsVisibilityChanged(showControls)
-    }
-    LaunchedEffect(showControls, isPlaying) {
-        if (showControls && isPlaying) {
-            delay(3500)
-            showControls = false
-        }
-    }
-
-    // 绑定锁屏 MediaSession 控制指令到 LibVLC，并在熄屏/解锁时妥善解绑与重建 Surface
-    DisposableEffect(lifecycleOwner, vlcPlayer, bridgePlayer) {
-        bridgePlayer.onPlayPauseCommand = { shouldPlay ->
-            if (shouldPlay) {
-                if (!vlcPlayer.isPlaying) vlcPlayer.play()
-            } else {
-                if (vlcPlayer.isPlaying) vlcPlayer.pause()
-            }
-        }
-        bridgePlayer.onSeekCommand = { targetMs ->
-            val safePos = targetMs.coerceAtLeast(0L)
-            positionMs = safePos
-            vlcPlayer.time = safePos
-            bridgePlayer.updateVlcState(
-                isPlaying = isPlaying,
-                isBuffering = isBufferingLocal,
-                positionMs = safePos,
-                durationMs = durationMs,
-                notifyTimeline = false
-            )
-        }
-
-        var wasStopped = false
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_STOP -> {
-                    // 熄屏时 SurfaceView 会被系统销毁：先记住当前视频轨并主动解绑视图，
-                    // 让 LibVLC 在后台继续输出音频流并响应锁屏控制，避免持有失效 Surface
-                    val curTrack = runCatching { vlcPlayer.videoTrack }.getOrDefault(-1)
-                    if (curTrack != -1) {
-                        savedVideoTrackId = curTrack
-                    }
-                    wasStopped = true
-                    runCatching { vlcPlayer.detachViews() }
-                }
-                Lifecycle.Event.ON_START -> {
-                    if (wasStopped) {
-                        wasStopped = false
-                        // 解锁回前台后递增 surfaceEpoch，重建全新的 VLCVideoLayout 并恢复视频轨与画面帧
-                        surfaceEpoch++
-                    }
-                }
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            bridgePlayer.onPlayPauseCommand = null
-            bridgePlayer.onSeekCommand = null
-        }
-    }
-
-    // 绑定事件监听并加载媒体（本地文件 / content:// / 带单曲目签名票据的远端流）
-    DisposableEffect(song.id, localFilePath, remoteTicketUrl, retryTrigger, vlcPlayer) {
-        if (localFilePath.isNullOrEmpty() && remoteTicketUrl.isNullOrBlank()) {
-            return@DisposableEffect onDispose { }
-        }
-        var pfd: ParcelFileDescriptor? = null
-        val initialResumeMs = if (startFromBeginning) 0L else watchRepository.getSavedResumePositionMs(storageServerUrl, username, song.id)
-        var restoredInitialSeek = false
-        var lastSavedWallMs = 0L
-        var endedReached = false
-        isBufferingLocal = true
-        onBufferingChanged(true)
-        durationMs = 0L
-        positionMs = 0L
-        isPlaying = false
-        bridgePlayer.updateVlcState(
-            isPlaying = false,
-            isBuffering = true,
-            positionMs = 0L,
-            durationMs = 0L,
-            notifyTimeline = true
-        )
-
-        vlcPlayer.setEventListener { event ->
-            when (event.type) {
-                VlcMediaPlayer.Event.Opening -> {
-                    isBufferingLocal = true
-                    onBufferingChanged(true)
-                    bridgePlayer.updateVlcState(isPlaying, true, positionMs, durationMs, false)
-                }
-                VlcMediaPlayer.Event.Buffering -> {
-                    val buffering = event.buffering < 100f
-                    isBufferingLocal = buffering
-                    onBufferingChanged(buffering)
-                    bridgePlayer.updateVlcState(isPlaying, buffering, positionMs, durationMs, false)
-                }
-                VlcMediaPlayer.Event.Playing -> {
-                    isPlaying = true
-                    isBufferingLocal = false
-                    onPlayingChanged(true)
-                    onBufferingChanged(false)
-                    val curTrack = runCatching { vlcPlayer.videoTrack }.getOrDefault(-1)
-                    if (curTrack != -1) {
-                        savedVideoTrackId = curTrack
-                    }
-                    runCatching {
-                        vlcPlayer.currentVideoTrack?.let { vt ->
-                            if (vt.width > 0 && vt.height > 0) {
-                                onVideoSizeKnown(vt.width, vt.height)
-                            }
-                        }
-                    }
-                    var timelineChanged = false
-                    if (vlcPlayer.length > 0 && vlcPlayer.length != durationMs) {
-                        durationMs = vlcPlayer.length
-                        timelineChanged = true
-                    }
-                    if (!restoredInitialSeek && initialResumeMs > 0L) {
-                        restoredInitialSeek = true
-                        vlcPlayer.time = initialResumeMs
-                        positionMs = initialResumeMs
-                        hostView.post {
-                            Toast.makeText(
-                                context,
-                                "已续播至 ${VideoProgressStore.formatPosition(initialResumeMs)}",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                    bridgePlayer.updateVlcState(true, false, positionMs, durationMs, timelineChanged)
-                }
-                VlcMediaPlayer.Event.Paused,
-                VlcMediaPlayer.Event.Stopped -> {
-                    isPlaying = false
-                    onPlayingChanged(false)
-                    bridgePlayer.updateVlcState(false, isBufferingLocal, positionMs, durationMs, false)
-                }
-                VlcMediaPlayer.Event.EndReached -> {
-                    endedReached = true
-                    watchRepository.markCompleted(
-                        canonicalServerUrl = storageServerUrl,
-                        username = username,
-                        song = song,
-                        playbackContext = playbackContext,
-                        durationMs = durationMs.takeIf { it > 0L } ?: song.resolvedDurationMs()
-                    )
-                    isPlaying = false
-                    onPlayingChanged(false)
-                    showControls = true
-                    bridgePlayer.updateVlcState(false, false, durationMs, durationMs, false)
-                    // 投递到下一帧主线程执行切集，避免在 LibVLC 原生事件回调栈内重入 stop/release 造成死锁
-                    hostView.post {
-                        onWatchCompletionChanged()
-                        latestOnEnded()
-                    }
-                }
-                VlcMediaPlayer.Event.TimeChanged -> {
-                    if (!isSeeking) {
-                        positionMs = event.timeChanged.coerceAtLeast(0L)
-                        bridgePlayer.updatePositionOnly(positionMs)
-                        val now = System.currentTimeMillis()
-                        if (now - lastSavedWallMs >= 10_000L && durationMs > 0L) {
-                            lastSavedWallMs = now
-                            val snapshotPos = positionMs
-                            val snapshotDur = durationMs
-                            watchRepository.savePlaybackProgress(
-                                canonicalServerUrl = storageServerUrl,
-                                username = username,
-                                song = song,
-                                playbackContext = playbackContext,
-                                positionMs = snapshotPos,
-                                durationMs = snapshotDur
-                            )
-                            val completed = VideoWatchRepository.isConsideredCompleted(snapshotPos, snapshotDur)
-                            hostView.post {
-                                if (completed) onWatchCompletionChanged() else onProgressSaved()
-                            }
-                        }
-                    }
-                }
-                VlcMediaPlayer.Event.LengthChanged -> {
-                    val newLen = event.lengthChanged.coerceAtLeast(0L)
-                    if (newLen != durationMs) {
-                        durationMs = newLen
-                        bridgePlayer.updateVlcState(isPlaying, isBufferingLocal, positionMs, durationMs, true)
-                    }
-                }
-                VlcMediaPlayer.Event.EncounteredError -> {
-                    Log.e(FULLSCREEN_TAG, "LibVLC playback encountered error for song=${song.id}")
-                    isPlaying = false
-                    isBufferingLocal = false
-                    onPlayingChanged(false)
-                    onBufferingChanged(false)
-                    bridgePlayer.updateVlcState(false, false, positionMs, durationMs, false)
-                    onError("VLC 内核播放失败，请检查网络或尝试外部播放器打开。")
-                }
-            }
-        }
-
-        try {
-            val media = if (!localFilePath.isNullOrEmpty()) {
-                val trimmed = localFilePath.trim()
-                if (trimmed.startsWith("content://")) {
-                    pfd = context.contentResolver.openFileDescriptor(Uri.parse(trimmed), "r")
-                    val fd = pfd?.fileDescriptor
-                        ?: throw IllegalStateException("无法打开本地视频描述符")
-                    Media(libVlc, fd)
-                } else {
-                    Media(libVlc, trimmed.removePrefix("file://"))
-                }
-            } else {
-                val url = remoteTicketUrl ?: throw IllegalStateException("视频流票据未就绪")
-                Media(libVlc, Uri.parse(url))
-            }
-            media.setHWDecoderEnabled(true, false)
-            vlcPlayer.media = media
-            media.release()
-            vlcPlayer.play()
-            runCatching { vlcPlayer.rate = latestPlaybackSpeed }
-        } catch (ex: Exception) {
-            Log.e(FULLSCREEN_TAG, "LibVLC media init failed", ex)
-            isBufferingLocal = false
-            onBufferingChanged(false)
-            onError("VLC 内核初始化失败：${ex.message ?: "未知错误"}")
-        }
-
-        onDispose {
-            if (!endedReached && durationMs > 0L) {
-                val snapshotPos = positionMs
-                val snapshotDur = durationMs
-                watchRepository.savePlaybackProgress(
-                    canonicalServerUrl = storageServerUrl,
-                    username = username,
-                    song = song,
-                    playbackContext = playbackContext,
-                    positionMs = snapshotPos,
-                    durationMs = snapshotDur
-                )
-                val completed = VideoWatchRepository.isConsideredCompleted(snapshotPos, snapshotDur)
-                if (completed) onWatchCompletionChanged() else onProgressSaved()
-            }
-            runCatching { vlcPlayer.setEventListener(null) }
-            runCatching { vlcPlayer.stop() }
-            runCatching { pfd?.close() }
-        }
-    }
-
-    DisposableEffect(vlcPlayer, libVlc) {
-        onDispose {
-            runCatching { vlcPlayer.detachViews() }
-            runCatching { vlcPlayer.release() }
-            runCatching { libVlc.release() }
-        }
-    }
-
-    Box(
-        modifier = modifier
-            .background(Color.Black)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { showControls = !showControls },
-        contentAlignment = Alignment.Center
-    ) {
-        key(surfaceEpoch) {
-            AndroidView(
-                factory = { ctx ->
-                    VLCVideoLayout(ctx).also { layout ->
-                        runCatching { vlcPlayer.detachViews() }
-                        vlcPlayer.attachViews(layout, null, false, false)
-                        if (surfaceEpoch > 0) {
-                            // 熄屏解锁后重新激活被 LibVLC 自动关闭的视频轨，并强制刷新当前帧消除黑屏
-                            val restoreVideoSurface = Runnable {
-                                runCatching {
-                                    val targetTrack = if (savedVideoTrackId != -1) {
-                                        savedVideoTrackId
-                                    } else {
-                                        vlcPlayer.videoTracks?.firstOrNull { it.id != -1 }?.id ?: -1
-                                    }
-                                    if (targetTrack != -1 && vlcPlayer.videoTrack != targetTrack) {
-                                        vlcPlayer.setVideoTrack(targetTrack)
-                                    }
-                                    vlcPlayer.updateVideoSurfaces()
-                                    val cur = vlcPlayer.time
-                                    if (cur > 0L) {
-                                        vlcPlayer.time = cur
-                                    }
-                                }
-                            }
-                            layout.postDelayed(restoreVideoSurface, 120L)
-                            layout.postDelayed(restoreVideoSurface, 350L)
-                        }
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        if (showControls) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(64.dp)
-                    .background(Color.Black.copy(alpha = 0.55f), CircleShape)
-            ) {
-                IconButton(
-                    onClick = {
-                        if (vlcPlayer.isPlaying) {
-                            vlcPlayer.pause()
-                        } else {
-                            vlcPlayer.play()
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPlaying) "暂停" else "播放",
-                        tint = Color.White,
-                        modifier = Modifier.size(36.dp)
-                    )
-                }
-            }
-
-            if (durationMs > 0L) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .align(Alignment.BottomCenter)
-                        .background(Color.Black.copy(alpha = 0.65f))
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = VideoProgressStore.formatPosition(positionMs),
-                        color = Color.White,
-                        fontSize = 12.sp
-                    )
-                    Slider(
-                        value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat()),
-                        onValueChange = { value ->
-                            isSeeking = true
-                            positionMs = value.toLong()
-                        },
-                        onValueChangeFinished = {
-                            vlcPlayer.time = positionMs
-                            isSeeking = false
-                        },
-                        valueRange = 0f..durationMs.toFloat(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = GreenPrimary,
-                            activeTrackColor = GreenPrimary
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 8.dp)
-                    )
-                    Text(
-                        text = VideoProgressStore.formatPosition(durationMs),
-                        color = Color.White,
-                        fontSize = 12.sp
-                    )
-                }
-            }
-        }
-    }
-}
-
-/**
- * 统一桥接 ExoPlayer 与 LibVLC 到 PlaybackService 的唯一 MediaSession：
- * - vlcMode = false 时：全部行为直通底层 ExoPlayer；
- * - vlcMode = true 时：将 LibVLC 的播放状态、时长、进度与锁屏 Play/Pause/Seek 指令双向桥接给 MediaSession。
- */
-private class VlcSessionBridgePlayer(
-    exoPlayer: ExoPlayer
-) : ForwardingPlayer(exoPlayer) {
-
-    private val bridgeListeners = CopyOnWriteArraySet<Player.Listener>()
-
-    @Volatile
-    private var vlcMode: Boolean = false
-
-    @Volatile
-    private var vlcPlaying: Boolean = false
-
-    @Volatile
-    private var vlcBuffering: Boolean = true
-
-    @Volatile
-    private var vlcPositionMs: Long = 0L
-
-    @Volatile
-    private var vlcDurationMs: Long = 0L
-
-    var onPlayPauseCommand: ((Boolean) -> Unit)? = null
-    var onSeekCommand: ((Long) -> Unit)? = null
-
-    fun setVlcMode(enabled: Boolean) {
-        vlcMode = enabled
-        if (!enabled) {
-            vlcPlaying = false
-            vlcBuffering = false
-            vlcPositionMs = 0L
-            vlcDurationMs = 0L
-        }
-        notifyListeners(notifyTimeline = true)
-    }
-
-    fun updatePositionOnly(positionMs: Long) {
-        vlcPositionMs = positionMs
-    }
-
-    fun updateVlcState(
-        isPlaying: Boolean,
-        isBuffering: Boolean,
-        positionMs: Long,
-        durationMs: Long,
-        notifyTimeline: Boolean
-    ) {
-        val stateChanged = (vlcPlaying != isPlaying) || (vlcBuffering != isBuffering) || notifyTimeline
-        vlcPlaying = isPlaying
-        vlcBuffering = isBuffering
-        vlcPositionMs = positionMs
-        vlcDurationMs = durationMs
-        if (vlcMode && stateChanged) {
-            notifyListeners(notifyTimeline = notifyTimeline)
-        }
-    }
-
-    private fun notifyListeners(notifyTimeline: Boolean) {
-        val state = playbackState
-        val playing = isPlaying
-        val timeline = currentTimeline
-        for (listener in bridgeListeners) {
-            if (notifyTimeline) {
-                listener.onTimelineChanged(timeline, Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE)
-            }
-            listener.onPlaybackStateChanged(state)
-            listener.onPlayWhenReadyChanged(playing, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
-            listener.onIsPlayingChanged(playing)
-        }
-    }
-
-    override fun addListener(listener: Player.Listener) {
-        super.addListener(listener)
-        bridgeListeners.add(listener)
-    }
-
-    override fun removeListener(listener: Player.Listener) {
-        super.removeListener(listener)
-        bridgeListeners.remove(listener)
-    }
-
-    override fun getAvailableCommands(): Player.Commands {
-        if (!vlcMode) return super.getAvailableCommands()
-        return super.getAvailableCommands()
-            .buildUpon()
-            .addAll(
-                Player.COMMAND_PLAY_PAUSE,
-                Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
-                Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
-                Player.COMMAND_GET_TIMELINE,
-                Player.COMMAND_GET_METADATA
-            )
-            .build()
-    }
-
-    override fun isCommandAvailable(command: Int): Boolean {
-        if (!vlcMode) return super.isCommandAvailable(command)
-        return availableCommands.contains(command)
-    }
-
-    override fun getPlaybackState(): Int {
-        if (!vlcMode) return super.getPlaybackState()
-        return if (vlcBuffering && !vlcPlaying) Player.STATE_BUFFERING else Player.STATE_READY
-    }
-
-    override fun getPlayWhenReady(): Boolean {
-        if (!vlcMode) return super.getPlayWhenReady()
-        return vlcPlaying
-    }
-
-    override fun isPlaying(): Boolean {
-        if (!vlcMode) return super.isPlaying()
-        return vlcPlaying
-    }
-
-    override fun getCurrentPosition(): Long {
-        if (!vlcMode) return super.getCurrentPosition()
-        return vlcPositionMs
-    }
-
-    override fun getContentPosition(): Long {
-        if (!vlcMode) return super.getContentPosition()
-        return vlcPositionMs
-    }
-
-    override fun getDuration(): Long {
-        if (!vlcMode) return super.getDuration()
-        return if (vlcDurationMs > 0L) vlcDurationMs else C.TIME_UNSET
-    }
-
-    override fun getContentDuration(): Long {
-        if (!vlcMode) return super.getContentDuration()
-        return if (vlcDurationMs > 0L) vlcDurationMs else C.TIME_UNSET
-    }
-
-    override fun isCurrentMediaItemSeekable(): Boolean {
-        if (!vlcMode) return super.isCurrentMediaItemSeekable()
-        return vlcDurationMs > 0L
-    }
-
-    override fun isCurrentWindowSeekable(): Boolean {
-        if (!vlcMode) return super.isCurrentWindowSeekable()
-        return vlcDurationMs > 0L
-    }
-
-    override fun getCurrentTimeline(): Timeline {
-        val base = super.getCurrentTimeline()
-        if (!vlcMode || base.isEmpty || vlcDurationMs <= 0L) return base
-        val durationUs = vlcDurationMs * 1000L
-        return object : ForwardingTimeline(base) {
-            override fun getWindow(
-                windowIndex: Int,
-                window: Window,
-                defaultPositionProjectionUs: Long
-            ): Window {
-                super.getWindow(windowIndex, window, defaultPositionProjectionUs)
-                window.durationUs = durationUs
-                window.isSeekable = true
-                return window
-            }
-
-            override fun getPeriod(
-                periodIndex: Int,
-                period: Period,
-                setIds: Boolean
-            ): Period {
-                super.getPeriod(periodIndex, period, setIds)
-                period.durationUs = durationUs
-                return period
-            }
-        }
-    }
-
-    override fun play() {
-        if (vlcMode) {
-            onPlayPauseCommand?.invoke(true)
-        } else {
-            super.play()
-        }
-    }
-
-    override fun pause() {
-        if (vlcMode) {
-            onPlayPauseCommand?.invoke(false)
-        } else {
-            super.pause()
-        }
-    }
-
-    override fun setPlayWhenReady(playWhenReady: Boolean) {
-        if (vlcMode) {
-            onPlayPauseCommand?.invoke(playWhenReady)
-        } else {
-            super.setPlayWhenReady(playWhenReady)
-        }
-    }
-
-    override fun seekTo(positionMs: Long) {
-        if (vlcMode) {
-            onSeekCommand?.invoke(positionMs)
-        } else {
-            super.seekTo(positionMs)
-        }
-    }
-
-    override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
-        if (vlcMode) {
-            onSeekCommand?.invoke(positionMs)
-        } else {
-            super.seekTo(mediaItemIndex, positionMs)
-        }
-    }
-}

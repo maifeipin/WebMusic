@@ -1,27 +1,77 @@
 #!/usr/bin/env python3
-"""Create a complete-APK update feed from the cloud build's exact bytes."""
+"""Create a complete-APK update feed from the cloud build's exact bytes (Full & Lite channels)."""
 import argparse
 import hashlib
 import json
 import shutil
 from pathlib import Path
 
-parser = argparse.ArgumentParser()
-parser.add_argument('--apk', type=Path, required=True)
-parser.add_argument('--code', type=int, required=True)
-parser.add_argument('--repo', required=True)
-parser.add_argument('--channel', choices=['debug', 'release'], default='debug')
-args = parser.parse_args()
-out = Path('build_apk')
-out.mkdir(exist_ok=True)
-channel = args.channel
-name = f'webmusic-{channel}-{args.code}.apk'
-package_name = 'com.maifeipin.webmusic' if channel == 'release' else 'com.maifeipin.webmusic.debug'
-tag = f'android-{channel}-{args.code}'
-shutil.copyfile(args.apk, out / name)
-manifest = dict(hasUpdate=True, channel=channel, versionCode=args.code,
-                versionName=f'1.1.{args.code}', packageName=package_name,
-                sizeBytes=args.apk.stat().st_size, sha256=hashlib.sha256(args.apk.read_bytes()).hexdigest(),
-                downloadUrl=f'https://github.com/{args.repo}/releases/download/{tag}/{name}',
-                changelog='完整正式版 APK 更新；安装前保存播放队列与进度。' if channel == 'release' else '完整 APK 更新；安装前保存播放队列与进度。')
-(out / 'update.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+VALID_CHANNELS = ('debug', 'release', 'debug-lite', 'release-lite')
+
+
+def build_channel_metadata(channel: str, code: int, repo: str) -> dict:
+    if channel not in VALID_CHANNELS:
+        raise ValueError(f'Unsupported channel: {channel}')
+    is_release = channel.startswith('release')
+    is_lite = channel.endswith('-lite')
+    package_name = 'com.maifeipin.webmusic' if is_release else 'com.maifeipin.webmusic.debug'
+    apk_name = f'webmusic-{channel}-{code}.apk'
+    tag = f'android-{channel}-{code}'
+    feed_tag = f'android-{channel}-latest'
+    if is_release and is_lite:
+        changelog = 'Lite 精简正式版 APK 更新（纯 Media3 + FFmpeg 音频扩展，体积更小）；安装前保存播放队列与进度。'
+    elif is_release:
+        changelog = '完整正式版 APK 更新；安装前保存播放队列与进度。'
+    elif is_lite:
+        changelog = 'Lite 精简调试版 APK 更新；安装前保存播放队列与进度。'
+    else:
+        changelog = '完整 APK 更新；安装前保存播放队列与进度。'
+    return {
+        'channel': channel,
+        'package_name': package_name,
+        'apk_name': apk_name,
+        'tag': tag,
+        'feed_tag': feed_tag,
+        'download_url': f'https://github.com/{repo}/releases/download/{tag}/{apk_name}',
+        'changelog': changelog,
+    }
+
+
+def create_manifest(apk: Path, code: int, repo: str, channel: str, out_dir: Path) -> tuple[Path, Path]:
+    meta = build_channel_metadata(channel, code, repo)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    apk_out = out_dir / meta['apk_name']
+    shutil.copyfile(apk, apk_out)
+
+    apk_bytes = apk.read_bytes()
+    manifest = {
+        'hasUpdate': True,
+        'channel': meta['channel'],
+        'versionCode': code,
+        'versionName': f'1.1.{code}',
+        'packageName': meta['package_name'],
+        'sizeBytes': len(apk_bytes),
+        'sha256': hashlib.sha256(apk_bytes).hexdigest(),
+        'downloadUrl': meta['download_url'],
+        'changelog': meta['changelog'],
+    }
+    manifest_out = out_dir / 'update.json'
+    manifest_out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    return apk_out, manifest_out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--apk', type=Path, required=True)
+    parser.add_argument('--code', type=int, required=True)
+    parser.add_argument('--repo', required=True)
+    parser.add_argument('--channel', choices=VALID_CHANNELS, default='debug')
+    parser.add_argument('--out-dir', type=Path, default=None)
+    args = parser.parse_args()
+    out_dir = args.out_dir or (Path('build_apk') / args.channel)
+    apk_out, manifest_out = create_manifest(args.apk, args.code, args.repo, args.channel, out_dir)
+    print(f'Generated {apk_out} and {manifest_out} for channel={args.channel}')
+
+
+if __name__ == '__main__':
+    main()
