@@ -45,7 +45,9 @@ fun PlaylistDetailView(
     onBack: () -> Unit,
     onPlaySongFromList: (List<MediaFileDto>, Int) -> Unit,
     onToggleFavorite: (Int) -> Unit,
-    onStartDownload: (MediaFileDto) -> Unit
+    onStartDownload: (MediaFileDto) -> Unit,
+    onCancelDownload: ((MediaFileDto) -> Unit)? = null,
+    onOpenSongMore: ((MediaFileDto) -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -159,8 +161,10 @@ fun PlaylistDetailView(
                         )
                     }
                     val downloadProgress = downloadStates[downloadTaskKey]
+                    val coverUrl = WebMusicNetwork.buildCoverUrl(tokenManager.activeServerUrl, song.coverArt)
 
                     ListItem(
+                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                         headlineContent = {
                             Text(
                                 text = song.title ?: "未知标题",
@@ -178,50 +182,27 @@ fun PlaylistDetailView(
                                 Text(
                                     text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
                                     color = Color.Gray,
+                                    fontSize = 12.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
-                                com.maifeipin.webmusic.ui.SongQualityBadge(song)
+                                CompactMediaBadges(song = song, isDownloaded = isDownloaded)
                             }
                         },
                         leadingContent = {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isCurrent) GreenPrimary else DarkSurface),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = if (song.isVideo()) Icons.Default.PlayCircleOutline else if (isCurrent && isPlaying) Icons.Default.VolumeUp else Icons.Default.MusicNote,
-                                    contentDescription = null,
-                                    tint = if (isCurrent) Color.Black else if (song.isVideo()) GreenPrimary else Color.Gray,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
+                            MediaCover(
+                                coverUrl = coverUrl,
+                                isCurrent = isCurrent,
+                                isPlaying = isPlaying,
+                                isVideo = song.isVideo(),
+                                size = 44.dp,
+                                cornerRadius = 8.dp
+                            )
                         },
                         trailingContent = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                // 收藏红心按钮
-                                IconButton(
-                                    onClick = { onToggleFavorite(song.id) },
-                                    modifier = Modifier.size(36.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (isFav) Icons.Filled.Favorite else Icons.Default.FavoriteBorder,
-                                        contentDescription = if (isFav) "取消收藏" else "收藏",
-                                        tint = if (isFav) Color(0xFFE91E63) else Color.Gray,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                                // 下载到本地（与曲库 / 收藏 / 历史三处一致）
-                                SongDownloadAction(
-                                    isDownloaded = isDownloaded,
-                                    progress = downloadProgress,
-                                    onStartDownload = { onStartDownload(song) }
-                                )
-                                // 从歌单移除按钮
+                                // 从歌单移除按钮（歌单核心快捷操作）
                                 IconButton(
                                     onClick = {
                                         scope.launch {
@@ -238,20 +219,35 @@ fun PlaylistDetailView(
                                             }
                                         }
                                     },
-                                    modifier = Modifier.size(36.dp)
+                                    modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Close,
                                         contentDescription = "从歌单移除",
-                                        tint = Color.Gray,
+                                        tint = Color(0xFF8C939C),
                                         modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                if (onOpenSongMore != null) {
+                                    AudioRowTrailingActions(
+                                        isFavorite = isFav,
+                                        showFavorite = false,
+                                        downloadProgress = downloadProgress,
+                                        onCancelDownload = onCancelDownload?.let { cb -> { cb(song) } },
+                                        onMoreClick = { onOpenSongMore(song) }
+                                    )
+                                } else {
+                                    SongDownloadAction(
+                                        isDownloaded = isDownloaded,
+                                        progress = downloadProgress,
+                                        onStartDownload = { onStartDownload(song) }
                                     )
                                 }
                             }
                         },
                         modifier = Modifier
                             .clickable { onPlaySongFromList(songs, index) }
-                            .padding(horizontal = 6.dp)
+                            .padding(horizontal = 4.dp)
                     )
                 }
             }

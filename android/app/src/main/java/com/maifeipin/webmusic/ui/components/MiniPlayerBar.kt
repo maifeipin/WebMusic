@@ -44,6 +44,7 @@ fun MiniPlayerBar(
     onPlayPauseClick: () -> Unit,
     onNextClick: () -> Unit,
     onExpandFullPlayer: () -> Unit,
+    applyNavigationBarsPadding: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     if (currentSong == null) return
@@ -67,7 +68,7 @@ fun MiniPlayerBar(
             .fillMaxWidth()
             .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
             .background(DarkSurface)
-            .navigationBarsPadding()
+            .then(if (applyNavigationBarsPadding) Modifier.navigationBarsPadding() else Modifier)
             .clickable { onExpandFullPlayer() }
     ) {
         // 顶部精致进度细条（局部读取进度状态，避免 300ms 周期触发外层整栏重组）

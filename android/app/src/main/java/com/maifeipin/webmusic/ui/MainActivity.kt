@@ -82,6 +82,24 @@ import com.maifeipin.webmusic.core.player.VideoPlaybackSource
 import com.maifeipin.webmusic.core.player.VideoProgressStore
 import com.maifeipin.webmusic.ui.video.VideoTabContainer
 import com.maifeipin.webmusic.ui.video.VideoViewModel
+import com.maifeipin.webmusic.ui.navigation.MainBottomNavBar
+import com.maifeipin.webmusic.ui.navigation.MainNavStateStore
+import com.maifeipin.webmusic.ui.navigation.MineSubTab
+import com.maifeipin.webmusic.ui.navigation.MusicSubTab
+import com.maifeipin.webmusic.ui.navigation.RootTab
+import com.maifeipin.webmusic.ui.navigation.SubTabPill
+import com.maifeipin.webmusic.ui.components.AudioRowTrailingActions
+import com.maifeipin.webmusic.ui.components.CompactMediaBadges
+import com.maifeipin.webmusic.ui.components.MediaActionSheet
+import com.maifeipin.webmusic.ui.components.MediaCover
+import com.maifeipin.webmusic.ui.components.SongDetailsDialog
+import com.maifeipin.webmusic.ui.music.MusicDirectoryScreen
+import com.maifeipin.webmusic.ui.music.MusicDirectoryViewModel
+import com.maifeipin.webmusic.ui.music.OfflineMusicScreen
+import com.maifeipin.webmusic.ui.mine.MineScreen
+import com.maifeipin.webmusic.ui.mine.PageFetchResult
+import com.maifeipin.webmusic.ui.mine.PagedCollectionCoordinator
+import com.maifeipin.webmusic.ui.mine.PagedListState
 import com.maifeipin.webmusic.service.PlaybackService
 import com.maifeipin.webmusic.ui.components.AddToPlaylistDialog
 import com.maifeipin.webmusic.ui.components.EmptyStateView
@@ -166,6 +184,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var tokenManager: TokenManager
     private lateinit var oidcAuthViewModel: OidcAuthViewModel
     private lateinit var videoViewModel: VideoViewModel
+    private lateinit var musicDirectoryViewModel: MusicDirectoryViewModel
     private lateinit var updateController: UpdateController
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
@@ -233,6 +252,7 @@ class MainActivity : ComponentActivity() {
         tokenManager = TokenManager(this)
         oidcAuthViewModel = ViewModelProvider(this)[OidcAuthViewModel::class.java]
         videoViewModel = ViewModelProvider(this)[VideoViewModel::class.java]
+        musicDirectoryViewModel = ViewModelProvider(this)[MusicDirectoryViewModel::class.java]
         captureOidcRedirectIntent(intent)
         updateController = UpdateController(this, tokenManager, lifecycleScope) {
             PlaybackService.saveForUpdate()
@@ -245,6 +265,7 @@ class MainActivity : ComponentActivity() {
                 MainAppScreen(
                     tokenManager = tokenManager,
                     videoViewModel = videoViewModel,
+                    musicDirectoryViewModel = musicDirectoryViewModel,
                     updateController = updateController,
                     oidcCallbackState = oidcAuthViewModel.uiState.value,
                     onOidcCallbackReset = { oidcAuthViewModel.resetState() },
@@ -282,6 +303,9 @@ class MainActivity : ComponentActivity() {
                     onClearSession = { clearPlaybackSession() },
                     onPlaySongFromList = { songList, index ->
                         playQueue(songList, index)
+                    },
+                    onPlayNextSong = { song ->
+                        playNextInQueue(song)
                     },
                     onLyricsUpdated = { mediaId, content ->
                         // 歌词在管理面板里被改写后：立刻刷新当前播放器展示，并同步离线库副本
@@ -521,6 +545,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 将曲目插入当前播放队列的下一首位置；若当前无队列则直接起播。 */
+    private fun playNextInQueue(song: MediaFileDto) {
+        if (song.isVideo()) return
+        val controller = mediaController ?: return
+        if (controller.mediaItemCount == 0) {
+            playQueue(listOf(song), 0)
+            return
+        }
+        val activeServerUrl = tokenManager.activeServerUrl
+        val storageServerUrl = tokenManager.serverUrl
+        val username = tokenManager.username
+        lifecycleScope.launch {
+            val localPath = withContext(Dispatchers.IO) {
+                val downloaded = OfflineDownloadManager.getDownloadedSong(
+                    this@MainActivity,
+                    storageServerUrl,
+                    username,
+                    song.id
+                )
+                val p = downloaded?.localFilePath ?: return@withContext null
+                val exists = if (p.startsWith("content://")) {
+                    runCatching { contentResolver.openInputStream(Uri.parse(p))?.use { true } ?: false }.getOrDefault(false)
+                } else {
+                    runCatching { File(p).exists() }.getOrDefault(false)
+                }
+                if (exists) p else null
+            }
+            val item = buildQueueMediaItem(activeServerUrl, storageServerUrl, username, song, localPath)
+            val insertIdx = (controller.currentMediaItemIndex + 1).coerceIn(0, controller.mediaItemCount)
+            controller.addMediaItem(insertIdx, item)
+            syncQueueItems(controller)
+            Toast.makeText(this@MainActivity, "已添加到下一首播放", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun buildQueueMediaItem(
         activeServerUrl: String,
         storageServerUrl: String,
@@ -710,6 +769,7 @@ class MainActivity : ComponentActivity() {
 fun MainAppScreen(
     tokenManager: TokenManager,
     videoViewModel: VideoViewModel,
+    musicDirectoryViewModel: MusicDirectoryViewModel,
     updateController: UpdateController,
     oidcCallbackState: OidcCallbackUiState = OidcCallbackUiState.Idle,
     onOidcCallbackReset: () -> Unit = {},
@@ -731,6 +791,7 @@ fun MainAppScreen(
     onRemoveQueueIndex: (Int) -> Unit = {},
     onClearSession: () -> Unit,
     onPlaySongFromList: (List<MediaFileDto>, Int) -> Unit,
+    onPlayNextSong: (MediaFileDto) -> Unit = {},
     onLyricsUpdated: (Int, String) -> Unit,
     onSelectFolderToImport: ((Uri) -> Unit) -> Unit = {},
     onSelectFilesToImport: ((List<Uri>) -> Unit) -> Unit = {}
@@ -743,6 +804,7 @@ fun MainAppScreen(
     var currentPage by remember { mutableIntStateOf(1) }
     var totalSongs by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(false) }
+    var hasLoadedAudioLibrary by remember { mutableStateOf(false) }
     var libraryError by remember { mutableStateOf<String?>(null) }
 
     // 本机导入状态
@@ -778,15 +840,51 @@ fun MainAppScreen(
 
     val audioActiveFilterCount = listOfNotNull(audioSelectedQuality, audioSelectedFormat, audioSelectedGenre).size
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: 最近播放, 1: 我的收藏, 2: 自建歌单, 3: 离线音乐, 4: 全部曲库, 5: MV视频
+    // 阶段 2 三栏底部导航 + 二级页签持久化记忆
+    val navStateStore = remember(context) { MainNavStateStore.create(context) }
+    val initialNav = remember(navStateStore) { navStateStore.load() }
+    var selectedRootTab by remember { mutableStateOf(initialNav.rootTab) }
+    var selectedMusicSubTab by remember { mutableStateOf(initialNav.musicSubTab) }
+    var selectedMineSubTab by remember { mutableStateOf(initialNav.mineSubTab) }
+
+    fun selectRootTab(tab: RootTab) {
+        selectedRootTab = tab
+        navStateStore.saveRoot(tab)
+    }
+
+    fun selectMusicSubTab(tab: MusicSubTab) {
+        selectedMusicSubTab = tab
+        navStateStore.saveMusicSub(tab)
+    }
+
+    fun selectMineSubTab(tab: MineSubTab) {
+        selectedMineSubTab = tab
+        navStateStore.saveMineSub(tab)
+    }
+
+    // 统一音频「更多 ⋮」面板与详情弹窗目标
+    var actionSheetSong by remember { mutableStateOf<MediaFileDto?>(null) }
+    var actionSheetOfflineSong by remember { mutableStateOf<DownloadedSong?>(null) }
+    var songForDetails by remember { mutableStateOf<MediaFileDto?>(null) }
+    var songForDetailsIsImported by remember { mutableStateOf(false) }
 
     // 视频模块绑定（随 serverUrl / username / token 切换自动隔离刷新，非视频页冷启动绝不预拉取网络接口）
     LaunchedEffect(tokenManager.serverUrl, tokenManager.username, tokenManager.token) {
-        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedTab == 5))
+        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedRootTab == RootTab.VIDEO))
+        musicDirectoryViewModel.bind(
+            tokenManager,
+            directoryTabActive = (selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.DIRECTORY)
+        )
     }
-    // 仅在真正进入「MV视频」Tab 时按需懒加载当前子页（目录/列表分别首次进入才拉取，音乐页零视频请求）
-    LaunchedEffect(selectedTab, tokenManager.token) {
-        videoViewModel.onVideoTabActiveChanged(selectedTab == 5)
+    // 仅在真正进入「视频」一级页时按需懒加载当前子页（目录/列表分别首次进入才拉取，音乐/我的页零视频请求）
+    LaunchedEffect(selectedRootTab, tokenManager.token) {
+        videoViewModel.onVideoTabActiveChanged(selectedRootTab == RootTab.VIDEO)
+    }
+    // 仅在进入「音乐 → 目录」时按需懒加载音频根目录
+    LaunchedEffect(selectedRootTab, selectedMusicSubTab, tokenManager.token) {
+        musicDirectoryViewModel.onDirectoryTabActiveChanged(
+            selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.DIRECTORY
+        )
     }
 
     var videoToEditTags by remember { mutableStateOf<MediaFileDto?>(null) }
@@ -937,11 +1035,24 @@ fun MainAppScreen(
         }
     }
 
-    // 收藏状态 (乐观更新 + 异步持久化)
+    // 收藏状态 (乐观更新 + 完整 ID 集合 + 真分页加载，彻底消除 100 条截断)
     var favoriteSongIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
-    val favoriteList = remember { mutableStateListOf<FavoriteItem>() }
-    var isFavoritesLoading by remember { mutableStateOf(false) }
-    var favoritesError by remember { mutableStateOf<String?>(null) }
+    var favoritesState by remember { mutableStateOf(PagedListState<FavoriteItem>()) }
+    val favoritesCoordinator = remember(scope) {
+        PagedCollectionCoordinator<FavoriteItem>(
+            scope = scope,
+            pageSize = 50,
+            keySelector = { it.mediaFileId },
+            errorPrefix = "加载收藏失败",
+            fetcher = { page, size ->
+                val api = WebMusicNetwork.createApi(tokenManager)
+                val res = api.getFavorites(page = page, pageSize = size)
+                PageFetchResult(total = res.total, page = res.page, items = res.items)
+            },
+            readState = { favoritesState },
+            writeState = { favoritesState = it }
+        )
+    }
 
     // 自建歌单状态
     val playlists = remember { mutableStateListOf<PlaylistSummaryDto>() }
@@ -953,10 +1064,23 @@ fun MainAppScreen(
     var playlistPendingDelete by remember { mutableStateOf<PlaylistSummaryDto?>(null) }
     var isDeletingPlaylist by remember { mutableStateOf(false) }
 
-    // 播放历史状态
-    val historyList = remember { mutableStateListOf<HistoryItem>() }
-    var isHistoryLoading by remember { mutableStateOf(false) }
-    var historyError by remember { mutableStateOf<String?>(null) }
+    // 播放历史状态（真分页加载，彻底消除 100 条截断）
+    var historyState by remember { mutableStateOf(PagedListState<HistoryItem>()) }
+    val historyCoordinator = remember(scope) {
+        PagedCollectionCoordinator<HistoryItem>(
+            scope = scope,
+            pageSize = 50,
+            keySelector = { "${it.mediaFileId}_${it.playedAt.orEmpty()}" },
+            errorPrefix = "加载播放历史失败",
+            fetcher = { page, size ->
+                val api = WebMusicNetwork.createApi(tokenManager)
+                val res = api.getHistory(page = page, pageSize = size)
+                PageFetchResult(total = res.total, page = res.page, items = res.items)
+            },
+            readState = { historyState },
+            writeState = { historyState = it }
+        )
+    }
 
     // 目标待添加到歌单的歌曲
     var songToAddToPlaylist by remember { mutableStateOf<MediaFileDto?>(null) }
@@ -965,6 +1089,9 @@ fun MainAppScreen(
         if (tokenManager.token == null) return
         val wasFav = favoriteSongIds.contains(songId)
         favoriteSongIds = if (wasFav) favoriteSongIds - songId else favoriteSongIds + songId
+        if (wasFav) {
+            favoritesCoordinator.removeLocalWhere { it.mediaFileId == songId }
+        }
         scope.launch {
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
@@ -990,25 +1117,9 @@ fun MainAppScreen(
         }
     }
 
-    fun loadFavoritesList() {
+    fun loadFavoritesList(forceRefresh: Boolean = true) {
         if (tokenManager.token == null) return
-        scope.launch {
-            isFavoritesLoading = true
-            favoritesError = null
-            try {
-                val api = WebMusicNetwork.createApi(tokenManager)
-                val res = withContext(Dispatchers.IO) { api.getFavorites(page = 1, pageSize = 100) }
-                favoriteList.clear()
-                favoriteList.addAll(res.items)
-                favoriteSongIds = res.items.map { it.mediaFileId }.toSet()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                favoritesError = "加载收藏失败：${e.message ?: "请检查网络连接"}"
-            } finally {
-                isFavoritesLoading = false
-            }
-        }
+        if (forceRefresh) favoritesCoordinator.refresh() else favoritesCoordinator.loadFirstPageIfNeeded()
     }
 
     fun loadPlaylists() {
@@ -1031,24 +1142,9 @@ fun MainAppScreen(
         }
     }
 
-    fun loadHistoryList() {
+    fun loadHistoryList(forceRefresh: Boolean = true) {
         if (tokenManager.token == null) return
-        scope.launch {
-            isHistoryLoading = true
-            historyError = null
-            try {
-                val api = WebMusicNetwork.createApi(tokenManager)
-                val res = withContext(Dispatchers.IO) { api.getHistory(page = 1, pageSize = 100) }
-                historyList.clear()
-                historyList.addAll(res.items)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                historyError = "加载播放历史失败：${e.message ?: "请检查网络连接"}"
-            } finally {
-                isHistoryLoading = false
-            }
-        }
+        if (forceRefresh) historyCoordinator.refresh() else historyCoordinator.loadFirstPageIfNeeded()
     }
 
     // 播放满 3 秒自动记录历史
@@ -1096,6 +1192,7 @@ fun MainAppScreen(
                 // 严格校验请求版本：过时的搜索响应或不同关键词的旧页响应直接作废
                 if (isActive && targetVersion == queryVersion) {
                     totalSongs = res.total
+                    hasLoadedAudioLibrary = true
                     if (!append) {
                         mediaList.clear()
                     }
@@ -1119,14 +1216,10 @@ fun MainAppScreen(
         }
     }
 
-    // 初始化拉取
+    // 初始化拉取：始终只拉取轻量收藏 ID；音乐曲库改为进入「音乐 → 曲库」时按需加载
     LaunchedEffect(tokenManager.token) {
         if (tokenManager.token != null) {
             loadFavoriteIds()
-            if (mediaList.isEmpty()) {
-                queryVersion++
-                executeQuery(1, null, append = false, queryVersion)
-            }
         }
     }
 
@@ -1137,8 +1230,8 @@ fun MainAppScreen(
         currentMediaItem,
         knownSongDetails.size,
         mediaList.size,
-        favoriteList.size,
-        historyList.size,
+        favoritesState.items.size,
+        historyState.items.size,
         offlineSongs.size
     ) {
         if (currentMediaItem == null) null
@@ -1147,8 +1240,8 @@ fun MainAppScreen(
             val rich = if (songId != 0) {
                 knownSongDetails[songId]
                     ?: mediaList.firstOrNull { it.id == songId }
-                    ?: favoriteList.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
-                    ?: historyList.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
+                    ?: favoritesState.items.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
+                    ?: historyState.items.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
                     ?: offlineSongs.firstOrNull { it.id == songId }?.toMediaFileDto()
             } else {
                 null
@@ -1184,13 +1277,25 @@ fun MainAppScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Text("WebMusic", fontWeight = FontWeight.Bold, color = GreenPrimary)
+                    Text(
+                        text = when (selectedRootTab) {
+                            RootTab.MUSIC -> "WebMusic"
+                            RootTab.VIDEO -> "视频"
+                            RootTab.MINE -> "我的"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        color = GreenPrimary
+                    )
                 },
                 actions = {
                     IconButton(onClick = { showLoginDialog = true }) {
                         Icon(
-                            imageVector = Icons.Default.AccountCircle,
-                            contentDescription = "账号设置",
+                            imageVector = if (selectedRootTab == RootTab.MINE) {
+                                Icons.Default.Settings
+                            } else {
+                                Icons.Default.AccountCircle
+                            },
+                            contentDescription = if (selectedRootTab == RootTab.MINE) "设置" else "账号设置",
                             tint = if (tokenManager.token != null) GreenPrimary else Color.LightGray
                         )
                     }
@@ -1199,34 +1304,46 @@ fun MainAppScreen(
             )
         },
         bottomBar = {
-            if (currentSongDto != null) {
-                MiniPlayerBar(
-                    currentSong = currentSongDto,
-                    coverUrl = currentCoverUrl,
-                    isPlaying = isPlaying,
-                    progressProvider = { progressState.value },
-                    onPlayPauseClick = onPlayPauseClick,
-                    onNextClick = onNextClick,
-                    onExpandFullPlayer = { showFullPlayer = true }
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (currentSongDto != null) {
+                    MiniPlayerBar(
+                        currentSong = currentSongDto,
+                        coverUrl = currentCoverUrl,
+                        isPlaying = isPlaying,
+                        progressProvider = { progressState.value },
+                        onPlayPauseClick = onPlayPauseClick,
+                        onNextClick = onNextClick,
+                        onExpandFullPlayer = { showFullPlayer = true },
+                        applyNavigationBarsPadding = false
+                    )
+                }
+                MainBottomNavBar(
+                    selectedRoot = selectedRootTab,
+                    onSelectRoot = { selectRootTab(it) }
                 )
             }
         },
         containerColor = DarkBackground
     ) { padding ->
-        // 将各 Tab 的列表滚动状态提升至外层，切换 Tab 后保持原有浏览位置
+        // 将各页面列表滚动状态提升至外层，切换一级/二级 Tab 后保持原有浏览位置
         val historyListState = rememberLazyListState()
         val favoritesListState = rememberLazyListState()
         val playlistsListState = rememberLazyListState()
         val offlineListState = rememberLazyListState()
         val libraryListState = rememberLazyListState()
 
-        val activeListScrolling = when (selectedTab) {
-            0 -> historyListState.isScrollInProgress
-            1 -> favoritesListState.isScrollInProgress
-            2 -> playlistsListState.isScrollInProgress
-            3 -> offlineListState.isScrollInProgress
-            4 -> libraryListState.isScrollInProgress
-            else -> false
+        val activeListScrolling = when (selectedRootTab) {
+            RootTab.MUSIC -> when (selectedMusicSubTab) {
+                MusicSubTab.LIBRARY -> libraryListState.isScrollInProgress
+                MusicSubTab.OFFLINE -> offlineListState.isScrollInProgress
+                MusicSubTab.DIRECTORY -> false
+            }
+            RootTab.MINE -> when (selectedMineSubTab) {
+                MineSubTab.RECENT -> historyListState.isScrollInProgress
+                MineSubTab.FAVORITES -> favoritesListState.isScrollInProgress
+                MineSubTab.PLAYLISTS -> playlistsListState.isScrollInProgress
+            }
+            RootTab.VIDEO -> false
         }
         LaunchedEffect(activeListScrolling) {
             if (activeListScrolling) {
@@ -1241,26 +1358,60 @@ fun MainAppScreen(
             if (autoCachedIds.isNotEmpty()) offlineRefreshTrigger++
         }
 
-        LaunchedEffect(selectedTab, offlineRefreshTrigger, tokenManager.token) {
-            when (selectedTab) {
-                0 -> {
+        // 本地离线曲库始终按本地 SQLite 刷新（零网络开销），保持「离线 (N)」计数实时准确
+        LaunchedEffect(offlineRefreshTrigger, tokenManager.serverUrl, tokenManager.username) {
+            withContext(Dispatchers.IO) {
+                offlineSongs = OfflineDownloadManager.getAllDownloaded(
+                    context,
+                    tokenManager.serverUrl,
+                    tokenManager.username
+                )
+            }
+        }
+
+        // 严格按需懒加载：冷启动或切页时只加载当前激活页面所需数据，绝不在非视频页触发视频接口
+        LaunchedEffect(selectedRootTab, selectedMusicSubTab, selectedMineSubTab, tokenManager.token) {
+            when (selectedRootTab) {
+                RootTab.MUSIC -> {
+                    when (selectedMusicSubTab) {
+                        MusicSubTab.LIBRARY -> {
+                            if (tokenManager.token != null) {
+                                if (favoriteSongIds.isEmpty()) loadFavoriteIds()
+                                if (!hasLoadedAudioLibrary && !isLoading && libraryError == null) {
+                                    val v = ++queryVersion
+                                    executeQuery(1, searchQuery.ifEmpty { null }, append = false, v)
+                                }
+                            }
+                        }
+                        MusicSubTab.DIRECTORY -> {
+                            if (tokenManager.token != null && favoriteSongIds.isEmpty()) {
+                                loadFavoriteIds()
+                            }
+                        }
+                        MusicSubTab.OFFLINE -> Unit
+                    }
+                }
+                RootTab.VIDEO -> {
+                    videoViewModel.refreshLocalStores(resolveNextUp = true)
+                }
+                RootTab.MINE -> {
                     if (tokenManager.token != null) {
                         if (favoriteSongIds.isEmpty()) loadFavoriteIds()
-                        loadHistoryList()
+                        when (selectedMineSubTab) {
+                            MineSubTab.RECENT -> loadHistoryList(forceRefresh = false)
+                            MineSubTab.FAVORITES -> {
+                                val favCountChanged = favoritesState.hasLoadedOnce &&
+                                    favoriteSongIds.isNotEmpty() &&
+                                    favoritesState.total != favoriteSongIds.size
+                                loadFavoritesList(forceRefresh = favCountChanged)
+                            }
+                            MineSubTab.PLAYLISTS -> {
+                                if (playlists.isEmpty() && !isPlaylistsLoading && playlistsError == null) {
+                                    loadPlaylists()
+                                }
+                            }
+                        }
                     }
-                }
-                1 -> if (tokenManager.token != null) loadFavoritesList()
-                2 -> if (tokenManager.token != null) loadPlaylists()
-                3 -> {
-                    withContext(Dispatchers.IO) {
-                        offlineSongs = OfflineDownloadManager.getAllDownloaded(context, tokenManager.serverUrl, tokenManager.username)
-                    }
-                }
-                4 -> {
-                    if (tokenManager.token != null && favoriteSongIds.isEmpty()) loadFavoriteIds()
-                }
-                5 -> {
-                    videoViewModel.refreshLocalStores(resolveNextUp = true)
                 }
             }
         }
@@ -1270,509 +1421,476 @@ fun MainAppScreen(
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            // 六大核心业务栏切换 (支持水平滑动，防止小屏截断)
-            ScrollableTabRow(
-                selectedTabIndex = selectedTab,
-                containerColor = DarkBackground,
-                contentColor = GreenPrimary,
-                edgePadding = 12.dp,
-                divider = { HorizontalDivider(color = Color.DarkGray) }
-            ) {
-                Tab(
-                    selected = selectedTab == 0,
-                    onClick = {
-                        selectedTab = 0
-                        loadHistoryList()
-                    },
-                    text = {
-                        Text(
-                            text = "最近播放",
-                            fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Normal,
-                            color = if (selectedTab == 0) GreenPrimary else Color.Gray
+            when (selectedRootTab) {
+                RootTab.MUSIC -> {
+                    // 音乐二级分段胶囊：[ 曲库 | 目录 | 离线 ]
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SubTabPill(
+                            label = if (totalSongs > 0) "曲库 ($totalSongs)" else "曲库",
+                            selected = selectedMusicSubTab == MusicSubTab.LIBRARY,
+                            onClick = { selectMusicSubTab(MusicSubTab.LIBRARY) }
+                        )
+                        SubTabPill(
+                            label = "目录",
+                            selected = selectedMusicSubTab == MusicSubTab.DIRECTORY,
+                            onClick = { selectMusicSubTab(MusicSubTab.DIRECTORY) }
+                        )
+                        SubTabPill(
+                            label = if (offlineSongs.isNotEmpty()) "离线 (${offlineSongs.size})" else "离线",
+                            selected = selectedMusicSubTab == MusicSubTab.OFFLINE,
+                            onClick = {
+                                selectMusicSubTab(MusicSubTab.OFFLINE)
+                                offlineRefreshTrigger++
+                            }
                         )
                     }
-                )
-                Tab(
-                    selected = selectedTab == 1,
-                    onClick = {
-                        selectedTab = 1
-                        loadFavoritesList()
-                    },
-                    text = {
-                        Text(
-                            text = "我的收藏 (${favoriteSongIds.size})",
-                            fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Normal,
-                            color = if (selectedTab == 1) GreenPrimary else Color.Gray
-                        )
-                    }
-                )
-                Tab(
-                    selected = selectedTab == 2,
-                    onClick = {
-                        selectedTab = 2
-                        loadPlaylists()
-                    },
-                    text = {
-                        Text(
-                            text = "自建歌单 (${playlists.size})",
-                            fontWeight = if (selectedTab == 2) FontWeight.Bold else FontWeight.Normal,
-                            color = if (selectedTab == 2) GreenPrimary else Color.Gray
-                        )
-                    }
-                )
-                Tab(
-                    selected = selectedTab == 3,
-                    onClick = {
-                        selectedTab = 3
-                        offlineRefreshTrigger++
-                    },
-                    text = {
-                        Text(
-                            text = "离线音乐 (${offlineSongs.size})",
-                            fontWeight = if (selectedTab == 3) FontWeight.Bold else FontWeight.Normal,
-                            color = if (selectedTab == 3) GreenPrimary else Color.Gray
-                        )
-                    }
-                )
-                Tab(
-                    selected = selectedTab == 4,
-                    onClick = { selectedTab = 4 },
-                    text = {
-                        Text(
-                            text = "全部曲库 (${totalSongs})",
-                            fontWeight = if (selectedTab == 4) FontWeight.Bold else FontWeight.Normal,
-                            color = if (selectedTab == 4) GreenPrimary else Color.Gray
-                        )
-                    }
-                )
-                Tab(
-                    selected = selectedTab == 5,
-                    onClick = {
-                        selectedTab = 5
-                    },
-                    text = {
-                        Text(
-                            text = if (videoViewModel.totalVideos > 0) "MV视频 (${videoViewModel.totalVideos})" else "MV视频",
-                            fontWeight = if (selectedTab == 5) FontWeight.Bold else FontWeight.Normal,
-                            color = if (selectedTab == 5) GreenPrimary else Color.Gray
-                        )
-                    }
-                )
-            }
 
-            // 搜索框 (在离线音乐与全部曲库展示；MV视频 Tab 已独立拥有目录沉浸与搜索体验)
-            if (selectedTab == 3 || selectedTab == 4) {
-                val currentQueryText = if (selectedTab == 4) searchQuery else offlineSearchQuery
-                OutlinedTextField(
-                    value = currentQueryText,
-                    onValueChange = { newQuery ->
-                        when (selectedTab) {
-                            4 -> {
-                                searchQuery = newQuery
-                                isDebouncingSearch = true
+                    when (selectedMusicSubTab) {
+                        MusicSubTab.LIBRARY -> {
+                            // 曲库搜索框 + 音质/格式/流派筛选
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { newQuery ->
+                                    searchQuery = newQuery
+                                    isDebouncingSearch = true
+                                    activeFetchJob?.cancel()
+                                    val version = ++queryVersion
+                                    scope.launch {
+                                        delay(400)
+                                        if (isActive && version == queryVersion) {
+                                            executeQuery(1, newQuery, append = false, version)
+                                        }
+                                    }
+                                },
+                                placeholder = {
+                                    Text(
+                                        if (totalSongs > 0) "搜索全库 $totalSongs 首音乐、歌手、专辑、流派..."
+                                        else "搜索音乐、歌手、专辑、流派...",
+                                        fontSize = 13.sp
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
+                                trailingIcon = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (searchQuery.isNotEmpty()) {
+                                            IconButton(onClick = {
+                                                searchQuery = ""
+                                                isDebouncingSearch = true
+                                                activeFetchJob?.cancel()
+                                                val version = ++queryVersion
+                                                executeQuery(1, null, append = false, version)
+                                            }) {
+                                                Icon(Icons.Default.Close, contentDescription = "清空")
+                                            }
+                                        }
+                                        IconButton(onClick = { audioFilterExpanded = !audioFilterExpanded }) {
+                                            Box(contentAlignment = Alignment.TopEnd) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Tune,
+                                                    contentDescription = "展开筛选条件",
+                                                    tint = if (audioFilterExpanded || audioActiveFilterCount > 0) GreenPrimary else Color.LightGray
+                                                )
+                                                if (audioActiveFilterCount > 0) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(14.dp)
+                                                            .clip(CircleShape)
+                                                            .background(GreenPrimary),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Text(
+                                                            text = audioActiveFilterCount.toString(),
+                                                            color = Color.Black,
+                                                            fontSize = 9.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(24.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = GreenPrimary,
+                                    unfocusedBorderColor = Color.DarkGray,
+                                    focusedContainerColor = DarkSurface,
+                                    unfocusedContainerColor = DarkSurface
+                                ),
+                                singleLine = true
+                            )
+
+                            val triggerAudioFilterRefresh: () -> Unit = {
                                 activeFetchJob?.cancel()
                                 val version = ++queryVersion
-                                scope.launch {
-                                    delay(400)
-                                    if (isActive && version == queryVersion) {
-                                        executeQuery(1, newQuery, append = false, version)
-                                    }
+                                executeQuery(1, searchQuery, append = false, version)
+                            }
+                            if (audioFilterExpanded) {
+                                val audioQualities = remember { listOf("无损" to "lossless", "Hi-Res" to "hires") }
+                                val audioFormats = remember {
+                                    listOf("FLAC" to ".flac", "MP3" to ".mp3", "WAV" to ".wav", "M4A" to ".m4a", "OGG" to ".ogg", "OPUS" to ".opus")
                                 }
-                            }
-                            3 -> {
-                                offlineSearchQuery = newQuery
-                            }
-                        }
-                    },
-                    placeholder = {
-                        Text(
-                            if (selectedTab == 4) "搜索全库 $totalSongs 首音乐、歌手、专辑、流派..."
-                            else "搜索 ${offlineSongs.size} 首本地离线音乐..."
-                        )
-                    },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
-                    trailingIcon = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (currentQueryText.isNotEmpty()) {
-                                IconButton(onClick = {
-                                    if (selectedTab == 4) {
-                                        searchQuery = ""
-                                        isDebouncingSearch = true
-                                        activeFetchJob?.cancel()
-                                        val version = ++queryVersion
-                                        executeQuery(1, null, append = false, version)
-                                    } else {
-                                        offlineSearchQuery = ""
-                                    }
-                                }) {
-                                    Icon(Icons.Default.Close, contentDescription = "清空")
-                                }
-                            }
-                            if (selectedTab == 4) {
-                                IconButton(onClick = { audioFilterExpanded = !audioFilterExpanded }) {
-                                    Box(contentAlignment = Alignment.TopEnd) {
-                                        Icon(
-                                            imageVector = Icons.Default.Tune,
-                                            contentDescription = "展开筛选条件",
-                                            tint = if (audioFilterExpanded || audioActiveFilterCount > 0) GreenPrimary else Color.LightGray
-                                        )
-                                        if (audioActiveFilterCount > 0) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(14.dp)
-                                                    .clip(CircleShape)
-                                                    .background(GreenPrimary),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = audioActiveFilterCount.toString(),
-                                                    color = Color.Black,
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.Bold
+                                val audioGenres = remember { listOf("Pop", "Rock", "DJ", "Live", "纯音乐") }
+
+                                Surface(
+                                    color = DarkSurface,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, Color(0xFF2E2E2E)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp)
+                                        .padding(bottom = 8.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        LazyRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            item { Text("音质", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
+                                            item {
+                                                FilterChip(
+                                                    selected = audioSelectedQuality == null,
+                                                    onClick = {
+                                                        audioSelectedQuality = null
+                                                        triggerAudioFilterRefresh()
+                                                    },
+                                                    label = { Text("全部", fontSize = 11.sp) }
                                                 )
+                                            }
+                                            items(audioQualities) { (label, value) ->
+                                                FilterChip(
+                                                    selected = audioSelectedQuality == value,
+                                                    onClick = {
+                                                        audioSelectedQuality = if (audioSelectedQuality == value) null else value
+                                                        triggerAudioFilterRefresh()
+                                                    },
+                                                    label = { Text(label, fontSize = 11.sp) }
+                                                )
+                                            }
+                                            item { Text("格式", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp, end = 2.dp)) }
+                                            items(audioFormats) { (label, ext) ->
+                                                FilterChip(
+                                                    selected = audioSelectedFormat == ext,
+                                                    onClick = {
+                                                        audioSelectedFormat = if (audioSelectedFormat == ext) null else ext
+                                                        triggerAudioFilterRefresh()
+                                                    },
+                                                    label = { Text(label, fontSize = 11.sp) }
+                                                )
+                                            }
+                                        }
+                                        LazyRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            item { Text("流派", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
+                                            item {
+                                                FilterChip(
+                                                    selected = audioSelectedGenre == null,
+                                                    onClick = {
+                                                        audioSelectedGenre = null
+                                                        triggerAudioFilterRefresh()
+                                                    },
+                                                    label = { Text("全部", fontSize = 11.sp) }
+                                                )
+                                            }
+                                            items(audioGenres) { g ->
+                                                FilterChip(
+                                                    selected = audioSelectedGenre == g,
+                                                    onClick = {
+                                                        audioSelectedGenre = if (audioSelectedGenre == g) null else g
+                                                        triggerAudioFilterRefresh()
+                                                    },
+                                                    label = { Text(g, fontSize = 11.sp) }
+                                                )
+                                            }
+                                            if (audioActiveFilterCount > 0) {
+                                                item {
+                                                    FilterChip(
+                                                        selected = false,
+                                                        onClick = {
+                                                            audioSelectedQuality = null
+                                                            audioSelectedFormat = null
+                                                            audioSelectedGenre = null
+                                                            triggerAudioFilterRefresh()
+                                                        },
+                                                        label = { Text("重置", fontSize = 11.sp, color = GreenPrimary) }
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = GreenPrimary,
-                        unfocusedBorderColor = Color.DarkGray,
-                        focusedContainerColor = DarkSurface,
-                        unfocusedContainerColor = DarkSurface
-                    ),
-                    singleLine = true
-                )
-
-                // 音频库可收缩多条件筛选区（音质 / 格式 / 流派标签）
-                if (selectedTab == 4) {
-                    val triggerAudioFilterRefresh: () -> Unit = {
-                        activeFetchJob?.cancel()
-                        val version = ++queryVersion
-                        executeQuery(1, searchQuery, append = false, version)
-                    }
-                    if (audioFilterExpanded) {
-                        val audioQualities = remember { listOf("无损" to "lossless", "Hi-Res" to "hires") }
-                        val audioFormats = remember {
-                            listOf("FLAC" to ".flac", "MP3" to ".mp3", "WAV" to ".wav", "M4A" to ".m4a", "OGG" to ".ogg", "OPUS" to ".opus")
-                        }
-                        val audioGenres = remember { listOf("Pop", "Rock", "DJ", "Live", "纯音乐") }
-
-                        Surface(
-                            color = DarkSurface,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, Color(0xFF2E2E2E)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp)
-                                .padding(bottom = 8.dp)
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
+                            } else if (audioActiveFilterCount > 0) {
                                 LazyRow(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp)
+                                        .padding(bottom = 6.dp),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    item { Text("音质", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
-                                    item {
-                                        FilterChip(
-                                            selected = audioSelectedQuality == null,
-                                            onClick = {
-                                                audioSelectedQuality = null
-                                                triggerAudioFilterRefresh()
-                                            },
-                                            label = { Text("全部", fontSize = 11.sp) }
-                                        )
-                                    }
-                                    items(audioQualities) { (label, value) ->
-                                        FilterChip(
-                                            selected = audioSelectedQuality == value,
-                                            onClick = {
-                                                audioSelectedQuality = if (audioSelectedQuality == value) null else value
-                                                triggerAudioFilterRefresh()
-                                            },
-                                            label = { Text(label, fontSize = 11.sp) }
-                                        )
-                                    }
-                                    item { Text("格式", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(start = 4.dp, end = 2.dp)) }
-                                    items(audioFormats) { (label, ext) ->
-                                        FilterChip(
-                                            selected = audioSelectedFormat == ext,
-                                            onClick = {
-                                                audioSelectedFormat = if (audioSelectedFormat == ext) null else ext
-                                                triggerAudioFilterRefresh()
-                                            },
-                                            label = { Text(label, fontSize = 11.sp) }
-                                        )
-                                    }
-                                }
-                                LazyRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    item { Text("流派", color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(end = 2.dp)) }
-                                    item {
-                                        FilterChip(
-                                            selected = audioSelectedGenre == null,
-                                            onClick = {
-                                                audioSelectedGenre = null
-                                                triggerAudioFilterRefresh()
-                                            },
-                                            label = { Text("全部", fontSize = 11.sp) }
-                                        )
-                                    }
-                                    items(audioGenres) { g ->
-                                        FilterChip(
-                                            selected = audioSelectedGenre == g,
-                                            onClick = {
-                                                audioSelectedGenre = if (audioSelectedGenre == g) null else g
-                                                triggerAudioFilterRefresh()
-                                            },
-                                            label = { Text(g, fontSize = 11.sp) }
-                                        )
-                                    }
-                                    if (audioActiveFilterCount > 0) {
+                                    audioSelectedQuality?.let { q ->
+                                        val label = if (q == "hires") "Hi-Res" else "无损"
                                         item {
                                             FilterChip(
-                                                selected = false,
+                                                selected = true,
                                                 onClick = {
                                                     audioSelectedQuality = null
+                                                    triggerAudioFilterRefresh()
+                                                },
+                                                label = { Text("$label ×", fontSize = 11.sp) }
+                                            )
+                                        }
+                                    }
+                                    audioSelectedFormat?.let { f ->
+                                        item {
+                                            FilterChip(
+                                                selected = true,
+                                                onClick = {
                                                     audioSelectedFormat = null
+                                                    triggerAudioFilterRefresh()
+                                                },
+                                                label = { Text("${f.removePrefix(".").uppercase()} ×", fontSize = 11.sp) }
+                                            )
+                                        }
+                                    }
+                                    audioSelectedGenre?.let { g ->
+                                        item {
+                                            FilterChip(
+                                                selected = true,
+                                                onClick = {
                                                     audioSelectedGenre = null
                                                     triggerAudioFilterRefresh()
                                                 },
-                                                label = { Text("重置", fontSize = 11.sp, color = GreenPrimary) }
+                                                label = { Text("$g ×", fontSize = 11.sp) }
                                             )
                                         }
                                     }
                                 }
                             }
-                        }
-                    } else if (audioActiveFilterCount > 0) {
-                        LazyRow(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp)
-                                .padding(bottom = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            audioSelectedQuality?.let { q ->
-                                val label = if (q == "hires") "Hi-Res" else "无损"
-                                item {
-                                    FilterChip(
-                                        selected = true,
-                                        onClick = {
-                                            audioSelectedQuality = null
-                                            triggerAudioFilterRefresh()
-                                        },
-                                        label = { Text("$label ×", fontSize = 11.sp) }
+
+                            val listState = libraryListState
+                            val shouldLoadMore = remember {
+                                derivedStateOf {
+                                    val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                    lastVisibleIndex >= mediaList.size - 5 && !isLoading && !isDebouncingSearch && mediaList.size < totalSongs
+                                }
+                            }
+
+                            LaunchedEffect(shouldLoadMore.value) {
+                                if (shouldLoadMore.value && !isDebouncingSearch) {
+                                    val version = queryVersion
+                                    executeQuery(
+                                        page = currentPage + 1,
+                                        search = confirmedQuery,
+                                        append = true,
+                                        targetVersion = version,
+                                        criteriaOverride = confirmedAudioCriteria
                                     )
                                 }
                             }
-                            audioSelectedFormat?.let { f ->
-                                item {
-                                    FilterChip(
-                                        selected = true,
-                                        onClick = {
-                                            audioSelectedFormat = null
-                                            triggerAudioFilterRefresh()
-                                        },
-                                        label = { Text("${f.removePrefix(".").uppercase()} ×", fontSize = 11.sp) }
-                                    )
-                                }
-                            }
-                            audioSelectedGenre?.let { g ->
-                                item {
-                                    FilterChip(
-                                        selected = true,
-                                        onClick = {
-                                            audioSelectedGenre = null
-                                            triggerAudioFilterRefresh()
-                                        },
-                                        label = { Text("$g ×", fontSize = 11.sp) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
 
-            }
-
-            when (selectedTab) {
-                4 -> {
-                    // 全部曲库
-                    val listState = libraryListState
-                    val shouldLoadMore = remember {
-                        derivedStateOf {
-                            val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                            lastVisibleIndex >= mediaList.size - 5 && !isLoading && !isDebouncingSearch && mediaList.size < totalSongs
-                        }
-                    }
-
-                    LaunchedEffect(shouldLoadMore.value) {
-                        if (shouldLoadMore.value && !isDebouncingSearch) {
-                            val version = queryVersion
-                            executeQuery(
-                                page = currentPage + 1,
-                                search = confirmedQuery,
-                                append = true,
-                                targetVersion = version,
-                                criteriaOverride = confirmedAudioCriteria
-                            )
-                        }
-                    }
-
-                    if (isLoading && mediaList.isEmpty()) {
-                        LoadingStateView()
-                    } else if (libraryError != null && mediaList.isEmpty()) {
-                        ErrorRetryView(
-                            message = libraryError!!,
-                            onRetry = {
-                                val version = ++queryVersion
-                                executeQuery(1, searchQuery, append = false, version)
-                            }
-                        )
-                    } else if (mediaList.isEmpty()) {
-                        EmptyStateView(
-                            message = if (confirmedQuery.isNotEmpty() || audioActiveFilterCount > 0) {
-                                "未找到匹配的歌曲，请调整搜索词或筛选条件"
-                            } else {
-                                "暂无音乐曲目"
-                            }
-                        )
-                    } else {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            libraryError?.let { err ->
-                                InlineErrorBanner(
-                                    message = err,
+                            if (isLoading && mediaList.isEmpty()) {
+                                LoadingStateView()
+                            } else if (libraryError != null && mediaList.isEmpty()) {
+                                ErrorRetryView(
+                                    message = libraryError!!,
                                     onRetry = {
                                         val version = ++queryVersion
                                         executeQuery(1, searchQuery, append = false, version)
                                     }
                                 )
-                            }
-                            LazyColumn(
-                                state = listState,
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(bottom = 16.dp)
-                            ) {
-                            itemsIndexed(mediaList) { index, song ->
-                                val isCurrent = currentSongDto?.id == song.id
-                                val isFav = favoriteSongIds.contains(song.id)
-                                val isDownloaded = remember(song.id, offlineRefreshTrigger, tokenManager.token) {
-                                    OfflineDownloadManager.isDownloaded(context, tokenManager.serverUrl, tokenManager.username, song.id)
-                                }
-                                // 任务键算一次即可；downloadStates 是 StateFlow，进度变化能可靠触发重组
-                                val downloadTaskKey = remember(song.id, tokenManager.serverUrl, tokenManager.username) {
-                                    OfflineDownloadManager.taskKeyFor(tokenManager.serverUrl, tokenManager.username, song.id)
-                                }
-                                val downloadProgress = downloadStates[downloadTaskKey]
-
-                                ListItem(
-                                    headlineContent = {
-                                        Text(
-                                            text = song.title ?: "未知标题",
-                                            color = if (isCurrent) GreenPrimary else Color.White,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    supportingContent = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Text(
-                                                text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
-                                                color = Color.Gray,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            SongQualityBadge(song)
-                                        }
-                                    },
-                                    leadingContent = {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(CircleShape)
-                                                .background(if (isCurrent) GreenPrimary else DarkSurface),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isCurrent && isPlaying) Icons.Default.VolumeUp else Icons.Default.MusicNote,
-                                                contentDescription = null,
-                                                tint = if (isCurrent) Color.Black else Color.Gray,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    },
-                                    trailingContent = {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            IconButton(
-                                                onClick = { toggleFavorite(song.id) },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                                    contentDescription = if (isFav) "取消收藏" else "收藏",
-                                                    tint = if (isFav) Color(0xFFE91E63) else Color.Gray,
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
-                                            IconButton(
-                                                onClick = { songToAddToPlaylist = song },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.PlaylistAdd,
-                                                    contentDescription = "添加到歌单",
-                                                    tint = Color.Gray,
-                                                    modifier = Modifier.size(22.dp)
-                                                )
-                                            }
-                                            SongDownloadAction(
-                                                isDownloaded = isDownloaded,
-                                                progress = downloadProgress,
-                                                onStartDownload = { startDownload(song) }
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .clickable { onPlaySongFromList(mediaList, index) }
-                                        .padding(horizontal = 8.dp)
+                            } else if (mediaList.isEmpty()) {
+                                EmptyStateView(
+                                    message = if (confirmedQuery.isNotEmpty() || audioActiveFilterCount > 0) {
+                                        "未找到匹配的歌曲，请调整搜索词或筛选条件"
+                                    } else {
+                                        "暂无音乐曲目"
+                                    }
                                 )
-                            }
-
-                            if (isLoading) {
-                                item {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(16.dp),
-                                        contentAlignment = Alignment.Center
+                            } else {
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    libraryError?.let { err ->
+                                        InlineErrorBanner(
+                                            message = err,
+                                            onRetry = {
+                                                val version = ++queryVersion
+                                                executeQuery(1, searchQuery, append = false, version)
+                                            }
+                                        )
+                                    }
+                                    LazyColumn(
+                                        state = listState,
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentPadding = PaddingValues(bottom = 16.dp)
                                     ) {
-                                        CircularProgressIndicator(color = GreenPrimary, modifier = Modifier.size(28.dp))
+                                        itemsIndexed(
+                                            items = mediaList,
+                                            key = { idx, song -> "lib_${song.id}_$idx" },
+                                            contentType = { _, _ -> "audio_library_item" }
+                                        ) { index, song ->
+                                            val isCurrent = currentSongDto?.id == song.id
+                                            val isFav = favoriteSongIds.contains(song.id)
+                                            val isDownloaded = remember(song.id, offlineRefreshTrigger, tokenManager.token) {
+                                                OfflineDownloadManager.isDownloaded(context, tokenManager.serverUrl, tokenManager.username, song.id)
+                                            }
+                                            val downloadTaskKey = remember(song.id, tokenManager.serverUrl, tokenManager.username) {
+                                                OfflineDownloadManager.taskKeyFor(tokenManager.serverUrl, tokenManager.username, song.id)
+                                            }
+                                            val downloadProgress = downloadStates[downloadTaskKey]
+                                            val coverUrl = updatedCoverUrls[song.id]
+                                                ?: WebMusicNetwork.buildCoverUrl(tokenManager.activeServerUrl, song.coverArt)
+
+                                            ListItem(
+                                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                                                headlineContent = {
+                                                    Text(
+                                                        text = song.title ?: "未知标题",
+                                                        color = if (isCurrent) GreenPrimary else Color.White,
+                                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                },
+                                                supportingContent = {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
+                                                            color = Color.Gray,
+                                                            fontSize = 12.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f, fill = false)
+                                                        )
+                                                        CompactMediaBadges(song = song, isDownloaded = isDownloaded)
+                                                    }
+                                                },
+                                                leadingContent = {
+                                                    MediaCover(
+                                                        coverUrl = coverUrl,
+                                                        isCurrent = isCurrent,
+                                                        isPlaying = isPlaying,
+                                                        size = 46.dp,
+                                                        cornerRadius = 8.dp
+                                                    )
+                                                },
+                                                trailingContent = {
+                                                    AudioRowTrailingActions(
+                                                        isFavorite = isFav,
+                                                        showFavorite = true,
+                                                        downloadProgress = downloadProgress,
+                                                        onToggleFavorite = { toggleFavorite(song.id) },
+                                                        onCancelDownload = {
+                                                            OfflineDownloadManager.cancelDownload(
+                                                                tokenManager.serverUrl,
+                                                                tokenManager.username,
+                                                                song.id
+                                                            )
+                                                        },
+                                                        onMoreClick = { actionSheetSong = song }
+                                                    )
+                                                },
+                                                modifier = Modifier
+                                                    .clickable { onPlaySongFromList(mediaList, index) }
+                                                    .padding(horizontal = 4.dp)
+                                            )
+                                        }
+
+                                        if (isLoading) {
+                                            item(key = "lib_loading_more") {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(16.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    CircularProgressIndicator(color = GreenPrimary, modifier = Modifier.size(28.dp))
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
+
+                        MusicSubTab.DIRECTORY -> {
+                            MusicDirectoryScreen(
+                                viewModel = musicDirectoryViewModel,
+                                tokenManager = tokenManager,
+                                favoriteSongIds = favoriteSongIds,
+                                currentSongId = currentSongDto?.id,
+                                isPlaying = isPlaying,
+                                offlineRefreshTrigger = offlineRefreshTrigger,
+                                downloadStates = downloadStates,
+                                updatedCoverUrls = updatedCoverUrls,
+                                onPlaySongFromList = { songs, idx ->
+                                    songs.forEach { knownSongDetails[it.id] = it }
+                                    onPlaySongFromList(songs, idx)
+                                },
+                                onToggleFavorite = { toggleFavorite(it) },
+                                onCancelDownload = { song ->
+                                    OfflineDownloadManager.cancelDownload(
+                                        tokenManager.serverUrl,
+                                        tokenManager.username,
+                                        song.id
+                                    )
+                                },
+                                onOpenSongMore = { actionSheetSong = it }
+                            )
+                        }
+
+                        MusicSubTab.OFFLINE -> {
+                            OfflineMusicScreen(
+                                offlineSongs = offlineSongs,
+                                offlineSearchQuery = offlineSearchQuery,
+                                onOfflineSearchQueryChange = { offlineSearchQuery = it },
+                                activeServerUrl = tokenManager.activeServerUrl,
+                                currentSongId = currentSongDto?.id,
+                                isPlaying = isPlaying,
+                                activeDownloadCount = downloadStates.size,
+                                isImporting = isImporting,
+                                importProgress = importProgress,
+                                listState = offlineListState,
+                                onShowImportMenu = { showImportMenu = true },
+                                onCancelImport = { importJob?.cancel() },
+                                onCancelAllDownloads = { OfflineDownloadManager.cancelAllDownloads() },
+                                onPlayAudioList = { songs, idx ->
+                                    songs.forEach { knownSongDetails[it.id] = it }
+                                    onPlaySongFromList(songs, idx)
+                                },
+                                onPlayOfflineVideo = { dl, allDtos ->
+                                    if (isPlaying) onPlayPauseClick()
+                                    val dto = dl.toMediaFileDto()
+                                    openVideo(
+                                        song = dto,
+                                        candidates = allDtos,
+                                        explicitLocalPath = dl.localFilePath,
+                                        playbackContext = VideoPlaybackContext.forOffline(dto)
+                                    )
+                                },
+                                onOpenOfflineMore = { actionSheetOfflineSong = it }
+                            )
+                        }
                     }
                 }
-                5 -> {
+
+                RootTab.VIDEO -> {
                     VideoTabContainer(
                         viewModel = videoViewModel,
                         tokenManager = tokenManager,
@@ -1803,709 +1921,176 @@ fun MainAppScreen(
                         onEditTags = { videoToEditTags = it }
                     )
                 }
-                1 -> {
-                    val favSongDtos = favoriteList.mapNotNull { it.mediaFile?.toMediaFileDto() }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "共 ${favSongDtos.size} 首收藏歌曲",
-                            color = Color.LightGray,
-                            fontSize = 14.sp
-                        )
-                        Button(
-                            onClick = {
-                                val playable = favSongDtos.filter { !it.isVideo() }
-                                if (playable.isNotEmpty()) {
-                                    onPlaySongFromList(playable, 0)
-                                }
-                            },
-                            enabled = favSongDtos.any { !it.isVideo() },
-                            colors = ButtonDefaults.buttonColors(containerColor = GreenPrimary),
-                            shape = RoundedCornerShape(20.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.PlayArrow,
-                                contentDescription = null,
-                                tint = Color.Black,
-                                modifier = Modifier.size(18.dp)
+                RootTab.MINE -> {
+                    MineScreen(
+                        selectedSubTab = selectedMineSubTab,
+                        onSelectSubTab = { selectMineSubTab(it) },
+                        tokenManager = tokenManager,
+                        favoriteSongIds = favoriteSongIds,
+                        favoritesState = favoritesState,
+                        historyState = historyState,
+                        playlists = playlists,
+                        isPlaylistsLoading = isPlaylistsLoading,
+                        playlistsError = playlistsError,
+                        activePlaylistId = activePlaylistId,
+                        currentSongId = currentSongDto?.id,
+                        isPlaying = isPlaying,
+                        offlineRefreshTrigger = offlineRefreshTrigger,
+                        downloadStates = downloadStates,
+                        updatedCoverUrls = updatedCoverUrls,
+                        historyListState = historyListState,
+                        favoritesListState = favoritesListState,
+                        playlistsListState = playlistsListState,
+                        onRefreshFavorites = { loadFavoritesList(forceRefresh = true) },
+                        onLoadMoreFavorites = { favoritesCoordinator.loadNextPage() },
+                        onRefreshHistory = { loadHistoryList(forceRefresh = true) },
+                        onLoadMoreHistory = { historyCoordinator.loadNextPage() },
+                        onRefreshPlaylists = { loadPlaylists() },
+                        onOpenPlaylist = { activePlaylistId = it },
+                        onClosePlaylist = { activePlaylistId = null },
+                        onCreatePlaylistClick = { showCreatePlaylistDialog = true },
+                        onDeletePlaylistRequest = { playlistPendingDelete = it },
+                        onPlayAudioFromList = { songs, idx ->
+                            songs.forEach { knownSongDetails[it.id] = it }
+                            onPlaySongFromList(songs, idx)
+                        },
+                        onPlayVideo = { mv, all, ctx ->
+                            if (isPlaying) onPlayPauseClick()
+                            openVideo(
+                                song = mv,
+                                candidates = all,
+                                playbackContext = ctx ?: VideoPlaybackContext.forMediaItem(mv)
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("播放全部", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        }
-                    }
-
-                    if (isFavoritesLoading && favoriteList.isEmpty()) {
-                        LoadingStateView()
-                    } else if (favoritesError != null && favSongDtos.isEmpty()) {
-                        ErrorRetryView(
-                            message = favoritesError!!,
-                            onRetry = { loadFavoritesList() }
-                        )
-                    } else if (favSongDtos.isEmpty()) {
-                        EmptyStateView(message = "暂无收藏歌曲\n在曲库或播放器中点击心形即可收藏")
-                    } else {
-                        favoritesError?.let { err ->
-                            InlineErrorBanner(message = err, onRetry = { loadFavoritesList() })
-                        }
-                        LazyColumn(
-                            state = favoritesListState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 16.dp)
-                        ) {
-                            itemsIndexed(favSongDtos) { index, song ->
-                                val isCurrent = currentSongDto?.id == song.id
-                                val isDownloaded = remember(song.id, offlineRefreshTrigger, tokenManager.token) {
-                                    OfflineDownloadManager.isDownloaded(context, tokenManager.serverUrl, tokenManager.username, song.id)
-                                }
-                                // 任务键算一次即可；downloadStates 是 StateFlow，进度变化能可靠触发重组
-                                val downloadTaskKey = remember(song.id, tokenManager.serverUrl, tokenManager.username) {
-                                    OfflineDownloadManager.taskKeyFor(tokenManager.serverUrl, tokenManager.username, song.id)
-                                }
-                                val downloadProgress = downloadStates[downloadTaskKey]
-
-                                ListItem(
-                                    headlineContent = {
-                                        Text(
-                                            text = song.title ?: "未知标题",
-                                            color = if (isCurrent) GreenPrimary else Color.White,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    supportingContent = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Text(
-                                                text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
-                                                color = Color.Gray,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            SongQualityBadge(song)
-                                        }
-                                    },
-                                    leadingContent = {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(CircleShape)
-                                                .background(if (isCurrent) GreenPrimary else DarkSurface),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = if (song.isVideo()) Icons.Default.PlayCircleOutline else if (isCurrent && isPlaying) Icons.Default.VolumeUp else Icons.Default.MusicNote,
-                                                contentDescription = null,
-                                                tint = if (isCurrent) Color.Black else if (song.isVideo()) GreenPrimary else Color.Gray,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    },
-                                    trailingContent = {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            IconButton(
-                                                onClick = {
-                                                    toggleFavorite(song.id)
-                                                    favoriteList.removeAll { it.mediaFileId == song.id }
-                                                },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Favorite,
-                                                    contentDescription = "取消收藏",
-                                                    tint = Color(0xFFE91E63),
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
-                                            IconButton(
-                                                onClick = { songToAddToPlaylist = song },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.PlaylistAdd,
-                                                    contentDescription = "添加到歌单",
-                                                    tint = Color.Gray,
-                                                    modifier = Modifier.size(22.dp)
-                                                )
-                                            }
-                                            SongDownloadAction(
-                                                isDownloaded = isDownloaded,
-                                                progress = downloadProgress,
-                                                onStartDownload = { startDownload(song) }
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .clickable {
-                                            if (song.isVideo()) {
-                                                if (isPlaying) {
-                                                    onPlayPauseClick()
-                                                }
-                                                openVideo(song, favSongDtos)
-                                            } else {
-                                                val audioList = favSongDtos.filter { !it.isVideo() }
-                                                val audioIndex = audioList.indexOfFirst { it.id == song.id }
-                                                if (audioIndex >= 0) {
-                                                    onPlaySongFromList(audioList, audioIndex)
-                                                }
-                                            }
-                                        }
-                                        .padding(horizontal = 8.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-                2 -> {
-                    // 自建歌单
-                    if (activePlaylistId != null) {
-                        PlaylistDetailView(
-                            playlistId = activePlaylistId!!,
-                            tokenManager = tokenManager,
-                            favoriteSongIds = favoriteSongIds,
-                            currentSongId = currentSongDto?.id,
-                            isPlaying = isPlaying,
-                            offlineRefreshTrigger = offlineRefreshTrigger,
-                            onBack = {
-                                activePlaylistId = null
-                                loadPlaylists()
-                            },
-                            onPlaySongFromList = { songs, index ->
-                                val song = songs.getOrNull(index)
-                                if (song != null && song.isVideo()) {
-                                    if (isPlaying) {
-                                        onPlayPauseClick()
-                                    }
-                                    openVideo(song, songs, playbackContext = VideoPlaybackContext.forPlaylist())
-                                } else {
-                                    val audioList = songs.filter { !it.isVideo() }
-                                    audioList.forEach { knownSongDetails[it.id] = it }
-                                    val audioIndex = audioList.indexOfFirst { it.id == song?.id }
-                                    if (audioIndex >= 0) {
-                                        onPlaySongFromList(audioList, audioIndex)
-                                    }
-                                }
-                            },
-                            onToggleFavorite = { toggleFavorite(it) },
-                            onStartDownload = { startDownload(it) }
-                        )
-                    } else {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "我的歌单 (${playlists.size})",
-                                color = Color.LightGray,
-                                fontSize = 14.sp
+                        },
+                        onToggleFavorite = { toggleFavorite(it) },
+                        onRemoveFavoriteItem = { toggleFavorite(it) },
+                        onStartDownload = { startDownload(it) },
+                        onCancelDownload = { song ->
+                            OfflineDownloadManager.cancelDownload(
+                                tokenManager.serverUrl,
+                                tokenManager.username,
+                                song.id
                             )
-                            Button(
-                                onClick = { showCreatePlaylistDialog = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = GreenPrimary),
-                                shape = RoundedCornerShape(20.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = null,
-                                    tint = Color.Black,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("新建歌单", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                            }
-                        }
-
-                        if (isPlaylistsLoading && playlists.isEmpty()) {
-                            LoadingStateView()
-                        } else if (playlistsError != null && playlists.isEmpty()) {
-                            ErrorRetryView(
-                                message = playlistsError!!,
-                                onRetry = { loadPlaylists() }
-                            )
-                        } else if (playlists.isEmpty()) {
-                            EmptyStateView(message = "暂无自建歌单\n点击右上角新建歌单")
-                        } else {
-                            playlistsError?.let { err ->
-                                InlineErrorBanner(message = err, onRetry = { loadPlaylists() })
-                            }
-                            LazyColumn(
-                                state = playlistsListState,
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(bottom = 16.dp)
-                            ) {
-                                itemsIndexed(playlists, key = { _, p -> p.id }) { _, playlist ->
-                                    ListItem(
-                                        headlineContent = {
-                                            Text(
-                                                text = playlist.name,
-                                                color = Color.White,
-                                                fontWeight = FontWeight.SemiBold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        },
-                                        supportingContent = {
-                                            Text(
-                                                text = "${playlist.count} 首歌曲",
-                                                color = Color.Gray,
-                                                fontSize = 13.sp
-                                            )
-                                        },
-                                        leadingContent = {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(44.dp)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(DarkSurface),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.QueueMusic,
-                                                    contentDescription = null,
-                                                    tint = GreenPrimary,
-                                                    modifier = Modifier.size(24.dp)
-                                                )
-                                            }
-                                        },
-                                        trailingContent = {
-                                            IconButton(
-                                                onClick = { playlistPendingDelete = playlist },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.DeleteOutline,
-                                                    contentDescription = "删除歌单",
-                                                    tint = Color(0xFFFF5252),
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .clickable { activePlaylistId = playlist.id }
-                                            .padding(horizontal = 8.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                0 -> {
-                    val historySongDtos = historyList.mapNotNull { it.mediaFile?.toMediaFileDto() }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "最近播放 (${historySongDtos.size})",
-                            color = Color.LightGray,
-                            fontSize = 14.sp
-                        )
-                        Button(
-                            onClick = {
-                                val playable = historySongDtos.filter { !it.isVideo() }
-                                if (playable.isNotEmpty()) {
-                                    onPlaySongFromList(playable, 0)
-                                }
-                            },
-                            enabled = historySongDtos.any { !it.isVideo() },
-                            colors = ButtonDefaults.buttonColors(containerColor = GreenPrimary),
-                            shape = RoundedCornerShape(20.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.PlayArrow,
-                                contentDescription = null,
-                                tint = Color.Black,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("播放全部", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                        }
-                    }
-
-                    if (isHistoryLoading && historyList.isEmpty()) {
-                        LoadingStateView()
-                    } else if (historyError != null && historySongDtos.isEmpty()) {
-                        ErrorRetryView(
-                            message = historyError!!,
-                            onRetry = { loadHistoryList() }
-                        )
-                    } else if (historySongDtos.isEmpty()) {
-                        EmptyStateView(message = "暂无播放历史\n播放音乐满 3 秒将自动记录")
-                    } else {
-                        historyError?.let { err ->
-                            InlineErrorBanner(message = err, onRetry = { loadHistoryList() })
-                        }
-                        LazyColumn(
-                            state = historyListState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 16.dp)
-                        ) {
-                            itemsIndexed(historySongDtos) { index, song ->
-                                val isCurrent = currentSongDto?.id == song.id
-                                val isFav = favoriteSongIds.contains(song.id)
-                                val isDownloaded = remember(song.id, offlineRefreshTrigger, tokenManager.token) {
-                                    OfflineDownloadManager.isDownloaded(context, tokenManager.serverUrl, tokenManager.username, song.id)
-                                }
-                                // 任务键算一次即可；downloadStates 是 StateFlow，进度变化能可靠触发重组
-                                val downloadTaskKey = remember(song.id, tokenManager.serverUrl, tokenManager.username) {
-                                    OfflineDownloadManager.taskKeyFor(tokenManager.serverUrl, tokenManager.username, song.id)
-                                }
-                                val downloadProgress = downloadStates[downloadTaskKey]
-
-                                ListItem(
-                                    headlineContent = {
-                                        Text(
-                                            text = song.title ?: "未知标题",
-                                            color = if (isCurrent) GreenPrimary else Color.White,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    supportingContent = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Text(
-                                                text = "${song.artist ?: "未知艺术家"} • ${song.album ?: "未知专辑"}",
-                                                color = Color.Gray,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            SongQualityBadge(song)
-                                        }
-                                    },
-                                    leadingContent = {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(CircleShape)
-                                                .background(if (isCurrent) GreenPrimary else DarkSurface),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = if (song.isVideo()) Icons.Default.PlayCircleOutline else if (isCurrent && isPlaying) Icons.Default.VolumeUp else Icons.Default.MusicNote,
-                                                contentDescription = null,
-                                                tint = if (isCurrent) Color.Black else if (song.isVideo()) GreenPrimary else Color.Gray,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    },
-                                    trailingContent = {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            IconButton(
-                                                onClick = { toggleFavorite(song.id) },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                                                    contentDescription = if (isFav) "取消收藏" else "收藏",
-                                                    tint = if (isFav) Color(0xFFE91E63) else Color.Gray,
-                                                    modifier = Modifier.size(20.dp)
-                                                )
-                                            }
-                                            IconButton(
-                                                onClick = { songToAddToPlaylist = song },
-                                                modifier = Modifier.size(36.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.PlaylistAdd,
-                                                    contentDescription = "添加到歌单",
-                                                    tint = Color.Gray,
-                                                    modifier = Modifier.size(22.dp)
-                                                )
-                                            }
-                                            SongDownloadAction(
-                                                isDownloaded = isDownloaded,
-                                                progress = downloadProgress,
-                                                onStartDownload = { startDownload(song) }
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .clickable {
-                                            if (song.isVideo()) {
-                                                if (isPlaying) {
-                                                    onPlayPauseClick()
-                                                }
-                                                openVideo(song, historySongDtos)
-                                            } else {
-                                                val audioList = historySongDtos.filter { !it.isVideo() }
-                                                val audioIndex = audioList.indexOfFirst { it.id == song.id }
-                                                if (audioIndex >= 0) {
-                                                    onPlaySongFromList(audioList, audioIndex)
-                                                }
-                                            }
-                                        }
-                                        .padding(horizontal = 8.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-                3 -> {
-                    // 离线音乐列表展示
-                    val filteredOffline = remember(offlineSongs, offlineSearchQuery) {
-                        if (offlineSearchQuery.isEmpty()) offlineSongs
-                        else offlineSongs.filter {
-                            it.title.contains(offlineSearchQuery, ignoreCase = true) ||
-                            it.artist.contains(offlineSearchQuery, ignoreCase = true) ||
-                            it.album.contains(offlineSearchQuery, ignoreCase = true)
-                        }
-                    }
-
-                    // 离线库操作栏：标题数量 + 导入本机音乐按钮
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "离线音乐库 (${filteredOffline.size})",
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        OutlinedButton(
-                            onClick = { showImportMenu = true },
-                            enabled = !isImporting,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = GreenPrimary
-                            ),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, GreenPrimary.copy(alpha = 0.6f)),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("导入本机音乐", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-
-                    // 导入进度卡片
-                    if (isImporting) {
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 4.dp),
-                            colors = CardDefaults.cardColors(containerColor = DarkSurface),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "正在导入本机媒体...",
-                                        color = GreenPrimary,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    TextButton(
-                                        onClick = {
-                                            importJob?.cancel()
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                    ) {
-                                        Text("取消", color = Color(0xFFFF5252), fontSize = 12.sp)
-                                    }
-                                }
-                                val total = importProgress?.totalFound ?: 0
-                                val processed = importProgress?.processed ?: 0
-                                if (total > 0) {
-                                    LinearProgressIndicator(
-                                        progress = { processed.toFloat() / total.toFloat() },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 6.dp),
-                                        color = GreenPrimary,
-                                        trackColor = Color.DarkGray
-                                    )
-                                } else {
-                                    LinearProgressIndicator(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 6.dp),
-                                        color = GreenPrimary,
-                                        trackColor = Color.DarkGray
-                                    )
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = importProgress?.currentTitle ?: "正在扫描文件...",
-                                        color = Color.LightGray,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    if (total > 0) {
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Text(
-                                            text = "$processed / $total",
-                                            color = Color.Gray,
-                                            fontSize = 11.sp
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (filteredOffline.isEmpty()) {
-                        EmptyStateView(
-                            message = if (offlineSearchQuery.isNotEmpty()) "未找到匹配的离线歌曲" else "暂无离线音乐\n可点击上方「导入本机音乐」或在全库中下载"
-                        )
-                    } else {
-                        val offlineDtoList = remember(filteredOffline) {
-                            filteredOffline.map { it.toMediaFileDto() }
-                        }
-                        LazyColumn(
-                            state = offlineListState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(bottom = 16.dp)
-                        ) {
-                            itemsIndexed(
-                                items = filteredOffline,
-                                key = { _, song -> "${song.serverHash}_${song.userHash}_${song.id}" }
-                            ) { index, song ->
-                                val isCurrent = currentSongDto?.id == song.id
-                                val sizeMb = song.sizeBytes / (1024f * 1024f)
-                                val isImported = song.source == DownloadedSong.SOURCE_IMPORT
-
-                                ListItem(
-                                    headlineContent = {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = song.title,
-                                                color = if (isCurrent) GreenPrimary else Color.White,
-                                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            if (isImported) {
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Surface(
-                                                    color = GreenPrimary.copy(alpha = 0.15f),
-                                                    shape = RoundedCornerShape(4.dp),
-                                                    border = androidx.compose.foundation.BorderStroke(0.5.dp, GreenPrimary.copy(alpha = 0.5f))
-                                                ) {
-                                                    Text(
-                                                        text = "本机",
-                                                        color = GreenPrimary,
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    },
-                                    supportingContent = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Text(
-                                                text = "${song.artist} • ${song.album} • ${"%.1f".format(sizeMb)} MB",
-                                                color = Color.Gray,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            SongQualityBadge(song.toMediaFileDto())
-                                        }
-                                    },
-                                    leadingContent = {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(CircleShape)
-                                                .background(if (isCurrent) GreenPrimary else DarkSurface),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = if (song.isVideo()) Icons.Default.PlayCircleOutline else if (isCurrent && isPlaying) Icons.Default.VolumeUp else Icons.Default.MusicNote,
-                                                contentDescription = null,
-                                                tint = if (isCurrent) Color.Black else if (song.isVideo()) GreenPrimary else Color.Gray,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    },
-                                    trailingContent = {
-                                        IconButton(onClick = {
-                                            songPendingDelete = song
-                                        }) {
-                                            Icon(
-                                                imageVector = Icons.Default.DeleteOutline,
-                                                contentDescription = if (isImported) "移除本机音乐" else "删除离线文件",
-                                                tint = Color(0xFFFF5252),
-                                                modifier = Modifier.size(22.dp)
-                                            )
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .clickable {
-                                            if (song.isVideo()) {
-                                                if (isPlaying) {
-                                                    onPlayPauseClick()
-                                                }
-                                                val dto = song.toMediaFileDto()
-                                                openVideo(
-                                                    dto,
-                                                    offlineDtoList,
-                                                    explicitLocalPath = song.localFilePath,
-                                                    playbackContext = VideoPlaybackContext.forOffline(dto)
-                                                )
-                                            } else {
-                                                val audioList = offlineDtoList.filter { !it.isVideo() }
-                                                val audioIndex = audioList.indexOfFirst { it.id == song.id }
-                                                if (audioIndex >= 0) {
-                                                    onPlaySongFromList(audioList, audioIndex)
-                                                }
-                                            }
-                                        }
-                                        .padding(horizontal = 8.dp)
-                                )
-                            }
-                        }
-                    }
+                        },
+                        onOpenSongMore = { actionSheetSong = it }
+                    )
                 }
             }
         }
+    }
+
+    // 统一音频「更多 ⋮」操作面板（曲库 / 音频目录 / 收藏 / 历史 / 歌单）
+    actionSheetSong?.let { target ->
+        val isFav = favoriteSongIds.contains(target.id)
+        val downloaded = remember(target.id, offlineRefreshTrigger, tokenManager.token) {
+            OfflineDownloadManager.getDownloadedSong(
+                context,
+                tokenManager.serverUrl,
+                tokenManager.username,
+                target.id
+            )
+        }
+        val taskKey = remember(target.id, tokenManager.serverUrl, tokenManager.username) {
+            OfflineDownloadManager.taskKeyFor(tokenManager.serverUrl, tokenManager.username, target.id)
+        }
+        val dlProgress = downloadStates[taskKey]
+        val coverUrl = updatedCoverUrls[target.id]
+            ?: WebMusicNetwork.buildCoverUrl(tokenManager.activeServerUrl, target.coverArt)
+        val hasDirHint = !target.isVideo() &&
+            (!target.parentPath.isNullOrBlank() || !target.filePath.isNullOrBlank())
+
+        MediaActionSheet(
+            song = target,
+            coverUrl = coverUrl,
+            isFavorite = isFav,
+            isDownloaded = downloaded != null,
+            isImported = downloaded?.source == DownloadedSong.SOURCE_IMPORT,
+            downloadProgress = dlProgress,
+            onDismiss = { actionSheetSong = null },
+            onPlayNext = if (!target.isVideo()) {
+                {
+                    knownSongDetails[target.id] = target
+                    onPlayNextSong(target)
+                }
+            } else null,
+            onToggleFavorite = { toggleFavorite(target.id) },
+            onAddToPlaylist = { songToAddToPlaylist = target },
+            onStartDownload = { startDownload(target) },
+            onCancelDownload = {
+                OfflineDownloadManager.cancelDownload(
+                    tokenManager.serverUrl,
+                    tokenManager.username,
+                    target.id
+                )
+            },
+            onDeleteOffline = if (downloaded != null) {
+                { songPendingDelete = downloaded }
+            } else null,
+            onOpenDirectory = if (hasDirHint) {
+                {
+                    selectRootTab(RootTab.MUSIC)
+                    selectMusicSubTab(MusicSubTab.DIRECTORY)
+                    musicDirectoryViewModel.openSongParentDirectory(target)
+                }
+            } else null,
+            onShowDetails = {
+                songForDetails = target
+                songForDetailsIsImported = downloaded?.source == DownloadedSong.SOURCE_IMPORT
+            }
+        )
+    }
+
+    // 离线曲目「更多 ⋮」操作面板
+    actionSheetOfflineSong?.let { dl ->
+        val dto = remember(dl) { dl.toMediaFileDto() }
+        val isImported = dl.source == DownloadedSong.SOURCE_IMPORT
+        val coverUrl = WebMusicNetwork.buildCoverUrl(tokenManager.activeServerUrl, dto.coverArt)
+
+        MediaActionSheet(
+            song = dto,
+            coverUrl = coverUrl,
+            isFavorite = favoriteSongIds.contains(dl.id),
+            isDownloaded = true,
+            isImported = isImported,
+            downloadProgress = null,
+            onDismiss = { actionSheetOfflineSong = null },
+            onPlayNext = if (!dl.isVideo()) {
+                {
+                    knownSongDetails[dto.id] = dto
+                    onPlayNextSong(dto)
+                }
+            } else null,
+            onToggleFavorite = if (!isImported && tokenManager.token != null && dl.id > 0) {
+                { toggleFavorite(dl.id) }
+            } else null,
+            onAddToPlaylist = if (!isImported && tokenManager.token != null && dl.id > 0) {
+                { songToAddToPlaylist = dto }
+            } else null,
+            onDeleteOffline = { songPendingDelete = dl },
+            onShowDetails = {
+                songForDetails = dto
+                songForDetailsIsImported = isImported
+            }
+        )
+    }
+
+    // 曲目与音质详情弹窗
+    songForDetails?.let { detailSong ->
+        val isDl = remember(detailSong.id, offlineRefreshTrigger, tokenManager.token) {
+            OfflineDownloadManager.isDownloaded(
+                context,
+                tokenManager.serverUrl,
+                tokenManager.username,
+                detailSong.id
+            )
+        }
+        SongDetailsDialog(
+            song = detailSong,
+            isDownloaded = isDl,
+            isImported = songForDetailsIsImported,
+            onDismiss = { songForDetails = null }
+        )
     }
 
     // 本机导入方式选择弹窗
@@ -2836,19 +2421,34 @@ fun MainAppScreen(
         mediaList.clear()
         currentPage = 1
         totalSongs = 0
+        hasLoadedAudioLibrary = false
         searchQuery = ""
         offlineSearchQuery = ""
         confirmedQuery = ""
         isDebouncingSearch = false
         libraryError = null
-        favoritesError = null
+        favoritesCoordinator.reset()
+        historyCoordinator.reset()
+        playlists.clear()
         playlistsError = null
-        historyError = null
+        activePlaylistId = null
         offlineRefreshTrigger++
         loadFavoriteIds()
-        val v = ++queryVersion
-        executeQuery(1, null, append = false, v)
-        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedTab == 5))
+        if (selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.LIBRARY) {
+            val v = ++queryVersion
+            executeQuery(1, null, append = false, v)
+        } else if (selectedRootTab == RootTab.MINE) {
+            when (selectedMineSubTab) {
+                MineSubTab.RECENT -> loadHistoryList(forceRefresh = true)
+                MineSubTab.FAVORITES -> loadFavoritesList(forceRefresh = true)
+                MineSubTab.PLAYLISTS -> loadPlaylists()
+            }
+        }
+        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedRootTab == RootTab.VIDEO))
+        musicDirectoryViewModel.bind(
+            tokenManager,
+            directoryTabActive = (selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.DIRECTORY)
+        )
     }
 
     // 观察 Activity lifecycleScope 完成的 Pocket ID 回调结果（不会因重组取消兑换）
@@ -2896,6 +2496,7 @@ fun MainAppScreen(
                 mediaList.clear()
                 currentPage = 1
                 totalSongs = 0
+                hasLoadedAudioLibrary = false
                 searchQuery = ""
                 offlineSearchQuery = ""
                 confirmedQuery = ""
@@ -2909,6 +2510,7 @@ fun MainAppScreen(
                 knownSongDetails.clear()
 
                 videoViewModel.onSessionCleared()
+                musicDirectoryViewModel.onSessionCleared()
                 activeVideoSong = null
                 activeVideoLocalPath = null
                 activeVideoPlaylist = emptyList()
@@ -2917,15 +2519,16 @@ fun MainAppScreen(
 
                 offlineRefreshTrigger++
                 favoriteSongIds = emptySet()
-                favoriteList.clear()
-                favoritesError = null
+                favoritesCoordinator.reset()
+                historyCoordinator.reset()
                 playlists.clear()
                 playlistsError = null
                 playlistPendingDelete = null
-                historyList.clear()
-                historyError = null
                 activePlaylistId = null
                 songToAddToPlaylist = null
+                actionSheetSong = null
+                actionSheetOfflineSong = null
+                songForDetails = null
             },
             onStopPlaybackForCacheClear = {
                 onClearSession()
@@ -3118,7 +2721,7 @@ fun MainAppScreen(
                     videoViewModel.refreshLocalStores(resolveNextUp = false)
                 },
                 onWatchCompletionChanged = {
-                    videoViewModel.refreshLocalStores(resolveNextUp = (selectedTab == 5))
+                    videoViewModel.refreshLocalStores(resolveNextUp = (selectedRootTab == RootTab.VIDEO))
                 },
                 onDismiss = {
                     activeVideoSong = null
@@ -3126,7 +2729,7 @@ fun MainAppScreen(
                     activeVideoPlaylist = emptyList()
                     activeVideoContext = null
                     activeVideoStartFromBeginning = false
-                    videoViewModel.refreshLocalStores(resolveNextUp = (selectedTab == 5))
+                    videoViewModel.refreshLocalStores(resolveNextUp = (selectedRootTab == RootTab.VIDEO))
                 }
             )
         }
