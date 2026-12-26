@@ -9,14 +9,15 @@ Designed to run as an independent Docker container on `media` (`10.67.89.105:809
 - `domains/video/` — Implemented in Phase 3.3C (movies, TV series, seasons, ratings, ID resolution, posters/backdrops).
 - `domains/music/`, `domains/artist/`, `domains/album/`, `domains/audiobook/` — Reserved extension points sharing `core/`, `storage/`, and `images/`.
 
-## Quick Start (Local Development)
+## Quick Start (Local Development with Locked Dependencies)
 
 ```bash
 cd services/metadata-gateway
 python -m venv .venv
 # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 # Linux/macOS: source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -r requirements-dev.lock
+pip install --no-deps -e .
 cp .env.example .env
 uvicorn metadata_gateway.main:app --host 127.0.0.1 --port 8095 --workers 1
 ```
@@ -26,12 +27,16 @@ uvicorn metadata_gateway.main:app --host 127.0.0.1 --port 8095 --workers 1
 - Human-readable contract: [docs/api-contract.md](docs/api-contract.md)
 - Machine-readable OpenAPI schema: [docs/openapi.json](docs/openapi.json)
 - Canonical request/response examples: [docs/examples/](docs/examples/)
+- Independent CI workflow: `../../.github/workflows/metadata-gateway.yml` (path-filtered to `services/metadata-gateway/**`)
 
 ## Independent Docker Deployment (`media`)
 
 ```bash
-cd services/metadata-gateway
+cd /opt/metadata-gateway
 cp .env.example .env
-# Edit .env: set GATEWAY_BIND_IP=10.67.89.105, TMDB_READ_ACCESS_TOKEN, ADMIN_API_KEY, MCP_API_KEY
+# Edit .env: set GATEWAY_BIND_IP=10.67.89.105, GATEWAY_DATA_DIR=/opt/metadata-gateway/data,
+#            ADMIN_API_KEY, MCP_API_KEY, and (when ready) TMDB_READ_ACCESS_TOKEN.
+chmod 600 .env
+bash scripts/check_deploy_env.sh .env
 docker compose up -d --build
 ```

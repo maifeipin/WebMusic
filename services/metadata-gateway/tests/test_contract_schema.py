@@ -108,3 +108,7 @@ def test_all_ten_contract_examples_validate() -> None:
     ex10 = json.loads((EXAMPLES_DIR / "10_upstream_timeout_rate_limit.json").read_text(encoding="utf-8"))
     ErrorResponse.model_validate(ex10["cases"][0]["response"]["body"])
     ErrorResponse.model_validate(ex10["cases"][1]["response"]["body"])
+
+    ex11 = json.loads((EXAMPLES_DIR / "11_external_id_conflict.json").read_text(encoding="utf-8"))
+    conflict_err = ErrorResponse.model_validate(ex11["cases"][0]["response"]["body"])
+    assert conflict_err.error.code == "EXTERNAL_ID_CONFLICT"

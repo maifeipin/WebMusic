@@ -84,11 +84,17 @@ class ImdbRatingsRepository:
         batches: AsyncIterator[list[tuple[str, float, int, str]]],
         *,
         min_valid_rows: int,
+        prev_valid_rows: int = 0,
+        min_retention_ratio: float = 0.90,
     ) -> int:
         """Load incoming IMDb TSV batches into a staging table, then atomically swap into `imdb_ratings`.
 
+        Validates:
+        - Actual UNIQUE row count inside `imdb_ratings_staging` >= `min_valid_rows`
+        - When `prev_valid_rows > 0`, actual UNIQUE row count >= `int(prev_valid_rows * min_retention_ratio)`
+          to prevent partial/truncated upstream files from replacing healthy data.
         Existing `imdb_ratings` stays 100% readable while staging runs, and is completely untouched
-        if streaming, parsing, or minimum-row validation fails.
+        if streaming, gzip EOF, header, or row-count validation fails.
         """
         async with self._db.write_lock:
             await self._db.conn.execute("DROP TABLE IF EXISTS imdb_ratings_staging;")
@@ -104,7 +110,6 @@ class ImdbRatingsRepository:
             )
             await self._db.conn.commit()
 
-        inserted = 0
         try:
             async for batch in batches:
                 if not batch:
@@ -118,12 +123,24 @@ class ImdbRatingsRepository:
                         batch,
                     )
                     await self._db.conn.commit()
-                inserted += len(batch)
 
-            if inserted < min_valid_rows:
+            # Verify actual UNIQUE row count in staging table (resistant to duplicate tconst inflation)
+            async with self._db.conn.execute("SELECT COUNT(*) FROM imdb_ratings_staging;") as cursor:
+                row = await cursor.fetchone()
+                unique_rows = int(row[0]) if row else 0
+
+            if unique_rows < min_valid_rows:
                 raise ImdbSyncValidationError(
-                    f"IMDb TSV sync produced only {inserted} rows, below safety threshold {min_valid_rows}."
+                    f"IMDb TSV sync produced only {unique_rows} unique rows, below safety threshold {min_valid_rows}."
                 )
+
+            if prev_valid_rows > 0 and min_retention_ratio > 0:
+                min_expected = int(prev_valid_rows * min_retention_ratio)
+                if unique_rows < min_expected:
+                    raise ImdbSyncValidationError(
+                        f"IMDb TSV unique row count dropped sharply from {prev_valid_rows} to {unique_rows} "
+                        f"(below {int(min_retention_ratio * 100)}% retention threshold {min_expected})."
+                    )
 
             # Atomic swap inside single transaction
             async with self._db.write_lock:
@@ -137,7 +154,7 @@ class ImdbRatingsRepository:
                 except BaseException:
                     await self._db.conn.rollback()
                     raise
-            return inserted
+            return unique_rows
         except BaseException:
             # Clean up staging table without ever touching live imdb_ratings
             async with self._db.write_lock:

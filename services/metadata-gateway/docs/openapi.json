@@ -390,6 +390,16 @@
             },
             "description": "Unauthorized"
           },
+          "409": {
+            "description": "Supplied external IDs refer to different works or seasons.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "429": {
             "content": {
               "application/json": {
@@ -600,6 +610,16 @@
             },
             "description": "Not Found"
           },
+          "409": {
+            "description": "Supplied external IDs refer to different works or seasons.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "429": {
             "content": {
               "application/json": {
@@ -683,6 +703,16 @@
           },
           "401": {
             "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "One or more batch items supplied conflicting external IDs.",
             "content": {
               "application/json": {
                 "schema": {

@@ -26,7 +26,7 @@ class Settings(BaseSettings):
 
     # Security & Auth
     public_read_allow_trusted_lan: bool = True
-    trusted_lan_cidrs: str = "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    trusted_lan_cidrs: str = "127.0.0.1/32,::1/128,10.67.89.0/24,172.18.0.0/16,172.28.89.0/24"
     gateway_api_key: SecretStr = Field(default=SecretStr(""))
     admin_api_key: SecretStr = Field(default=SecretStr(""))
     mcp_require_api_key: bool = True
@@ -54,7 +54,8 @@ class Settings(BaseSettings):
     imdb_ratings_tsv_url: str = "https://datasets.imdbws.com/title.ratings.tsv.gz"
     imdb_auto_sync_on_startup: bool = True
     imdb_sync_interval_hours: int = 24
-    imdb_min_valid_rows: int = 100_000
+    imdb_min_valid_rows: int = 1_000_000
+    imdb_min_retention_ratio: float = 0.90
 
     # Wikidata Offline Seed
     wikidata_auto_import_on_startup: bool = True

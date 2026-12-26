@@ -82,6 +82,8 @@ class GatewayRuntime:
             return
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         self.settings.image_cache_dir.mkdir(parents=True, exist_ok=True)
+        self._assert_writable_dir(self.settings.data_dir)
+        self._assert_writable_dir(self.settings.image_cache_dir)
         await self.db.initialize()
 
         if self.settings.wikidata_auto_import_on_startup and self.settings.wikidata_seed_path.exists():
@@ -92,6 +94,18 @@ class GatewayRuntime:
             self.spawn_background(self.imdb_syncer.periodic_loop())
 
         self._initialized = True
+
+    @staticmethod
+    def _assert_writable_dir(directory: Any) -> None:
+        probe = directory / ".write_probe"
+        try:
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+        except OSError as exc:
+            raise PermissionError(
+                f"Persistent directory '{directory}' is not writable by current process "
+                f"(ensure host mount ownership matches container UID 1000:1000): {exc}"
+            ) from exc
 
     async def shutdown(self) -> None:
         for task in list(self._background_tasks):
@@ -127,10 +141,18 @@ class GatewayRuntime:
     async def get_ready(self) -> ReadyResponse:
         sqlite_ok, sqlite_msg = await self.db.check_ready()
         img_dir = self.settings.image_cache_dir
-        img_ok = img_dir.exists() and img_dir.is_dir()
+        img_ok = False
+        img_msg = "missing"
+        if img_dir.exists() and img_dir.is_dir():
+            try:
+                self._assert_writable_dir(img_dir)
+                img_ok = True
+                img_msg = "ok (writable)"
+            except PermissionError:
+                img_msg = "not_writable"
         checks = {
             "sqlite": sqlite_msg,
-            "imageCacheDir": "ok" if img_ok else "missing",
+            "imageCacheDir": img_msg,
         }
         return ReadyResponse(ready=sqlite_ok and img_ok, checks=checks)
 

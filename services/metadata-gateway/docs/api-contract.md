@@ -57,7 +57,14 @@ All 4xx/5xx JSON responses share one uniform structure:
   "meta": null
 }
 ```
-Standard error codes: `INVALID_PARAMETER` (400), `VALIDATION_ERROR` (400), `IMAGE_URL_FORBIDDEN` (400), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `RATE_LIMITED` (429), `UPSTREAM_UNAVAILABLE` (502), `IMAGE_INVALID_UPSTREAM` (502), `SERVICE_UNAVAILABLE` (503), `UPSTREAM_TIMEOUT` (504), `IMAGE_UPSTREAM_TIMEOUT` (504).
+Standard error codes: `INVALID_PARAMETER` (400), `VALIDATION_ERROR` (400), `IMAGE_URL_FORBIDDEN` (400), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `EXTERNAL_ID_CONFLICT` (409), `RATE_LIMITED` (429), `UPSTREAM_UNAVAILABLE` (502), `IMAGE_INVALID_UPSTREAM` (502), `SERVICE_UNAVAILABLE` (503), `UPSTREAM_TIMEOUT` (504), `IMAGE_UPSTREAM_TIMEOUT` (504).
+
+### 1.5 Multi-ID Consistency Invariant (P0)
+Whenever a caller supplies two or more external IDs (`imdbId`, `tmdbId`, `doubanId`) on `/v1/videos/resolve`, `/v1/videos/metadata`, or `/v1/videos/ratings/batch`:
+- Each ID is checked independently against local SQLite mappings and upstream authoritative sources.
+- If a confirmed conflict exists (different works or mismatched `seasonNumber`), the gateway **immediately returns `409 EXTERNAL_ID_CONFLICT`** and writes **nothing** to `id_mappings` or `cache_entries`.
+- If consistency cannot be positively confirmed (e.g., TMDB unconfigured and no local link connects the supplied pair), the gateway returns `warnings: ["unverified_multi_id_combination"]`, does **not** auto-fill missing IDs, does **not** persist any combined mapping, and does **not** cache the unverified combination.
+- Example: [11_external_id_conflict.json](examples/11_external_id_conflict.json).
 
 ---
 

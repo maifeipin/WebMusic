@@ -91,6 +91,7 @@ async def search_videos(
     responses={
         400: {"model": ErrorResponse},
         401: {"model": ErrorResponse},
+        409: {"model": ErrorResponse, "description": "Supplied external IDs refer to different works or seasons."},
         429: {"model": ErrorResponse},
     },
     summary="Resolve cross-platform external IDs (IMDb <-> TMDB <-> Douban)",
@@ -128,6 +129,7 @@ async def resolve_video_ids(
         400: {"model": ErrorResponse},
         401: {"model": ErrorResponse},
         404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse, "description": "Supplied external IDs refer to different works or seasons."},
         429: {"model": ErrorResponse},
         502: {"model": ErrorResponse},
         504: {"model": ErrorResponse},
@@ -168,6 +170,7 @@ async def get_video_metadata(
     responses={
         400: {"model": ErrorResponse},
         401: {"model": ErrorResponse},
+        409: {"model": ErrorResponse, "description": "One or more batch items supplied conflicting external IDs."},
         429: {"model": ErrorResponse},
     },
     summary="Batch query or refresh multi-platform ratings (local IMDb + cached/queued Douban & TMDB)",

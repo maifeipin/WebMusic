@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from fastapi import HTTPException
@@ -47,6 +46,7 @@ from metadata_gateway.providers.douban.base import (
     DoubanCircuitOpenError,
     DoubanSubjectData,
 )
+from metadata_gateway.storage.mapping_repo import MappingRow
 
 
 def _raise_structured_error(
@@ -62,6 +62,80 @@ def _raise_structured_error(
         meta=meta,
     ).model_dump(by_alias=True)
     raise HTTPException(status_code=status_code, detail=payload)
+
+
+def _raise_conflict_error(message: str, conflicts: list[dict[str, Any]]) -> None:
+    _raise_structured_error(
+        409,
+        "EXTERNAL_ID_CONFLICT",
+        message,
+        details={"conflicts": conflicts},
+        meta=ResponseMeta(
+            fetched_at=utc_now_iso(),
+            cache_hit=False,
+            stale=False,
+            degraded=False,
+            warnings=["external_id_conflict"],
+        ),
+    )
+
+
+def _are_supplied_ids_connected(
+    supplied_nodes: set[str],
+    confirmed_edges: set[tuple[str, str]],
+) -> bool:
+    """Return True iff all supplied external ID types are positively verified to belong to one work."""
+    if len(supplied_nodes) <= 1:
+        return True
+    adjacency: dict[str, set[str]] = {n: set() for n in supplied_nodes}
+    for a, b in confirmed_edges:
+        if a in adjacency and b in adjacency:
+            adjacency[a].add(b)
+            adjacency[b].add(a)
+        else:
+            # Allow transitive link through an intermediate node (e.g. douban <-> imdb <-> tmdb)
+            adjacency.setdefault(a, set()).add(b)
+            adjacency.setdefault(b, set()).add(a)
+    start = next(iter(supplied_nodes))
+    visited: set[str] = set()
+    stack = [start]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        stack.extend(adjacency.get(cur, set()) - visited)
+    return supplied_nodes.issubset(visited)
+
+
+@dataclass(slots=True)
+class _LocalIdentityCheck:
+    imdb_rows: list[MappingRow] = field(default_factory=list)
+    imdb_whole_rows: list[MappingRow] = field(default_factory=list)
+    tmdb_rows: list[MappingRow] = field(default_factory=list)
+    tmdb_whole_rows: list[MappingRow] = field(default_factory=list)
+    douban_rows: list[MappingRow] = field(default_factory=list)
+    supplied_nodes: set[str] = field(default_factory=set)
+    confirmed_edges: set[tuple[str, str]] = field(default_factory=set)
+    conflicts: list[dict[str, Any]] = field(default_factory=list)
+
+    def all_rows_deduped(self) -> list[MappingRow]:
+        seen: set[str] = set()
+        out: list[MappingRow] = []
+        for bucket in (self.imdb_rows, self.tmdb_rows, self.douban_rows):
+            for r in bucket:
+                if r.mapping_key not in seen:
+                    seen.add(r.mapping_key)
+                    out.append(r)
+        out.sort(key=lambda r: (r.confidence, r.updated_at), reverse=True)
+        return out
+
+    @property
+    def is_multi_id(self) -> bool:
+        return len(self.supplied_nodes) > 1
+
+    def is_confirmed(self) -> bool:
+        return _are_supplied_ids_connected(self.supplied_nodes, self.confirmed_edges)
 
 
 @dataclass(slots=True)
@@ -82,6 +156,177 @@ class VideoMetadataService:
 
     def __init__(self, runtime: Any) -> None:
         self._rt = runtime
+
+    # ------------------------------------------------------------------
+    # Unified External ID Consistency Validation (P0 guard)
+    # ------------------------------------------------------------------
+    async def _validate_local_ids(
+        self,
+        *,
+        imdb_id: str | None = None,
+        tmdb_id: int | None = None,
+        douban_id: str | None = None,
+        media_type: MediaType | None = None,
+        season_number: int | None = None,
+    ) -> _LocalIdentityCheck:
+        """Query each supplied external ID independently and detect cross-work or cross-season conflicts."""
+        check = _LocalIdentityCheck()
+        supplied_mt = media_type.value if media_type else None
+        season_db = season_api_to_db(season_number)
+
+        if imdb_id:
+            check.supplied_nodes.add("imdb")
+            check.imdb_rows = await self._rt.mapping_repo.find_by_imdb(imdb_id, season_number=season_number)
+            check.imdb_whole_rows = (
+                check.imdb_rows
+                if season_number is None
+                else await self._rt.mapping_repo.find_by_imdb(imdb_id, season_number=None)
+            )
+        if tmdb_id is not None:
+            check.supplied_nodes.add("tmdb")
+            check.tmdb_rows = await self._rt.mapping_repo.find_by_tmdb(tmdb_id, media_type, season_number=season_number)
+            check.tmdb_whole_rows = (
+                check.tmdb_rows
+                if season_number is None
+                else await self._rt.mapping_repo.find_by_tmdb(tmdb_id, media_type, season_number=None)
+            )
+        if douban_id:
+            check.supplied_nodes.add("douban")
+            check.douban_rows = await self._rt.mapping_repo.find_by_douban(douban_id)
+
+        # 1. imdb_id vs tmdb_id (work-level + season-level)
+        if imdb_id and tmdb_id is not None:
+            for row in [*check.imdb_rows, *check.imdb_whole_rows]:
+                if row.tmdb_id is not None:
+                    mt_mismatch = bool(row.media_type and supplied_mt and row.media_type != supplied_mt)
+                    if row.tmdb_id != tmdb_id or mt_mismatch:
+                        check.conflicts.append(
+                            {
+                                "reason": "imdb_maps_to_different_tmdb",
+                                "imdbId": imdb_id,
+                                "expectedTmdbId": row.tmdb_id,
+                                "expectedMediaType": row.media_type or None,
+                                "suppliedTmdbId": tmdb_id,
+                                "suppliedMediaType": supplied_mt,
+                                "source": row.source,
+                            }
+                        )
+                    else:
+                        check.confirmed_edges.add(("imdb", "tmdb"))
+
+            for row in [*check.tmdb_rows, *check.tmdb_whole_rows]:
+                if row.imdb_id:
+                    if row.imdb_id != imdb_id:
+                        check.conflicts.append(
+                            {
+                                "reason": "tmdb_maps_to_different_imdb",
+                                "tmdbId": tmdb_id,
+                                "mediaType": supplied_mt,
+                                "expectedImdbId": row.imdb_id,
+                                "suppliedImdbId": imdb_id,
+                                "source": row.source,
+                            }
+                        )
+                    else:
+                        check.confirmed_edges.add(("imdb", "tmdb"))
+
+            # Cross-check if imdb and tmdb independently map to disjoint Douban IDs at same season
+            imdb_doubans = {r.douban_id for r in check.imdb_rows if r.douban_id}
+            tmdb_doubans = {r.douban_id for r in check.tmdb_rows if r.douban_id}
+            if imdb_doubans and tmdb_doubans and imdb_doubans.isdisjoint(tmdb_doubans):
+                check.conflicts.append(
+                    {
+                        "reason": "imdb_and_tmdb_map_to_different_douban",
+                        "imdbId": imdb_id,
+                        "tmdbId": tmdb_id,
+                        "seasonNumber": season_number,
+                        "imdbDoubanIds": sorted(imdb_doubans),
+                        "tmdbDoubanIds": sorted(tmdb_doubans),
+                    }
+                )
+
+        # 2. imdb_id vs douban_id
+        if imdb_id and douban_id:
+            for row in check.imdb_rows:
+                if row.douban_id:
+                    if row.douban_id != douban_id:
+                        check.conflicts.append(
+                            {
+                                "reason": "imdb_maps_to_different_douban",
+                                "imdbId": imdb_id,
+                                "seasonNumber": season_number,
+                                "expectedDoubanId": row.douban_id,
+                                "suppliedDoubanId": douban_id,
+                                "source": row.source,
+                            }
+                        )
+                    else:
+                        check.confirmed_edges.add(("imdb", "douban"))
+            for row in check.douban_rows:
+                if row.imdb_id:
+                    if row.imdb_id != imdb_id:
+                        check.conflicts.append(
+                            {
+                                "reason": "douban_maps_to_different_imdb",
+                                "doubanId": douban_id,
+                                "expectedImdbId": row.imdb_id,
+                                "suppliedImdbId": imdb_id,
+                                "source": row.source,
+                            }
+                        )
+                    else:
+                        check.confirmed_edges.add(("imdb", "douban"))
+
+        # 3. tmdb_id vs douban_id
+        if tmdb_id is not None and douban_id:
+            for row in check.tmdb_rows:
+                if row.douban_id:
+                    if row.douban_id != douban_id:
+                        check.conflicts.append(
+                            {
+                                "reason": "tmdb_maps_to_different_douban",
+                                "tmdbId": tmdb_id,
+                                "mediaType": supplied_mt,
+                                "seasonNumber": season_number,
+                                "expectedDoubanId": row.douban_id,
+                                "suppliedDoubanId": douban_id,
+                                "source": row.source,
+                            }
+                        )
+                    else:
+                        check.confirmed_edges.add(("tmdb", "douban"))
+            for row in check.douban_rows:
+                if row.tmdb_id is not None:
+                    mt_mismatch = bool(row.media_type and supplied_mt and row.media_type != supplied_mt)
+                    if row.tmdb_id != tmdb_id or mt_mismatch:
+                        check.conflicts.append(
+                            {
+                                "reason": "douban_maps_to_different_tmdb",
+                                "doubanId": douban_id,
+                                "expectedTmdbId": row.tmdb_id,
+                                "expectedMediaType": row.media_type or None,
+                                "suppliedTmdbId": tmdb_id,
+                                "suppliedMediaType": supplied_mt,
+                                "source": row.source,
+                            }
+                        )
+                    else:
+                        check.confirmed_edges.add(("tmdb", "douban"))
+
+        # 4. Explicit seasonNumber vs known season-specific douban_id
+        if douban_id and season_number is not None and check.douban_rows:
+            known_seasons = {r.season_number for r in check.douban_rows if r.season_number >= 0}
+            if known_seasons and season_db not in known_seasons:
+                check.conflicts.append(
+                    {
+                        "reason": "douban_season_mismatch",
+                        "doubanId": douban_id,
+                        "expectedSeasonNumbers": sorted(known_seasons),
+                        "suppliedSeasonNumber": season_number,
+                    }
+                )
+
+        return check
 
     # ------------------------------------------------------------------
     # Internal separated Douban subject/rating cache (7-day TTL)
@@ -144,7 +389,6 @@ class VideoMetadataService:
             except ProviderError:
                 warning = "douban_unavailable"
 
-            # Upstream Douban failed -> preserve existing valid cache as stale if present
             if existing is not None and not existing.is_negative:
                 return _DoubanFetchOutcome(
                     data=DoubanSubjectData.from_cache_dict(existing.payload),
@@ -203,7 +447,6 @@ class VideoMetadataService:
                     failed_providers.append("tmdb")
                     warning = "tmdb_timeout" if isinstance(exc, ProviderTimeoutError) else exc.code.lower()
                     warnings.append(warning)
-                    # Stale-safe fallback if prior valid search cache exists
                     if existing is not None and not existing.is_negative:
                         stale_resp = VideoSearchResponse.model_validate(existing.payload)
                         stale_resp.meta.cache_hit = True
@@ -230,14 +473,13 @@ class VideoMetadataService:
                         _raise_structured_error(503, "PROVIDER_UNCONFIGURED", str(exc), details={"failedProviders": failed_providers}, meta=meta)
                     _raise_structured_error(502, "UPSTREAM_UNAVAILABLE", str(exc), details={"failedProviders": failed_providers}, meta=meta)
 
-                # Local-only enrichment: Wikidata SQLite ID mappings + IMDb SQLite ratings (NEVER Douban HTTP!)
                 imdb_ids_to_lookup: list[str] = []
                 wikidata_hit = False
                 for cand in candidates:
                     if cand.tmdb_id is not None:
-                        rows = await self._rt.mapping_repo.find(
-                            tmdb_id=cand.tmdb_id,
-                            media_type=cand.media_type,
+                        rows = await self._rt.mapping_repo.find_by_tmdb(
+                            cand.tmdb_id,
+                            cand.media_type,
                             season_number=None,
                         )
                         for row in rows:
@@ -315,6 +557,20 @@ class VideoMetadataService:
         episode_number: int | None = None,
         refresh: bool = False,
     ) -> VideoResolveResponse:
+        # Always run local identity consistency check BEFORE reading cache or merging rows!
+        local_check = await self._validate_local_ids(
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            douban_id=douban_id,
+            media_type=media_type,
+            season_number=season_number,
+        )
+        if local_check.conflicts:
+            _raise_conflict_error(
+                "Supplied external IDs refer to different works or seasons.",
+                local_check.conflicts,
+            )
+
         season_db = season_api_to_db(season_number)
         episode_db = episode_api_to_db(episode_number)
         mt_key = media_type.value if media_type else ""
@@ -338,6 +594,9 @@ class VideoMetadataService:
                 res_tvdb: str | None = None
                 res_mt = media_type
                 eff_season = season_number
+
+                confirmed_edges: set[tuple[str, str]] = set(local_check.confirmed_edges)
+                supplied_nodes = set(local_check.supplied_nodes)
 
                 providers_used: list[str] = []
                 failed_providers: list[str] = []
@@ -373,37 +632,48 @@ class VideoMetadataService:
                         )
                     )
 
-                async def _absorb_local_mappings() -> None:
+                async def _verify_and_absorb_local(*, allow_fill_missing: bool) -> None:
                     nonlocal res_imdb, res_tmdb, res_douban, res_tvdb, res_mt, eff_season
-                    rows = await self._rt.mapping_repo.find(
+                    chk = await self._validate_local_ids(
                         imdb_id=res_imdb,
                         tmdb_id=res_tmdb,
-                        media_type=res_mt,
                         douban_id=res_douban,
+                        media_type=res_mt,
                         season_number=eff_season,
                     )
+                    if chk.conflicts:
+                        _raise_conflict_error(
+                            "External IDs conflict with verified local mappings.",
+                            chk.conflicts,
+                        )
+                    confirmed_edges.update(chk.confirmed_edges)
+
+                    rows = chk.all_rows_deduped()
                     if not rows:
                         return
                     if "wikidata_local" not in providers_used:
                         providers_used.append("wikidata_local")
+
+                    # Only fill missing IDs if supplied multi-IDs are already confirmed consistent!
+                    can_fill = allow_fill_missing and _are_supplied_ids_connected(supplied_nodes, confirmed_edges)
                     for row in rows:
                         row_season = season_db_to_api(row.season_number)
-                        # If caller queried only by doubanId without specifying seasonNumber, preserve mapped season
                         if douban_id and season_number is None and eff_season is None and row_season is not None:
                             eff_season = row_season
                         row_mt = MediaType(row.media_type) if row.media_type in ("movie", "tv") else None
-                        if res_mt is None and row_mt is not None:
-                            res_mt = row_mt
-                        if res_imdb is None and row.imdb_id:
-                            res_imdb = row.imdb_id
-                        if res_tmdb is None and row.tmdb_id is not None:
-                            res_tmdb = row.tmdb_id
-                        if res_douban is None and row.douban_id:
-                            res_douban = row.douban_id
-                        if res_tvdb is None and row.tvdb_id:
-                            res_tvdb = row.tvdb_id
+                        if can_fill:
+                            if res_mt is None and row_mt is not None:
+                                res_mt = row_mt
+                            if res_imdb is None and row.imdb_id:
+                                res_imdb = row.imdb_id
+                            if res_tmdb is None and row.tmdb_id is not None:
+                                res_tmdb = row.tmdb_id
+                            if res_douban is None and row.douban_id:
+                                res_douban = row.douban_id
+                            if res_tvdb is None and row.tvdb_id:
+                                res_tvdb = row.tvdb_id
 
-                        if row.imdb_id:
+                        if row.imdb_id and (can_fill or row.imdb_id == res_imdb):
                             _add_evidence(
                                 "imdb",
                                 row.imdb_id,
@@ -413,7 +683,7 @@ class VideoMetadataService:
                                 confidence=row.confidence,
                                 verified_at=row.verified_at,
                             )
-                        if row.tmdb_id is not None:
+                        if row.tmdb_id is not None and (can_fill or row.tmdb_id == res_tmdb):
                             _add_evidence(
                                 "tmdb",
                                 str(row.tmdb_id),
@@ -423,7 +693,7 @@ class VideoMetadataService:
                                 confidence=row.confidence,
                                 verified_at=row.verified_at,
                             )
-                        if row.douban_id:
+                        if row.douban_id and (can_fill or row.douban_id == res_douban):
                             _add_evidence(
                                 "douban",
                                 row.douban_id,
@@ -433,7 +703,7 @@ class VideoMetadataService:
                                 confidence=row.confidence,
                                 verified_at=row.verified_at,
                             )
-                        if row.tvdb_id:
+                        if row.tvdb_id and can_fill:
                             _add_evidence(
                                 "tvdb",
                                 row.tvdb_id,
@@ -444,19 +714,27 @@ class VideoMetadataService:
                                 verified_at=row.verified_at,
                             )
 
-                # Step 1: Local SQLite mappings (Wikidata seed + prior verified mappings)
-                await _absorb_local_mappings()
+                # Step 1: Absorb already-consistent local SQLite mappings
+                await _verify_and_absorb_local(allow_fill_missing=True)
 
-                # If caller requested a specific seasonNumber (>=0) and work-level IMDb/TMDB wasn't on the season row,
-                # also consult whole-work mapping (-1) for IMDb <-> TMDB WITHOUT mixing whole-work Douban ID into the season!
-                if eff_season is not None and (res_imdb is None or res_tmdb is None):
-                    whole_rows = await self._rt.mapping_repo.find(
+                # Season work-level IMDb/TMDB inheritance (never mixes whole-work Douban ID into a season)
+                if (
+                    eff_season is not None
+                    and _are_supplied_ids_connected(supplied_nodes, confirmed_edges)
+                    and (res_imdb is None or res_tmdb is None)
+                ):
+                    whole_chk = await self._validate_local_ids(
                         imdb_id=res_imdb,
                         tmdb_id=res_tmdb,
                         media_type=res_mt,
                         season_number=None,
                     )
-                    for row in whole_rows:
+                    if whole_chk.conflicts:
+                        _raise_conflict_error(
+                            "Season work-level external IDs conflict with verified mappings.",
+                            whole_chk.conflicts,
+                        )
+                    for row in whole_chk.all_rows_deduped():
                         if "wikidata_local" not in providers_used:
                             providers_used.append("wikidata_local")
                         row_mt = MediaType(row.media_type) if row.media_type in ("movie", "tv") else None
@@ -487,8 +765,16 @@ class VideoMetadataService:
                         if res_tvdb is None and row.tvdb_id:
                             res_tvdb = row.tvdb_id
 
-                # Step 2: If only doubanId is known and imdbId is missing, fetch Douban subject to extract IMDb ID
-                if res_douban and not res_imdb:
+                # Step 2: Upstream verification & missing-ID resolution via Douban (when doubanId supplied)
+                need_douban_verify = bool(
+                    res_douban
+                    and (
+                        res_imdb is None
+                        or ("imdb" in supplied_nodes and ("imdb", "douban") not in confirmed_edges)
+                        or ("tmdb" in supplied_nodes and not _are_supplied_ids_connected(supplied_nodes, confirmed_edges))
+                    )
+                )
+                if need_douban_verify and res_douban:
                     db_out = await self._fetch_douban_subject(res_douban, refresh=refresh)
                     if db_out.provider_label and db_out.provider_label not in providers_used:
                         providers_used.append(db_out.provider_label)
@@ -497,7 +783,34 @@ class VideoMetadataService:
                     if db_out.warning:
                         warnings.append(db_out.warning)
                     if db_out.data and db_out.data.imdb_id:
-                        res_imdb = db_out.data.imdb_id
+                        douban_imdb = db_out.data.imdb_id
+                        if imdb_id and douban_imdb != imdb_id:
+                            _raise_conflict_error(
+                                "Douban subject maps to a different IMDb ID than supplied.",
+                                [
+                                    {
+                                        "reason": "douban_upstream_imdb_mismatch",
+                                        "doubanId": res_douban,
+                                        "expectedImdbId": douban_imdb,
+                                        "suppliedImdbId": imdb_id,
+                                        "source": db_out.provider_label or "douban_direct",
+                                    }
+                                ],
+                            )
+                        if res_imdb is not None and douban_imdb != res_imdb:
+                            _raise_conflict_error(
+                                "Douban subject IMDb ID conflicts with resolved IMDb ID.",
+                                [
+                                    {
+                                        "reason": "douban_resolved_imdb_mismatch",
+                                        "doubanId": res_douban,
+                                        "expectedImdbId": douban_imdb,
+                                        "resolvedImdbId": res_imdb,
+                                    }
+                                ],
+                            )
+                        res_imdb = douban_imdb
+                        confirmed_edges.add(("imdb", "douban"))
                         if res_mt is None and db_out.data.media_type_hint in ("movie", "tv"):
                             res_mt = MediaType(db_out.data.media_type_hint)
                         now_iso = utc_now_iso()
@@ -510,9 +823,10 @@ class VideoMetadataService:
                             confidence=0.95,
                             verified_at=now_iso,
                         )
+                        # Persist ONLY the authoritative (douban_id <-> douban_imdb) pair, never unverified tmdb_id!
                         await self._rt.mapping_repo.upsert(
                             imdb_id=res_imdb,
-                            tmdb_id=res_tmdb,
+                            tmdb_id=None,
                             media_type=res_mt,
                             season_number=eff_season,
                             episode_number=episode_number,
@@ -522,52 +836,42 @@ class VideoMetadataService:
                             verified_at=now_iso,
                             ttl_seconds=mapping_ttl,
                         )
-                        await _absorb_local_mappings()
+                        await _verify_and_absorb_local(allow_fill_missing=True)
 
-                # Step 3: TMDB authoritative IMDb <-> TMDB lookup (when configured and needed)
-                if self._rt.tmdb_provider.configured:
-                    if res_imdb and res_tmdb is None:
-                        try:
-                            found = await self._rt.tmdb_provider.find_by_imdb_id(res_imdb)
-                            if "tmdb" not in providers_used:
-                                providers_used.append("tmdb")
-                            if found is not None:
-                                res_tmdb = found.tmdb_id
-                                res_mt = found.media_type
-                                now_iso = utc_now_iso()
-                                _add_evidence(
-                                    "tmdb",
-                                    str(res_tmdb),
-                                    ev_mt=res_mt,
-                                    ev_season=None,
-                                    source="tmdb_find",
-                                    confidence=1.0,
-                                    verified_at=now_iso,
-                                )
-                                await self._rt.mapping_repo.upsert(
-                                    imdb_id=res_imdb,
-                                    tmdb_id=res_tmdb,
-                                    media_type=res_mt,
-                                    season_number=None,
-                                    source="tmdb_find",
-                                    confidence=1.0,
-                                    verified_at=now_iso,
-                                    ttl_seconds=mapping_ttl,
-                                )
-                                # Check if newly discovered tmdb_id unlocks a local Wikidata Douban mapping
-                                await _absorb_local_mappings()
-                        except ProviderError as exc:
-                            failed_providers.append("tmdb")
-                            warnings.append("tmdb_timeout" if isinstance(exc, ProviderTimeoutError) else "tmdb_unavailable")
-
-                    elif res_tmdb is not None and res_mt is not None and res_imdb is None:
+                # Step 3: Upstream TMDB authoritative verification & IMDb <-> TMDB resolution
+                need_tmdb_check = (
+                    res_tmdb is None
+                    or res_imdb is None
+                    or (
+                        res_imdb is not None
+                        and res_tmdb is not None
+                        and not _are_supplied_ids_connected({"imdb", "tmdb"}, confirmed_edges)
+                    )
+                )
+                if self._rt.tmdb_provider.configured and need_tmdb_check:
+                    if res_tmdb is not None and res_mt is not None:
                         try:
                             ext = await self._rt.tmdb_provider.get_external_ids(res_tmdb, res_mt)
                             if "tmdb" not in providers_used:
                                 providers_used.append("tmdb")
                             if ext.imdb_id:
+                                if res_imdb is not None and ext.imdb_id != res_imdb:
+                                    _raise_conflict_error(
+                                        "TMDB work maps to a different IMDb ID than supplied/resolved.",
+                                        [
+                                            {
+                                                "reason": "tmdb_upstream_imdb_mismatch",
+                                                "tmdbId": res_tmdb,
+                                                "mediaType": res_mt.value,
+                                                "expectedImdbId": ext.imdb_id,
+                                                "suppliedImdbId": res_imdb,
+                                                "source": "tmdb_external_ids",
+                                            }
+                                        ],
+                                    )
                                 res_imdb = ext.imdb_id
                                 res_tvdb = res_tvdb or ext.tvdb_id
+                                confirmed_edges.add(("imdb", "tmdb"))
                                 now_iso = utc_now_iso()
                                 _add_evidence(
                                     "imdb",
@@ -589,24 +893,104 @@ class VideoMetadataService:
                                     verified_at=now_iso,
                                     ttl_seconds=mapping_ttl,
                                 )
-                                # Check if newly discovered imdb_id unlocks a local Wikidata Douban mapping
-                                await _absorb_local_mappings()
+                                await _verify_and_absorb_local(allow_fill_missing=True)
+                            elif res_imdb is not None:
+                                # Fallback verification via TMDB /find/{imdb_id}
+                                found = await self._rt.tmdb_provider.find_by_imdb_id(res_imdb)
+                                if found is not None:
+                                    if found.tmdb_id != res_tmdb or found.media_type != res_mt:
+                                        _raise_conflict_error(
+                                            "IMDb ID resolves to a different TMDB work than supplied.",
+                                            [
+                                                {
+                                                    "reason": "imdb_upstream_tmdb_mismatch",
+                                                    "imdbId": res_imdb,
+                                                    "expectedTmdbId": found.tmdb_id,
+                                                    "expectedMediaType": found.media_type.value,
+                                                    "suppliedTmdbId": res_tmdb,
+                                                    "suppliedMediaType": res_mt.value,
+                                                    "source": "tmdb_find",
+                                                }
+                                            ],
+                                        )
+                                    confirmed_edges.add(("imdb", "tmdb"))
+                                    now_iso = utc_now_iso()
+                                    _add_evidence(
+                                        "tmdb",
+                                        str(res_tmdb),
+                                        ev_mt=res_mt,
+                                        ev_season=None,
+                                        source="tmdb_find",
+                                        confidence=1.0,
+                                        verified_at=now_iso,
+                                    )
+                                    await self._rt.mapping_repo.upsert(
+                                        imdb_id=res_imdb,
+                                        tmdb_id=res_tmdb,
+                                        media_type=res_mt,
+                                        season_number=None,
+                                        source="tmdb_find",
+                                        confidence=1.0,
+                                        verified_at=now_iso,
+                                        ttl_seconds=mapping_ttl,
+                                    )
+                                    await _verify_and_absorb_local(allow_fill_missing=True)
                         except ProviderNotFoundError:
                             if "tmdb" not in providers_used:
                                 providers_used.append("tmdb")
                         except ProviderError as exc:
                             failed_providers.append("tmdb")
                             warnings.append("tmdb_timeout" if isinstance(exc, ProviderTimeoutError) else "tmdb_unavailable")
-                elif res_tmdb is None or res_imdb is None:
+
+                    elif res_imdb and res_tmdb is None:
+                        try:
+                            found = await self._rt.tmdb_provider.find_by_imdb_id(res_imdb)
+                            if "tmdb" not in providers_used:
+                                providers_used.append("tmdb")
+                            if found is not None:
+                                res_tmdb = found.tmdb_id
+                                res_mt = found.media_type
+                                confirmed_edges.add(("imdb", "tmdb"))
+                                now_iso = utc_now_iso()
+                                _add_evidence(
+                                    "tmdb",
+                                    str(res_tmdb),
+                                    ev_mt=res_mt,
+                                    ev_season=None,
+                                    source="tmdb_find",
+                                    confidence=1.0,
+                                    verified_at=now_iso,
+                                )
+                                await self._rt.mapping_repo.upsert(
+                                    imdb_id=res_imdb,
+                                    tmdb_id=res_tmdb,
+                                    media_type=res_mt,
+                                    season_number=None,
+                                    source="tmdb_find",
+                                    confidence=1.0,
+                                    verified_at=now_iso,
+                                    ttl_seconds=mapping_ttl,
+                                )
+                                await _verify_and_absorb_local(allow_fill_missing=True)
+                        except ProviderError as exc:
+                            failed_providers.append("tmdb")
+                            warnings.append("tmdb_timeout" if isinstance(exc, ProviderTimeoutError) else "tmdb_unavailable")
+                elif need_tmdb_check and not self._rt.tmdb_provider.configured:
                     warnings.append("tmdb_unconfigured")
 
-                # Did we actually discover at least one target ID beyond what caller supplied, or confirm via a provider?
+                # Step 4: Check whether multi-ID input was positively confirmed consistent
+                multi_id_unverified = len(supplied_nodes) > 1 and not _are_supplied_ids_connected(
+                    supplied_nodes, confirmed_edges
+                )
+                if multi_id_unverified:
+                    warnings.append("unverified_multi_id_combination")
+
                 resolved_count = sum(1 for v in (res_imdb, res_tmdb, res_douban) if v is not None)
                 input_count = sum(1 for v in (imdb_id, tmdb_id, douban_id) if v is not None)
-                is_found = len(evidences) > 0 or resolved_count > input_count
+                is_found = (not multi_id_unverified) and (len(evidences) > 0 or resolved_count > input_count)
                 degraded = len(failed_providers) > 0
 
-                if not is_found and not degraded:
+                if not is_found and not degraded and not multi_id_unverified:
                     warnings.append("no_mapping_found")
 
                 now_iso = utc_now_iso()
@@ -640,7 +1024,10 @@ class VideoMetadataService:
                     ),
                 )
 
-                # If degraded and valid existing cache exists, serve stale instead of overwriting
+                # Never cache unverified multi-ID combinations!
+                if multi_id_unverified:
+                    return resp
+
                 if degraded and not is_found and existing is not None and not existing.degraded and not existing.is_negative:
                     stale_resp = VideoResolveResponse.model_validate(existing.payload)
                     stale_resp.meta.cache_hit = True
@@ -689,6 +1076,20 @@ class VideoMetadataService:
         lang: str = "zh-CN",
         refresh: bool = False,
     ) -> VideoMetadataResponse:
+        # Always run local identity consistency check BEFORE reading cache!
+        local_check = await self._validate_local_ids(
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            douban_id=douban_id,
+            media_type=media_type,
+            season_number=season_number,
+        )
+        if local_check.conflicts:
+            _raise_conflict_error(
+                "Supplied external IDs refer to different works or seasons.",
+                local_check.conflicts,
+            )
+
         season_db = season_api_to_db(season_number)
         episode_db = episode_api_to_db(episode_number)
         mt_key = media_type.value if media_type else ""
@@ -714,7 +1115,7 @@ class VideoMetadataService:
 
         async def _execute() -> VideoMetadataResponse:
             async with self._rt.metadata_sem:
-                # Step 1: Resolve cross-platform IDs first
+                # Step 1: Resolve & validate cross-platform IDs first (raises 409 on conflict)
                 resolved = await self.resolve_ids(
                     imdb_id=imdb_id,
                     tmdb_id=tmdb_id,
@@ -724,6 +1125,8 @@ class VideoMetadataService:
                     episode_number=episode_number,
                     refresh=refresh,
                 )
+                multi_id_unverified = "unverified_multi_id_combination" in resolved.meta.warnings
+
                 eff_imdb = resolved.external_ids.imdb_id or imdb_id
                 eff_tmdb = resolved.external_ids.tmdb_id or tmdb_id
                 eff_douban = resolved.external_ids.douban_id or douban_id
@@ -746,15 +1149,32 @@ class VideoMetadataService:
                         tmdb_detail = await self._rt.tmdb_provider.get_details(eff_tmdb, eff_mt, lang=lang)
                         if "tmdb" not in providers_used:
                             providers_used.append("tmdb")
-                        if tmdb_detail.external_ids.imdb_id and not eff_imdb:
-                            eff_imdb = tmdb_detail.external_ids.imdb_id
+
+                        # Double-check TMDB detail's authoritative imdb_id against caller-supplied imdb_id!
+                        if tmdb_detail.external_ids.imdb_id:
+                            if imdb_id and tmdb_detail.external_ids.imdb_id != imdb_id:
+                                _raise_conflict_error(
+                                    "TMDB work details map to a different IMDb ID than supplied.",
+                                    [
+                                        {
+                                            "reason": "tmdb_detail_imdb_mismatch",
+                                            "tmdbId": eff_tmdb,
+                                            "mediaType": eff_mt.value,
+                                            "expectedImdbId": tmdb_detail.external_ids.imdb_id,
+                                            "suppliedImdbId": imdb_id,
+                                        }
+                                    ],
+                                )
+                            if not eff_imdb:
+                                eff_imdb = tmdb_detail.external_ids.imdb_id
+
                         if tmdb_detail.external_ids.tvdb_id and not eff_tvdb:
                             eff_tvdb = tmdb_detail.external_ids.tvdb_id
 
-                        # Persist authoritative TMDB <-> IMDb mapping back into SQLite
-                        if eff_imdb:
+                        # Persist ONLY verified authoritative TMDB <-> IMDb mapping from TMDB itself
+                        if tmdb_detail.external_ids.imdb_id:
                             await self._rt.mapping_repo.upsert(
-                                imdb_id=eff_imdb,
+                                imdb_id=tmdb_detail.external_ids.imdb_id,
                                 tmdb_id=eff_tmdb,
                                 media_type=eff_mt,
                                 season_number=None,
@@ -763,13 +1183,9 @@ class VideoMetadataService:
                                 confidence=1.0,
                                 ttl_seconds=self._rt.settings.cache_ttl_id_mapping_days * 86400,
                             )
-                            # Re-check local mapping for Douban ID if still missing
-                            if eff_douban is None:
-                                extra_rows = await self._rt.mapping_repo.find(
-                                    imdb_id=eff_imdb,
-                                    tmdb_id=eff_tmdb,
-                                    media_type=eff_mt,
-                                    season_number=eff_season,
+                            if eff_douban is None and not multi_id_unverified:
+                                extra_rows = await self._rt.mapping_repo.find_by_imdb(
+                                    tmdb_detail.external_ids.imdb_id, season_number=eff_season
                                 )
                                 for row in extra_rows:
                                     if row.douban_id:
@@ -809,7 +1225,6 @@ class VideoMetadataService:
                     if "tmdb_unconfigured" not in warnings:
                         warnings.append("tmdb_unconfigured")
                 elif eff_tmdb is None and self._rt.tmdb_provider.configured and "tmdb" in providers_used:
-                    # resolve_ids queried TMDB /find and found nothing
                     tmdb_not_found = True
 
                 # Step 3: Local IMDb rating (< 1ms SQLite lookup)
@@ -831,6 +1246,19 @@ class VideoMetadataService:
                     if db_out.warning and db_out.warning not in warnings:
                         warnings.append(db_out.warning)
                     if db_out.data is not None:
+                        # Double-check Douban subject's IMDb ID against supplied/TMDB IMDb ID!
+                        if db_out.data.imdb_id and eff_imdb and db_out.data.imdb_id != eff_imdb:
+                            _raise_conflict_error(
+                                "Douban subject maps to a different IMDb ID than supplied/resolved work.",
+                                [
+                                    {
+                                        "reason": "douban_detail_imdb_mismatch",
+                                        "doubanId": eff_douban,
+                                        "expectedImdbId": db_out.data.imdb_id,
+                                        "suppliedOrResolvedImdbId": eff_imdb,
+                                    }
+                                ],
+                            )
                         douban_data = db_out.data
                         if douban_data.score is not None:
                             douban_rating = MediaRating(
@@ -847,7 +1275,6 @@ class VideoMetadataService:
 
                 # Step 5: Handle missing primary metadata (stale-safe fallback vs 404/504/502)
                 if tmdb_detail is None and douban_data is None:
-                    # Preserve existing valid cache on transient upstream failure!
                     if existing is not None and not existing.is_negative and not existing.degraded and failed_providers:
                         stale_resp = VideoMetadataResponse.model_validate(existing.payload)
                         if imdb_rating is not None:
@@ -878,15 +1305,16 @@ class VideoMetadataService:
                         )
                     if tmdb_not_found or (not failed_providers and self._rt.tmdb_provider.configured):
                         meta.warnings = list(dict.fromkeys([*meta.warnings, "no_results"]))
-                        await self._rt.cache_repo.put(
-                            cache_key=cache_key,
-                            cache_kind="negative",
-                            payload={"notFound": True},
-                            ttl_seconds=self._rt.settings.cache_ttl_negative_hours * 3600,
-                            degraded=False,
-                            is_negative=True,
-                            preserve_valid_cache=True,
-                        )
+                        if not multi_id_unverified:
+                            await self._rt.cache_repo.put(
+                                cache_key=cache_key,
+                                cache_kind="negative",
+                                payload={"notFound": True},
+                                ttl_seconds=self._rt.settings.cache_ttl_negative_hours * 3600,
+                                degraded=False,
+                                is_negative=True,
+                                preserve_valid_cache=True,
+                            )
                         _raise_structured_error(
                             404,
                             "NOT_FOUND",
@@ -949,7 +1377,6 @@ class VideoMetadataService:
                             )
                         )
 
-                # Enrich season_detail with season-specific Douban ID & rating
                 if eff_season is not None:
                     if season_detail is None:
                         season_detail = SeasonDetail(
@@ -994,7 +1421,6 @@ class VideoMetadataService:
                     actors = tmdb_detail.actors or (douban_data.actors if douban_data else [])
                     seasons = [] if eff_season is not None else tmdb_detail.seasons
                 else:
-                    # Douban-only degraded assembly when TMDB is unconfigured/down
                     assert douban_data is not None
                     final_mt = eff_mt or (MediaType.TV if douban_data.media_type_hint == "tv" else MediaType.MOVIE)
                     final_wt = WorkType.TV if final_mt == MediaType.TV else WorkType.MOVIE
@@ -1061,7 +1487,10 @@ class VideoMetadataService:
                     ),
                 )
 
-                # If degraded and an existing complete cache entry exists, preserve the complete entry!
+                # Never cache unverified multi-ID combinations!
+                if multi_id_unverified:
+                    return resp
+
                 ttl_sec = (
                     self._rt.settings.cache_ttl_degraded_hours * 3600
                     if degraded
@@ -1078,7 +1507,6 @@ class VideoMetadataService:
                     preserve_valid_cache=True,
                 )
                 if not written and degraded and existing is not None and not existing.is_negative:
-                    # Keep complete valid fields from existing cache while folding in fresh IMDb rating
                     preserved = VideoMetadataResponse.model_validate(existing.payload)
                     if imdb_rating is not None:
                         preserved.ratings = [r for r in preserved.ratings if r.provider != "imdb"] + [imdb_rating]
@@ -1095,7 +1523,7 @@ class VideoMetadataService:
         return result
 
     # ------------------------------------------------------------------
-    # 4. POST /v1/videos/ratings/batch (Independent ratings refresh)
+    # 4. POST /v1/videos/ratings/batch (Independent ratings refresh with P0 conflict guard)
     # ------------------------------------------------------------------
     async def get_ratings_batch(self, req: VideoRatingsBatchRequest) -> VideoRatingsBatchResponse:
         if len(req.items) > self._rt.settings.ratings_batch_max_items:
@@ -1105,24 +1533,33 @@ class VideoMetadataService:
                 f"Batch size exceeds maximum of {self._rt.settings.ratings_batch_max_items} items.",
             )
 
-        # Step 1: Local SQLite mapping enrichment + single batched IMDb query (< 1ms)
+        # Step 1: Validate local external ID consistency across ALL items BEFORE any fetch or merge!
         resolved_items: list[dict[str, Any]] = []
+        all_conflicts: list[dict[str, Any]] = []
         imdb_ids: list[str] = []
-        for item in req.items:
+
+        for idx, item in enumerate(req.items):
+            chk = await self._validate_local_ids(
+                imdb_id=item.imdb_id,
+                tmdb_id=item.tmdb_id,
+                douban_id=item.douban_id,
+                media_type=item.media_type,
+                season_number=item.season_number,
+            )
+            if chk.conflicts:
+                for c in chk.conflicts:
+                    all_conflicts.append({"itemIndex": idx, "key": item.key, **c})
+                continue
+
+            unverified_multi = chk.is_multi_id and not chk.is_confirmed()
             i_id = item.imdb_id
             d_id = item.douban_id
             t_id = item.tmdb_id
             mt = item.media_type
 
-            if not i_id or not d_id:
-                rows = await self._rt.mapping_repo.find(
-                    imdb_id=i_id,
-                    tmdb_id=t_id,
-                    media_type=mt,
-                    douban_id=d_id,
-                    season_number=item.season_number,
-                )
-                for row in rows:
+            # Only auto-fill missing IDs from local mappings when supplied IDs are consistent & confirmed!
+            if not unverified_multi and (not i_id or not d_id):
+                for row in chk.all_rows_deduped():
                     if not i_id and row.imdb_id:
                         i_id = row.imdb_id
                     if not d_id and row.douban_id:
@@ -1132,10 +1569,11 @@ class VideoMetadataService:
                     if mt is None and row.media_type in ("movie", "tv"):
                         mt = MediaType(row.media_type)
 
-                # If season-specific lookup didn't carry work-level imdbId, borrow imdbId from whole-work row (-1)
                 if not i_id and item.season_number is not None and (t_id is not None or d_id):
-                    whole_rows = await self._rt.mapping_repo.find(
-                        tmdb_id=t_id, media_type=mt, season_number=None
+                    whole_rows = (
+                        await self._rt.mapping_repo.find_by_tmdb(t_id, mt, season_number=None)
+                        if t_id is not None
+                        else []
                     )
                     for row in whole_rows:
                         if row.imdb_id:
@@ -1146,12 +1584,20 @@ class VideoMetadataService:
                 imdb_ids.append(i_id)
             resolved_items.append(
                 {
+                    "idx": idx,
                     "req": item,
                     "imdb_id": i_id,
                     "tmdb_id": t_id,
                     "douban_id": d_id,
                     "media_type": mt,
+                    "unverified_multi": unverified_multi,
                 }
+            )
+
+        if all_conflicts:
+            _raise_conflict_error(
+                "One or more batch items contain conflicting external IDs.",
+                all_conflicts,
             )
 
         imdb_map = await self._rt.imdb_repo.get_ratings_batch(imdb_ids)
@@ -1163,12 +1609,32 @@ class VideoMetadataService:
         any_stale = False
 
         async def _fetch_tmdb_rating(
-            tmdb_id: int, media_type: MediaType, season_number: int | None
+            tmdb_id: int,
+            media_type: MediaType,
+            season_number: int | None,
+            expected_imdb_id: str | None,
+            item_idx: int,
+            item_key: str | None,
         ) -> tuple[MediaRating | None, bool, bool, str | None]:
             season_db = season_api_to_db(season_number)
             r_key = f"video:tmdb_rating:{media_type.value}:{tmdb_id}:s{season_db}"
             cached = await self._rt.cache_repo.get(r_key)
             if not req.refresh and cached is not None and cached.is_fresh() and not cached.is_negative:
+                cached_imdb = cached.payload.get("_verifiedImdbId")
+                if expected_imdb_id and cached_imdb and cached_imdb != expected_imdb_id:
+                    _raise_conflict_error(
+                        "Batch item TMDB ID maps to a different IMDb ID than supplied.",
+                        [
+                            {
+                                "itemIndex": item_idx,
+                                "key": item_key,
+                                "reason": "tmdb_cached_imdb_mismatch",
+                                "tmdbId": tmdb_id,
+                                "expectedImdbId": cached_imdb,
+                                "suppliedImdbId": expected_imdb_id,
+                            }
+                        ],
+                    )
                 self._rt.metrics.record_cache_hit()
                 return MediaRating.model_validate(cached.payload), True, False, None
 
@@ -1179,43 +1645,70 @@ class VideoMetadataService:
 
             self._rt.metrics.record_cache_miss()
 
-            async def _do() -> tuple[MediaRating | None, bool, bool, str | None]:
+            async def _do() -> tuple[MediaRating | None, str | None, bool, bool, str | None]:
                 async with self._rt.metadata_sem:
                     try:
                         rating_obj: MediaRating | None = None
+                        verified_imdb: str | None = None
                         if media_type == MediaType.TV and season_number is not None:
                             s_det = await self._rt.tmdb_provider.get_season_details(tmdb_id, season_number)
                             rating_obj = s_det.ratings[0] if s_det.ratings else None
+                            if expected_imdb_id:
+                                ext = await self._rt.tmdb_provider.get_external_ids(tmdb_id, media_type)
+                                verified_imdb = ext.imdb_id
                         else:
                             det = await self._rt.tmdb_provider.get_details(tmdb_id, media_type)
                             rating_obj = det.rating
+                            verified_imdb = det.external_ids.imdb_id
+
                         if rating_obj is not None:
+                            payload = rating_obj.model_dump(by_alias=True)
+                            if verified_imdb:
+                                payload["_verifiedImdbId"] = verified_imdb
                             await self._rt.cache_repo.put(
                                 cache_key=r_key,
                                 cache_kind="rating",
-                                payload=rating_obj.model_dump(by_alias=True),
+                                payload=payload,
                                 ttl_seconds=self._rt.settings.cache_ttl_douban_rating_days * 86400,
                                 preserve_valid_cache=True,
                             )
-                        return rating_obj, False, False, None
+                        return rating_obj, verified_imdb, False, False, None
                     except ProviderError as exc:
                         warn = "tmdb_timeout" if isinstance(exc, ProviderTimeoutError) else "tmdb_unavailable"
                         if cached is not None and not cached.is_negative:
                             stale_r = MediaRating.model_validate(cached.payload)
                             stale_r.status = "stale"
-                            return stale_r, True, True, warn
-                        return None, False, False, warn
+                            return stale_r, cached.payload.get("_verifiedImdbId"), True, True, warn
+                        return None, None, False, False, warn
 
-            res, _ = await self._rt.singleflight.do(f"sf:{r_key}:r={int(req.refresh)}", _do)
-            return res
+            (rating_obj, verified_imdb, hit, stale, warn), _ = await self._rt.singleflight.do(
+                f"sf:{r_key}:r={int(req.refresh)}", _do
+            )
+            if expected_imdb_id and verified_imdb and verified_imdb != expected_imdb_id:
+                _raise_conflict_error(
+                    "Batch item TMDB ID maps to a different IMDb ID than supplied.",
+                    [
+                        {
+                            "itemIndex": item_idx,
+                            "key": item_key,
+                            "reason": "tmdb_upstream_imdb_mismatch",
+                            "tmdbId": tmdb_id,
+                            "expectedImdbId": verified_imdb,
+                            "suppliedImdbId": expected_imdb_id,
+                        }
+                    ],
+                )
+            return rating_obj, hit, stale, warn
 
         item_responses: list[VideoRatingBatchItemResponse] = []
         for entry in resolved_items:
+            idx = entry["idx"]
             item_req = entry["req"]
             i_id: str | None = entry["imdb_id"]
             t_id: int | None = entry["tmdb_id"]
             d_id: str | None = entry["douban_id"]
             mt: MediaType | None = entry["media_type"]
+            unverified_multi: bool = entry["unverified_multi"]
 
             ratings: list[MediaRating] = []
             item_providers: list[str] = []
@@ -1224,14 +1717,29 @@ class VideoMetadataService:
             item_cache_hit = True
             item_stale = False
 
-            # IMDb local rating
+            if unverified_multi:
+                item_warnings.append("unverified_multi_id_combination")
+
             if i_id and i_id in imdb_map:
                 ratings.append(imdb_map[i_id])
                 item_providers.append("imdb_local")
 
-            # Douban rating (serial-throttled & circuit-broken inside _fetch_douban_subject)
             if req.include_douban and d_id:
                 db_out = await self._fetch_douban_subject(d_id, refresh=req.refresh)
+                if db_out.data is not None and db_out.data.imdb_id and item_req.imdb_id and db_out.data.imdb_id != item_req.imdb_id:
+                    _raise_conflict_error(
+                        "Batch item Douban ID maps to a different IMDb ID than supplied.",
+                        [
+                            {
+                                "itemIndex": idx,
+                                "key": item_req.key,
+                                "reason": "douban_upstream_imdb_mismatch",
+                                "doubanId": d_id,
+                                "expectedImdbId": db_out.data.imdb_id,
+                                "suppliedImdbId": item_req.imdb_id,
+                            }
+                        ],
+                    )
                 if db_out.provider_label:
                     item_providers.append(db_out.provider_label)
                 if not db_out.cache_hit:
@@ -1258,9 +1766,10 @@ class VideoMetadataService:
                         ),
                     )
 
-            # TMDB rating
             if req.include_tmdb and t_id is not None and mt is not None:
-                t_rating, t_hit, t_stale, t_warn = await _fetch_tmdb_rating(t_id, mt, item_req.season_number)
+                t_rating, t_hit, t_stale, t_warn = await _fetch_tmdb_rating(
+                    t_id, mt, item_req.season_number, item_req.imdb_id, idx, item_req.key
+                )
                 if t_rating is not None:
                     ratings.append(t_rating)
                     item_providers.append("tmdb_cache" if t_hit else "tmdb")

@@ -196,6 +196,79 @@ class IdMappingRepository:
             await self._db.conn.commit()
         return len(params)
 
+    async def find_by_imdb(
+        self,
+        imdb_id: str,
+        *,
+        season_number: int | None = None,
+        include_expired: bool = False,
+    ) -> list[MappingRow]:
+        season_db = season_api_to_db(season_number)
+        args: list[object] = [imdb_id.strip().lower(), season_db]
+        where_expr = "imdb_id = ? AND season_number = ?"
+        if not include_expired:
+            where_expr += " AND (expires_at IS NULL OR expires_at > ?)"
+            args.append(utc_now_ts())
+        sql = (
+            "SELECT mapping_key, imdb_id, tmdb_id, media_type, season_number, episode_number, "
+            "douban_id, tvdb_id, source, confidence, verified_at, updated_at, expires_at "
+            f"FROM id_mappings WHERE {where_expr} "
+            "ORDER BY confidence DESC, updated_at DESC"
+        )
+        async with self._db.conn.execute(sql, args) as cursor:
+            return [self._row_to_model(row) async for row in cursor]
+
+    async def find_by_tmdb(
+        self,
+        tmdb_id: int,
+        media_type: MediaType | str | None,
+        *,
+        season_number: int | None = None,
+        include_expired: bool = False,
+    ) -> list[MappingRow]:
+        season_db = season_api_to_db(season_number)
+        norm_media = (
+            media_type.value if isinstance(media_type, MediaType) else (media_type.strip().lower() if media_type else "")
+        )
+        args: list[object]
+        if norm_media:
+            where_expr = "tmdb_id = ? AND media_type = ? AND season_number = ?"
+            args = [tmdb_id, norm_media, season_db]
+        else:
+            where_expr = "tmdb_id = ? AND season_number = ?"
+            args = [tmdb_id, season_db]
+        if not include_expired:
+            where_expr += " AND (expires_at IS NULL OR expires_at > ?)"
+            args.append(utc_now_ts())
+        sql = (
+            "SELECT mapping_key, imdb_id, tmdb_id, media_type, season_number, episode_number, "
+            "douban_id, tvdb_id, source, confidence, verified_at, updated_at, expires_at "
+            f"FROM id_mappings WHERE {where_expr} "
+            "ORDER BY confidence DESC, updated_at DESC"
+        )
+        async with self._db.conn.execute(sql, args) as cursor:
+            return [self._row_to_model(row) async for row in cursor]
+
+    async def find_by_douban(
+        self,
+        douban_id: str,
+        *,
+        include_expired: bool = False,
+    ) -> list[MappingRow]:
+        args: list[object] = [douban_id.strip()]
+        where_expr = "douban_id = ?"
+        if not include_expired:
+            where_expr += " AND (expires_at IS NULL OR expires_at > ?)"
+            args.append(utc_now_ts())
+        sql = (
+            "SELECT mapping_key, imdb_id, tmdb_id, media_type, season_number, episode_number, "
+            "douban_id, tvdb_id, source, confidence, verified_at, updated_at, expires_at "
+            f"FROM id_mappings WHERE {where_expr} "
+            "ORDER BY confidence DESC, updated_at DESC"
+        )
+        async with self._db.conn.execute(sql, args) as cursor:
+            return [self._row_to_model(row) async for row in cursor]
+
     async def find(
         self,
         *,
@@ -206,45 +279,32 @@ class IdMappingRepository:
         season_number: int | None = None,
         include_expired: bool = False,
     ) -> list[MappingRow]:
-        """Lookup matching mapping rows respecting seasonNumber (-1 for whole work, 0=Specials, >=1=season)."""
-        season_db = season_api_to_db(season_number)
-        now_ts = utc_now_ts()
-        clauses: list[str] = []
-        args: list[object] = []
+        """Lookup matching mapping rows respecting seasonNumber (-1 for whole work, 0=Specials, >=1=season).
 
+        Callers supplying multiple external IDs MUST validate consistency across per-ID lookups
+        (`find_by_imdb`, `find_by_tmdb`, `find_by_douban`) instead of blindly merging OR results.
+        """
+        seen: set[str] = set()
+        merged: list[MappingRow] = []
         if imdb_id:
-            clauses.append("(imdb_id = ? AND season_number = ?)")
-            args.extend([imdb_id.strip().lower(), season_db])
+            for r in await self.find_by_imdb(imdb_id, season_number=season_number, include_expired=include_expired):
+                if r.mapping_key not in seen:
+                    seen.add(r.mapping_key)
+                    merged.append(r)
         if tmdb_id is not None:
-            norm_media = (
-                media_type.value if isinstance(media_type, MediaType) else (media_type.strip().lower() if media_type else "")
-            )
-            if norm_media:
-                clauses.append("(tmdb_id = ? AND media_type = ? AND season_number = ?)")
-                args.extend([tmdb_id, norm_media, season_db])
-            else:
-                clauses.append("(tmdb_id = ? AND season_number = ?)")
-                args.extend([tmdb_id, season_db])
+            for r in await self.find_by_tmdb(
+                tmdb_id, media_type, season_number=season_number, include_expired=include_expired
+            ):
+                if r.mapping_key not in seen:
+                    seen.add(r.mapping_key)
+                    merged.append(r)
         if douban_id:
-            clauses.append("(douban_id = ?)")
-            args.append(douban_id.strip())
-
-        if not clauses:
-            return []
-
-        where_expr = "(" + " OR ".join(clauses) + ")"
-        if not include_expired:
-            where_expr += " AND (expires_at IS NULL OR expires_at > ?)"
-            args.append(now_ts)
-
-        sql = (
-            "SELECT mapping_key, imdb_id, tmdb_id, media_type, season_number, episode_number, "
-            "douban_id, tvdb_id, source, confidence, verified_at, updated_at, expires_at "
-            f"FROM id_mappings WHERE {where_expr} "
-            "ORDER BY confidence DESC, updated_at DESC"
-        )
-        async with self._db.conn.execute(sql, args) as cursor:
-            return [self._row_to_model(row) async for row in cursor]
+            for r in await self.find_by_douban(douban_id, include_expired=include_expired):
+                if r.mapping_key not in seen:
+                    seen.add(r.mapping_key)
+                    merged.append(r)
+        merged.sort(key=lambda r: (r.confidence, r.updated_at), reverse=True)
+        return merged
 
     async def find_seasons_for_work(
         self,
