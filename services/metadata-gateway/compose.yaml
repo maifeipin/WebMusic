@@ -1,0 +1,39 @@
+# ==============================================================================
+# MediaMetadataGateway Standalone Docker Compose
+# Deployed independently on media (10.67.89.105:8095) with persistent /data volume
+# ==============================================================================
+
+services:
+  metadata-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${GATEWAY_IMAGE:-media-metadata-gateway:latest}
+    container_name: metadata-gateway
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - DATA_DIR=/data
+      - SQLITE_DB_PATH=/data/metadata.db
+      - IMAGE_CACHE_DIR=/data/image_cache
+      - WIKIDATA_SEED_PATH=/app/seeds/wikidata_video_seed.tsv
+    ports:
+      # Safe default binds 127.0.0.1; set GATEWAY_BIND_IP=10.67.89.105 in media .env for LAN access
+      - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_PORT:-8095}:8095"
+    volumes:
+      # Persistent host storage for SQLite WAL (/data/metadata.db) and disk image cache (/data/image_cache)
+      - "${GATEWAY_DATA_DIR:-./data}:/data"
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"

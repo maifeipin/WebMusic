@@ -26,6 +26,7 @@ from metadata_gateway.core.security import (
 )
 from metadata_gateway.core.singleflight import SingleFlight
 from metadata_gateway.domains.video.service import VideoMetadataService
+from metadata_gateway.images.proxy_service import ImageProxyService
 from metadata_gateway.providers.douban import create_douban_provider
 from metadata_gateway.providers.imdb_tsv import ImdbTsvSyncer
 from metadata_gateway.providers.tmdb import TmdbProvider
@@ -70,8 +71,8 @@ class GatewayRuntime:
         self.douban_provider = create_douban_provider(settings)
         self.video_service = VideoMetadataService(self)
 
-        # Plugged in during 3.3C-5
-        self.image_proxy: Any = None
+        # SSRF-safe disk-cached image proxy (3.3C-5)
+        self.image_proxy = ImageProxyService(self)
 
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._initialized: bool = False

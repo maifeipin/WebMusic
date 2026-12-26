@@ -13,21 +13,26 @@ from metadata_gateway import SERVICE_NAME, __version__
 from metadata_gateway.api.router import api_router
 from metadata_gateway.config import Settings
 from metadata_gateway.core.schemas import ErrorDetail, ErrorResponse
+from metadata_gateway.core.security import validate_mcp_headers
+from metadata_gateway.mcp.server import build_mcp_server, create_mcp_http_app
 from metadata_gateway.runtime import GatewayRuntime
 
 
 def create_app(settings: Settings | None = None, runtime: GatewayRuntime | None = None) -> FastAPI:
-    """Create the MediaMetadataGateway FastAPI application."""
+    """Create the MediaMetadataGateway FastAPI application with mounted FastMCP server at /mcp."""
     cfg = settings or (runtime.settings if runtime is not None else Settings())
     rt = runtime or GatewayRuntime(cfg)
+    mcp_server = build_mcp_server(rt)
+    mcp_http_app = create_mcp_http_app(mcp_server)
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         await rt.startup()
-        try:
-            yield
-        finally:
-            await rt.shutdown()
+        async with mcp_http_app.lifespan(app_instance):
+            try:
+                yield
+            finally:
+                await rt.shutdown()
 
     app = FastAPI(
         title=SERVICE_NAME,
@@ -48,10 +53,22 @@ def create_app(settings: Settings | None = None, runtime: GatewayRuntime | None 
     app.state.settings = cfg
     app.state.started_at = rt.started_at
     app.state.runtime = rt
+    app.state.mcp_server = mcp_server
 
     @app.middleware("http")
-    async def _metrics_middleware(request: Request, call_next: Any) -> Response:
+    async def _auth_and_metrics_middleware(request: Request, call_next: Any) -> Response:
         start = time.perf_counter()
+        if request.url.path == "/mcp" or request.url.path.startswith("/mcp/"):
+            ok, status_code, message = validate_mcp_headers(dict(request.headers), cfg)
+            if not ok:
+                code_map = {401: "UNAUTHORIZED", 403: "FORBIDDEN", 503: "MCP_AUTH_UNCONFIGURED"}
+                payload = ErrorResponse(
+                    error=ErrorDetail(code=code_map.get(status_code, "UNAUTHORIZED"), message=message)
+                ).model_dump(by_alias=True)
+                elapsed_ms = (time.perf_counter() - start) * 1000.0
+                rt.metrics.record_request(f"{request.method} /mcp", elapsed_ms)
+                return JSONResponse(status_code=status_code, content=payload)
+
         response = await call_next(request)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         route = request.scope.get("route")
@@ -89,6 +106,7 @@ def create_app(settings: Settings | None = None, runtime: GatewayRuntime | None 
         return JSONResponse(status_code=400, content=payload)
 
     app.include_router(api_router)
+    app.mount("/mcp", mcp_http_app)
     return app
 
 
