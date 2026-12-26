@@ -1,9 +1,25 @@
 using SMBLibrary;
 using SMBLibrary.Client;
 using System.Net;
+using System.Net.Sockets;
 using WebMusic.Backend.Models;
 
 namespace WebMusic.Backend.Services;
+
+public enum SmbOpenFailureKind
+{
+    None = 0,
+    NotFound = 1,
+    AccessDenied = 2,
+    ConnectionOrSession = 3,
+    Other = 4
+}
+
+public sealed record SmbOpenFileResult(
+    Stream? Stream,
+    SmbOpenFailureKind FailureKind = SmbOpenFailureKind.None,
+    NTStatus? Status = null,
+    string? ErrorMessage = null);
 
 public interface ISmbService
 {
@@ -12,6 +28,15 @@ public interface ISmbService
     IEnumerable<string> ListFiles(ScanSource source, string relativePath);
     List<BrowsableItem> ListContents(StorageCredential credential, string path);
     Stream? OpenFile(ScanSource source, string filePath);
+    SmbOpenFileResult OpenFileWithResult(ScanSource source, string filePath)
+    {
+        // Safe default for legacy mocks: an untyped null never pretends to be NotFound,
+        // preventing accidental historical-path fallback on permission or network errors.
+        var stream = OpenFile(source, filePath);
+        return stream != null
+            ? new SmbOpenFileResult(stream, SmbOpenFailureKind.None, NTStatus.STATUS_SUCCESS)
+            : new SmbOpenFileResult(null, SmbOpenFailureKind.Other, null, "legacy OpenFile returned null");
+    }
     Stream? OpenWriteFile(ScanSource source, string filePath);
     bool CreateDirectory(ScanSource source, string dirPath);
     bool Delete(ScanSource source, string path, bool isDirectory);
@@ -442,23 +467,54 @@ public class SmbService : ISmbService
         return files;
     }
 
-    public Stream? OpenFile(ScanSource source, string filePath)
+    public Stream? OpenFile(ScanSource source, string filePath) =>
+        OpenFileWithResult(source, filePath).Stream;
+
+    public SmbOpenFileResult OpenFileWithResult(ScanSource source, string filePath)
     {
-        if (Connect(source, out var client, out var fileStore))
+        if (!Connect(source, out var client, out var fileStore))
         {
-             try 
-             {
-                 // Convert to backslash for SMB
-                 return new SmbFileStream(client, fileStore, filePath.Replace('/', '\\'));
-             }
-             catch (Exception ex)
-             {
-                 _logger.LogError($"OpenFile Exception: {ex.Message}");
-                 client.Disconnect();
-                 return null;
-             }
+            return new SmbOpenFileResult(
+                null,
+                SmbOpenFailureKind.ConnectionOrSession,
+                null,
+                "SMB connect failed");
         }
-        return null;
+
+        try
+        {
+            // Convert to backslash for SMB
+            var stream = new SmbFileStream(client, fileStore, filePath.Replace('/', '\\'));
+            return new SmbOpenFileResult(stream, SmbOpenFailureKind.None, NTStatus.STATUS_SUCCESS);
+        }
+        catch (SmbStatusException ex)
+        {
+            _logger.LogError(
+                "OpenFile SMB status failure: source={SourceId} path={Path} status={Status}",
+                source.Id, filePath, ex.Status);
+            try { client.Disconnect(); } catch { /* ignore teardown error */ }
+
+            var kind = SmbSessionErrorClassifier.IsNotFound(ex.Status)
+                ? SmbOpenFailureKind.NotFound
+                : SmbSessionErrorClassifier.IsAccessDenied(ex.Status)
+                    ? SmbOpenFailureKind.AccessDenied
+                    : SmbSessionErrorClassifier.IsSessionSuspect(ex.Status)
+                        ? SmbOpenFailureKind.ConnectionOrSession
+                        : SmbOpenFailureKind.Other;
+
+            return new SmbOpenFileResult(null, kind, ex.Status, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError($"OpenFile Exception: {ex.Message}");
+            try { client.Disconnect(); } catch { /* ignore teardown error */ }
+
+            var kind = ex is IOException or SocketException or TimeoutException
+                ? SmbOpenFailureKind.ConnectionOrSession
+                : SmbOpenFailureKind.Other;
+
+            return new SmbOpenFileResult(null, kind, null, ex.Message);
+        }
     }
 
     public Stream? OpenWriteFile(ScanSource source, string filePath)
@@ -627,7 +683,7 @@ public class SmbFileStream : Stream
 
         var status = _store.CreateFile(out _handle, out _, path, am, SMBLibrary.FileAttributes.Normal, shareAccess, cd, CreateOptions.FILE_NON_DIRECTORY_FILE, null);
         
-        if (status != NTStatus.STATUS_SUCCESS) throw new FileNotFoundException($"SMB CreateFile failed ({access}): " + status);
+        if (status != NTStatus.STATUS_SUCCESS) throw new SmbStatusException(status, $"CreateFile ({access})");
         
         if (access == FileAccess.Read)
         {

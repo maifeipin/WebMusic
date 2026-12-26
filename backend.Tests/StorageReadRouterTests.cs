@@ -1317,7 +1317,7 @@ public class StorageReadRouterTests
         }
         Assert.Equal(0, probe.InvalidateCount);
 
-        // 2. SMB 模式：主路径 media\sharedata\... 失败时，自动回落到同共享根 sharedata\...
+        // 2. SMB 模式：主路径明确返回 NotFound（STATUS_OBJECT_PATH_NOT_FOUND）时，回落到同共享根 sharedata\...
         var smbRouter = new StorageReadRouter(
             new StorageReadOptions { Mode = StorageReadMode.Smb },
             probe,
@@ -1325,13 +1325,13 @@ public class StorageReadRouterTests
         var smbCalls = new List<string>();
         var mockSmbFallback = new Mock<ISmbService>();
         mockSmbFallback
-            .Setup(s => s.OpenFile(source, It.IsAny<string>()))
+            .Setup(s => s.OpenFileWithResult(source, It.IsAny<string>()))
             .Returns((ScanSource _, string p) =>
             {
                 smbCalls.Add(p);
                 return string.Equals(p, @"sharedata\MOVIE\Hot\Ancient.E01.mkv", StringComparison.OrdinalIgnoreCase)
-                    ? new MemoryStream(payload)
-                    : null;
+                    ? new SmbOpenFileResult(new MemoryStream(payload), SmbOpenFailureKind.None, NTStatus.STATUS_SUCCESS)
+                    : new SmbOpenFileResult(null, SmbOpenFailureKind.NotFound, NTStatus.STATUS_OBJECT_PATH_NOT_FOUND);
             });
 
         var smbRes = smbRouter.OpenFile(source, media, mockSmbFallback.Object);
@@ -1364,6 +1364,220 @@ public class StorageReadRouterTests
         };
         Assert.False(StoragePathMapper.ResolveShareRootFallbackLocalPath(source, wrongShareMedia, CreateSource22Mapping(mountRoot.Path, 21), mountRoot.Path).Success);
         Assert.False(StoragePathMapper.TryResolveShareRootFallbackSmbPath(source, wrongShareMedia, "media\\sharedata\\MOVIE\\Hot\\Ancient.E01.mkv", out _));
+    }
+
+    [Theory]
+    [InlineData(SmbOpenFailureKind.AccessDenied, NTStatus.STATUS_ACCESS_DENIED)]
+    [InlineData(SmbOpenFailureKind.AccessDenied, NTStatus.STATUS_SHARING_VIOLATION)]
+    [InlineData(SmbOpenFailureKind.ConnectionOrSession, NTStatus.STATUS_IO_TIMEOUT)]
+    [InlineData(SmbOpenFailureKind.ConnectionOrSession, NTStatus.STATUS_NETWORK_NAME_DELETED)]
+    [InlineData(SmbOpenFailureKind.ConnectionOrSession, NTStatus.STATUS_USER_SESSION_DELETED)]
+    [InlineData(SmbOpenFailureKind.Other, NTStatus.STATUS_DATA_ERROR)]
+    public void OpenFile_SmbHistoricalFallback_NeverReadsSameNamedFallbackOnNonNotFoundFailures(
+        SmbOpenFailureKind failureKind,
+        NTStatus status)
+    {
+        var source = CreateSource22();
+        var endpoint = new StorageEndpoint
+        {
+            Id = 21,
+            Host = Source22Host,
+            ShareName = Source22Share,
+            BasePath = "DataSync/media"
+        };
+        var media = new MediaFile
+        {
+            Id = 50001,
+            ScanSourceId = 22,
+            StorageEndpointId = 21,
+            StorageEndpoint = endpoint,
+            FilePath = "sharedata/same-name.mkv",
+            RelativePath = "sharedata/same-name.mkv"
+        };
+
+        var smbCalls = new List<string>();
+        var mockSmb = new Mock<ISmbService>();
+        mockSmb
+            .Setup(s => s.OpenFileWithResult(source, It.IsAny<string>()))
+            .Returns((ScanSource _, string p) =>
+            {
+                smbCalls.Add(p);
+                // Even though a same-named readable file exists at share root, non-NotFound primary
+                // failures MUST NEVER trigger fallback reads.
+                if (string.Equals(p, @"sharedata\same-name.mkv", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new SmbOpenFileResult(new MemoryStream("WRONG_FALLBACK"u8.ToArray()), SmbOpenFailureKind.None, NTStatus.STATUS_SUCCESS);
+                }
+                return new SmbOpenFileResult(null, failureKind, status, $"simulated {status}");
+            });
+
+        var router = new StorageReadRouter(
+            new StorageReadOptions { Mode = StorageReadMode.Smb },
+            new TrackingMountProbe(System.IO.Path.GetTempPath()),
+            NullLogger<StorageReadRouter>.Instance);
+
+        var result = router.OpenFile(source, media, mockSmb.Object);
+        Assert.Null(result);
+        Assert.Single(smbCalls, @"media\sharedata\same-name.mkv");
+    }
+
+    [Fact]
+    public void OpenFile_LocalPrimaryTakesPrecedenceOverSameNamedFallback_AndAccessDeniedNeverReadsLocalFallback()
+    {
+        using var mountRoot = new TempDir();
+        var primaryDir = System.IO.Path.Combine(mountRoot.Path, "media", "sharedata");
+        var fallbackDir = System.IO.Path.Combine(mountRoot.Path, "sharedata");
+        Directory.CreateDirectory(primaryDir);
+        Directory.CreateDirectory(fallbackDir);
+
+        var primaryPath = System.IO.Path.Combine(primaryDir, "same.mkv");
+        var fallbackPath = System.IO.Path.Combine(fallbackDir, "same.mkv");
+        var primaryBytes = "PRIMARY_CORRECT"u8.ToArray();
+        var fallbackBytes = "FALLBACK_WRONG"u8.ToArray();
+        File.WriteAllBytes(primaryPath, primaryBytes);
+        File.WriteAllBytes(fallbackPath, fallbackBytes);
+
+        var source = CreateSource22();
+        var endpoint = new StorageEndpoint
+        {
+            Id = 21,
+            Host = Source22Host,
+            ShareName = Source22Share,
+            BasePath = "DataSync/media"
+        };
+        var media = new MediaFile
+        {
+            Id = 50002,
+            ScanSourceId = 22,
+            StorageEndpointId = 21,
+            StorageEndpoint = endpoint,
+            FilePath = "sharedata/same.mkv",
+            RelativePath = "sharedata/same.mkv"
+        };
+
+        var options = new StorageReadOptions
+        {
+            Mode = StorageReadMode.Auto,
+            LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path, storageEndpointId: 21) }
+        };
+
+        // 1. Both primary and fallback exist: must open primary, never fallback.
+        var normalRouter = new StorageReadRouter(options, new TrackingMountProbe(mountRoot.Path), NullLogger<StorageReadRouter>.Instance);
+        var strictSmb = new Mock<ISmbService>(MockBehavior.Strict);
+        using (var opened = normalRouter.OpenFile(source, media, strictSmb.Object)?.Stream)
+        {
+            Assert.NotNull(opened);
+            using var ms = new MemoryStream();
+            opened!.CopyTo(ms);
+            Assert.Equal(primaryBytes, ms.ToArray());
+        }
+
+        // 2. Local primary throws UnauthorizedAccessException: must NOT open local fallback, and SMB AccessDenied must NOT open SMB fallback.
+        var localAttemptedPaths = new List<string>();
+        var denyingRouter = new StorageReadRouter(
+            options,
+            new TrackingMountProbe(mountRoot.Path),
+            NullLogger<StorageReadRouter>.Instance,
+            localStreamFactory: p =>
+            {
+                localAttemptedPaths.Add(p);
+                throw new UnauthorizedAccessException("permission denied on primary");
+            });
+
+        var smbCalls = new List<string>();
+        var denyingSmb = new Mock<ISmbService>();
+        denyingSmb
+            .Setup(s => s.OpenFileWithResult(source, It.IsAny<string>()))
+            .Returns((ScanSource _, string p) =>
+            {
+                smbCalls.Add(p);
+                return new SmbOpenFileResult(null, SmbOpenFailureKind.AccessDenied, NTStatus.STATUS_ACCESS_DENIED);
+            });
+
+        var deniedResult = denyingRouter.OpenFile(source, media, denyingSmb.Object);
+        Assert.Null(deniedResult);
+        Assert.Single(localAttemptedPaths);
+        Assert.EndsWith(System.IO.Path.Combine("media", "sharedata", "same.mkv"), localAttemptedPaths[0]);
+        Assert.Single(smbCalls, @"media\sharedata\same.mkv");
+    }
+
+    [Fact]
+    public void OpenReadSession_SmbHistoricalFallback_OnlyTriggersOnExplicitNotFoundStatus()
+    {
+        var source = CreateSource22();
+        var endpoint = new StorageEndpoint
+        {
+            Id = 21,
+            Host = Source22Host,
+            ShareName = Source22Share,
+            BasePath = "DataSync/media"
+        };
+        var media = new MediaFile
+        {
+            Id = 50003,
+            ScanSourceId = 22,
+            StorageEndpointId = 21,
+            StorageEndpoint = endpoint,
+            FilePath = "sharedata/ep01.mkv",
+            RelativePath = "sharedata/ep01.mkv"
+        };
+
+        var fakeSmb = new FakeSmbService();
+        var options = new StorageReadOptions { Mode = StorageReadMode.Smb };
+
+        // Case A: Explicit STATUS_OBJECT_PATH_NOT_FOUND -> fallback allowed & succeeds
+        var notFoundCalls = new List<string>();
+        var routerNotFound = new StorageReadRouter(
+            options,
+            new TrackingMountProbe(System.IO.Path.GetTempPath()),
+            NullLogger<StorageReadRouter>.Instance,
+            smbStreamFactory: (_, path) =>
+            {
+                notFoundCalls.Add(path);
+                if (string.Equals(path, @"sharedata\ep01.mkv", StringComparison.OrdinalIgnoreCase))
+                    return new MemoryStream("FALLBACK_OK"u8.ToArray());
+                throw new SmbStatusException(NTStatus.STATUS_OBJECT_PATH_NOT_FOUND, "CreateFile");
+            });
+        using (var session = routerNotFound.OpenReadSession(source, fakeSmb, CancellationToken.None))
+        {
+            Assert.True(session.EnsureReady("test"));
+            var res = session.OpenRead(media);
+            Assert.Equal(@"sharedata\ep01.mkv", res.ResolvedPath);
+            res.Stream.Dispose();
+        }
+        Assert.Equal(new[] { @"media\sharedata\ep01.mkv", @"sharedata\ep01.mkv" }, notFoundCalls);
+
+        // Case B: Permission error / Timeout / Generic IOException -> NEVER falls back to same-named file
+        Exception[] blockedExceptions =
+        {
+            new SmbStatusException(NTStatus.STATUS_ACCESS_DENIED, "CreateFile"),
+            new SmbStatusException(NTStatus.STATUS_IO_TIMEOUT, "CreateFile"),
+            new SmbStatusException(NTStatus.STATUS_NETWORK_NAME_DELETED, "CreateFile"),
+            new SmbStatusException(NTStatus.STATUS_USER_SESSION_DELETED, "CreateFile"),
+            new IOException("socket reset by peer")
+        };
+
+        foreach (var exToThrow in blockedExceptions)
+        {
+            var calls = new List<string>();
+            var routerBlocked = new StorageReadRouter(
+                options,
+                new TrackingMountProbe(System.IO.Path.GetTempPath()),
+                NullLogger<StorageReadRouter>.Instance,
+                smbStreamFactory: (_, path) =>
+                {
+                    calls.Add(path);
+                    if (string.Equals(path, @"sharedata\ep01.mkv", StringComparison.OrdinalIgnoreCase))
+                        return new MemoryStream("WRONG_FALLBACK"u8.ToArray());
+                    throw exToThrow;
+                });
+
+            using var session = routerBlocked.OpenReadSession(source, fakeSmb, CancellationToken.None);
+            Assert.True(session.EnsureReady("test"));
+            var thrown = Assert.Throws(exToThrow.GetType(), () => session.OpenRead(media));
+            Assert.Same(exToThrow, thrown);
+            Assert.Single(calls, @"media\sharedata\ep01.mkv");
+        }
     }
 
     private sealed class DynamicMountProbe : IMountProbe

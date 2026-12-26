@@ -22,8 +22,29 @@ public static class SmbSessionErrorClassifier
         "STATUS_UNEXPECTED_NETWORK_ERROR"
     };
 
+    private static readonly HashSet<NTStatus> NotFoundStatuses = new()
+    {
+        NTStatus.STATUS_OBJECT_NAME_NOT_FOUND,
+        NTStatus.STATUS_OBJECT_PATH_NOT_FOUND,
+        NTStatus.STATUS_NO_SUCH_FILE
+    };
+
+    private static readonly HashSet<NTStatus> AccessDeniedStatuses = new()
+    {
+        NTStatus.STATUS_ACCESS_DENIED,
+        NTStatus.STATUS_SHARING_VIOLATION,
+        NTStatus.STATUS_PRIVILEGE_NOT_HELD,
+        NTStatus.STATUS_LOGON_FAILURE
+    };
+
     public static bool IsSessionSuspect(NTStatus status) =>
         SessionSuspectStatuses.Contains(status.ToString());
+
+    public static bool IsNotFound(NTStatus status) =>
+        NotFoundStatuses.Contains(status);
+
+    public static bool IsAccessDenied(NTStatus status) =>
+        AccessDeniedStatuses.Contains(status);
 }
 
 /// <summary>

@@ -29,6 +29,17 @@ public class PlaylistController : ControllerBase
         return 0;
     }
 
+    private static string NormalizeParentPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+        var norm = path.Trim().Replace('\\', '/');
+        if (norm.StartsWith("smb://", StringComparison.OrdinalIgnoreCase))
+        {
+            return "smb://" + norm.Substring(6).Trim('/');
+        }
+        return norm.Trim('/');
+    }
+
     // GET: api/playlist?type=normal|shared|all
     [HttpGet]
     public async Task<ActionResult<IEnumerable<object>>> GetPlaylists([FromQuery] string type = "normal")
@@ -94,19 +105,23 @@ public class PlaylistController : ControllerBase
         if (playlist == null) return NotFound();
 
         var songs = playlist.PlaylistSongs
-            .Where(ps => ps.MediaFile != null)
+            .Where(ps => ps.MediaFile != null && !ps.MediaFile.IsDeleted)
             .OrderBy(ps => ps.AddedAt)
-            .Select(ps => new 
+            .Select(ps => new
             {
                 ps.Id, // PlaylistSong ID (for removal)
-                Song = new {
-                    ps.MediaFile.Id,
+                Song = new
+                {
+                    ps.MediaFile!.Id,
+                    ps.MediaFile.ScanSourceId,
+                    ParentPath = NormalizeParentPath(ps.MediaFile.ParentPath),
                     ps.MediaFile.Title,
                     ps.MediaFile.Artist,
                     ps.MediaFile.Album,
                     ps.MediaFile.Genre,
                     ps.MediaFile.FilePath,
                     ps.MediaFile.CoverArt,
+                    MediaType = MediaFileFilter.GetMediaType(ps.MediaFile.FilePath),
                     ps.MediaFile.SizeBytes,
                     ps.MediaFile.Container,
                     ps.MediaFile.AudioCodec,

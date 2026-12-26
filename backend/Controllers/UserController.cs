@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Models;
+using WebMusic.Backend.Services;
 using System.Security.Claims;
 
 namespace WebMusic.Backend.Controllers;
@@ -17,6 +18,27 @@ public class UserController : ControllerBase
     public UserController(AppDbContext context)
     {
         _context = context;
+    }
+
+    private static string NormalizeParentPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+        var norm = path.Trim().Replace('\\', '/');
+        if (norm.StartsWith("smb://", StringComparison.OrdinalIgnoreCase))
+        {
+            return "smb://" + norm.Substring(6).Trim('/');
+        }
+        return norm.Trim('/');
+    }
+
+    private static bool MatchesMediaType(string? filePath, string? mediaType)
+    {
+        if (string.IsNullOrWhiteSpace(mediaType) || mediaType.Equals("all", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        var actual = MediaFileFilter.GetMediaType(filePath ?? string.Empty);
+        return actual.Equals(mediaType.Trim(), StringComparison.OrdinalIgnoreCase);
     }
 
     private int GetUserId()
@@ -71,19 +93,23 @@ public class UserController : ControllerBase
         var userId = GetUserId();
         var query = _context.PlayHistories
             .Include(h => h.MediaFile)
-            .Where(h => h.UserId == userId)
-            .OrderByDescending(h => h.PlayedAt);
+            .Where(h => h.UserId == userId && h.MediaFile != null && !h.MediaFile.IsDeleted)
+            .OrderByDescending(h => h.PlayedAt)
+            .ThenByDescending(h => h.Id);
 
         var total = await query.CountAsync();
-        var items = await query
+        var rawItems = await query
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
-            .Select(h => new 
+            .Select(h => new
             {
                 h.MediaFileId,
                 h.PlayedAt,
-                MediaFile = new {
+                MediaFile = new
+                {
                     h.MediaFile!.Id,
+                    h.MediaFile.ScanSourceId,
+                    h.MediaFile.ParentPath,
                     h.MediaFile.Title,
                     h.MediaFile.Artist,
                     h.MediaFile.Album,
@@ -102,7 +128,53 @@ public class UserController : ControllerBase
             })
             .ToListAsync();
 
+        var items = rawItems.Select(h => new
+        {
+            h.MediaFileId,
+            h.PlayedAt,
+            MediaFile = new
+            {
+                h.MediaFile.Id,
+                h.MediaFile.ScanSourceId,
+                ParentPath = NormalizeParentPath(h.MediaFile.ParentPath),
+                h.MediaFile.Title,
+                h.MediaFile.Artist,
+                h.MediaFile.Album,
+                h.MediaFile.Genre,
+                h.MediaFile.Duration,
+                h.MediaFile.FilePath,
+                h.MediaFile.CoverArt,
+                MediaType = MediaFileFilter.GetMediaType(h.MediaFile.FilePath),
+                h.MediaFile.SizeBytes,
+                h.MediaFile.Container,
+                h.MediaFile.AudioCodec,
+                h.MediaFile.BitrateKbps,
+                h.MediaFile.SampleRateHz,
+                h.MediaFile.BitDepth,
+                h.MediaFile.Channels
+            }
+        }).ToList();
+
         return Ok(new { total, page, pageSize, items });
+    }
+
+    [HttpGet("history/ids")]
+    public async Task<IActionResult> GetHistoryIds([FromQuery] string? mediaType = null)
+    {
+        var userId = GetUserId();
+        var rows = await _context.PlayHistories
+            .Include(h => h.MediaFile)
+            .Where(h => h.UserId == userId && h.MediaFile != null && !h.MediaFile.IsDeleted)
+            .OrderByDescending(h => h.PlayedAt)
+            .ThenByDescending(h => h.Id)
+            .Select(h => new { h.MediaFileId, h.MediaFile!.FilePath })
+            .ToListAsync();
+
+        var ids = rows
+            .Where(r => MatchesMediaType(r.FilePath, mediaType))
+            .Select(r => r.MediaFileId)
+            .ToList();
+        return Ok(ids);
     }
 
     // --- Favorites ---
@@ -140,19 +212,23 @@ public class UserController : ControllerBase
         var userId = GetUserId();
         var query = _context.Favorites
             .Include(f => f.MediaFile)
-            .Where(f => f.UserId == userId)
-            .OrderByDescending(f => f.CreatedAt);
+            .Where(f => f.UserId == userId && f.MediaFile != null && !f.MediaFile.IsDeleted)
+            .OrderByDescending(f => f.CreatedAt)
+            .ThenByDescending(f => f.Id);
 
         var total = await query.CountAsync();
-        var items = await query
+        var rawItems = await query
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
-            .Select(f => new 
+            .Select(f => new
             {
                 f.MediaFileId,
                 f.CreatedAt,
-                MediaFile = new {
+                MediaFile = new
+                {
                     f.MediaFile!.Id,
+                    f.MediaFile.ScanSourceId,
+                    f.MediaFile.ParentPath,
                     f.MediaFile.Title,
                     f.MediaFile.Artist,
                     f.MediaFile.Album,
@@ -171,17 +247,52 @@ public class UserController : ControllerBase
             })
             .ToListAsync();
 
+        var items = rawItems.Select(f => new
+        {
+            f.MediaFileId,
+            f.CreatedAt,
+            MediaFile = new
+            {
+                f.MediaFile.Id,
+                f.MediaFile.ScanSourceId,
+                ParentPath = NormalizeParentPath(f.MediaFile.ParentPath),
+                f.MediaFile.Title,
+                f.MediaFile.Artist,
+                f.MediaFile.Album,
+                f.MediaFile.Genre,
+                f.MediaFile.Duration,
+                f.MediaFile.FilePath,
+                f.MediaFile.CoverArt,
+                MediaType = MediaFileFilter.GetMediaType(f.MediaFile.FilePath),
+                f.MediaFile.SizeBytes,
+                f.MediaFile.Container,
+                f.MediaFile.AudioCodec,
+                f.MediaFile.BitrateKbps,
+                f.MediaFile.SampleRateHz,
+                f.MediaFile.BitDepth,
+                f.MediaFile.Channels
+            }
+        }).ToList();
+
         return Ok(new { total, page, pageSize, items });
     }
     
     [HttpGet("favorites/ids")]
-    public async Task<IActionResult> GetFavoriteIds()
+    public async Task<IActionResult> GetFavoriteIds([FromQuery] string? mediaType = null)
     {
         var userId = GetUserId();
-        var ids = await _context.Favorites
-            .Where(f => f.UserId == userId)
-            .Select(f => f.MediaFileId)
+        var rows = await _context.Favorites
+            .Include(f => f.MediaFile)
+            .Where(f => f.UserId == userId && f.MediaFile != null && !f.MediaFile.IsDeleted)
+            .OrderByDescending(f => f.CreatedAt)
+            .ThenByDescending(f => f.Id)
+            .Select(f => new { f.MediaFileId, f.MediaFile!.FilePath })
             .ToListAsync();
+
+        var ids = rows
+            .Where(r => MatchesMediaType(r.FilePath, mediaType))
+            .Select(r => r.MediaFileId)
+            .ToList();
         return Ok(ids);
     }
 
@@ -195,13 +306,15 @@ public class UserController : ControllerBase
         var historyCount = await _context.PlayHistories.CountAsync(h => h.UserId == userId);
         var favoriteCount = await _context.Favorites.CountAsync(f => f.UserId == userId);
 
-        var historyTop10 = await _context.PlayHistories
+        var historyTop10 = (await _context.PlayHistories
             .Include(h => h.MediaFile)
-            .Where(h => h.UserId == userId)
+            .Where(h => h.UserId == userId && h.MediaFile != null && !h.MediaFile.IsDeleted)
             .OrderByDescending(h => h.PlayedAt)
             .Take(50)
             .Select(h => new {
                 h.MediaFile!.Id,
+                h.MediaFile.ScanSourceId,
+                h.MediaFile.ParentPath,
                 h.MediaFile.Title,
                 h.MediaFile.Artist,
                 h.MediaFile.Album,
@@ -210,15 +323,30 @@ public class UserController : ControllerBase
                 h.MediaFile.FilePath,
                 h.MediaFile.CoverArt
             })
-            .ToListAsync();
+            .ToListAsync())
+            .Select(h => new {
+                h.Id,
+                h.ScanSourceId,
+                ParentPath = NormalizeParentPath(h.ParentPath),
+                h.Title,
+                h.Artist,
+                h.Album,
+                h.Genre,
+                h.Duration,
+                h.FilePath,
+                h.CoverArt
+            })
+            .ToList();
 
-        var favoritesTop10 = await _context.Favorites
+        var favoritesTop10 = (await _context.Favorites
             .Include(f => f.MediaFile)
-            .Where(f => f.UserId == userId)
+            .Where(f => f.UserId == userId && f.MediaFile != null && !f.MediaFile.IsDeleted)
             .OrderByDescending(f => f.CreatedAt)
             .Take(50)
             .Select(f => new {
                 f.MediaFile!.Id,
+                f.MediaFile.ScanSourceId,
+                f.MediaFile.ParentPath,
                 f.MediaFile.Title,
                 f.MediaFile.Artist,
                 f.MediaFile.Album,
@@ -227,7 +355,20 @@ public class UserController : ControllerBase
                 f.MediaFile.FilePath,
                 f.MediaFile.CoverArt
             })
-            .ToListAsync();
+            .ToListAsync())
+            .Select(f => new {
+                f.Id,
+                f.ScanSourceId,
+                ParentPath = NormalizeParentPath(f.ParentPath),
+                f.Title,
+                f.Artist,
+                f.Album,
+                f.Genre,
+                f.Duration,
+                f.FilePath,
+                f.CoverArt
+            })
+            .ToList();
 
         return Ok(new 
         { 

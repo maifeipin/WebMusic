@@ -234,19 +234,32 @@ public sealed class StorageReadRouter : IStorageReadRouter
             return null;
         }
 
-        var smbStream = smb.OpenFile(source, smbPath);
-        if (smbStream != null)
+        var primary = smb.OpenFileWithResult(source, smbPath);
+        if (primary.Stream != null)
         {
-            return new StorageOpenResult(smbStream, StorageReadBackend.Smb, smbPath, usedEndpoint);
+            return new StorageOpenResult(primary.Stream, StorageReadBackend.Smb, smbPath, usedEndpoint);
         }
 
-        if (StoragePathMapper.TryResolveShareRootFallbackSmbPath(source, media, smbPath, out var fallbackSmbPath))
+        // Historical share-root fallback is strictly restricted to explicit file/path NotFound.
+        // Permission denials, sharing violations, network/session drops, or unclassified errors
+        // MUST NOT fall back to an alternate path (prevents reading a wrong same-named file).
+        if (primary.FailureKind == SmbOpenFailureKind.NotFound &&
+            StoragePathMapper.TryResolveShareRootFallbackSmbPath(source, media, smbPath, out var fallbackSmbPath))
         {
-            var fallbackStream = smb.OpenFile(source, fallbackSmbPath);
-            if (fallbackStream != null)
+            _logger.LogInformation(
+                "Storage read OpenFile attempting historical share-root SMB fallback: source={SourceId} media={MediaId} primary={Primary} fallback={Fallback} primaryStatus={Status}",
+                source.Id, media.Id, smbPath, fallbackSmbPath, primary.Status);
+            var fallback = smb.OpenFileWithResult(source, fallbackSmbPath);
+            if (fallback.Stream != null)
             {
-                return new StorageOpenResult(fallbackStream, StorageReadBackend.Smb, fallbackSmbPath, usedEndpoint);
+                return new StorageOpenResult(fallback.Stream, StorageReadBackend.Smb, fallbackSmbPath, usedEndpoint);
             }
+        }
+        else if (primary.FailureKind != SmbOpenFailureKind.NotFound)
+        {
+            _logger.LogWarning(
+                "Storage read OpenFile skipped historical share-root SMB fallback due to non-NotFound failure: source={SourceId} media={MediaId} primary={Primary} failureKind={FailureKind} status={Status}",
+                source.Id, media.Id, smbPath, primary.FailureKind, primary.Status);
         }
 
         return null;
@@ -597,6 +610,9 @@ public sealed class StorageReadRouter : IStorageReadRouter
                 try
                 {
                     var fallbackStream = _localStreamFactory(fallbackRes.LocalFullPath);
+                    _logger.LogInformation(
+                        "Storage read OpenFile succeeded via historical share-root local fallback: source={SourceId} media={MediaId} primary={Primary} fallback={Fallback}",
+                        source.Id, media.Id, resolution.LocalFullPath, fallbackRes.LocalFullPath);
                     result = new StorageOpenResult(
                         fallbackStream,
                         StorageReadBackend.Local,
@@ -965,6 +981,9 @@ public sealed class StorageReadRouter : IStorageReadRouter
                         try
                         {
                             var fallbackStream = _localStreamFactory(fallbackRes.LocalFullPath);
+                            _logger.LogInformation(
+                                "Storage read session succeeded via historical share-root local fallback: source={SourceId} media={MediaId} primary={Primary} fallback={Fallback}",
+                                _source.Id, media.Id, resolution.LocalFullPath, fallbackRes.LocalFullPath);
                             return new StorageOpenResult(
                                 fallbackStream,
                                 StorageReadBackend.Local,
@@ -1029,8 +1048,13 @@ public sealed class StorageReadRouter : IStorageReadRouter
                 var smbStream = _smbStreamFactory(_store, smbPath);
                 return new StorageOpenResult(smbStream, StorageReadBackend.Smb, smbPath, usedEndpoint);
             }
-            catch (IOException) when (StoragePathMapper.TryResolveShareRootFallbackSmbPath(_source, media, smbPath, out var fallbackSmbPath))
+            catch (SmbStatusException ex) when (
+                SmbSessionErrorClassifier.IsNotFound(ex.Status) &&
+                StoragePathMapper.TryResolveShareRootFallbackSmbPath(_source, media, smbPath, out var fallbackSmbPath))
             {
+                _logger.LogInformation(
+                    "Storage read session attempting historical share-root SMB fallback: source={SourceId} media={MediaId} primary={Primary} fallback={Fallback} primaryStatus={Status}",
+                    _source.Id, media.Id, smbPath, fallbackSmbPath, ex.Status);
                 var fallbackStream = _smbStreamFactory(_store, fallbackSmbPath);
                 return new StorageOpenResult(fallbackStream, StorageReadBackend.Smb, fallbackSmbPath, usedEndpoint);
             }

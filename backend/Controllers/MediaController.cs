@@ -740,29 +740,69 @@ public class MediaController : ControllerBase
     {
         if (ids == null || ids.Count == 0) return Ok(new List<object>());
 
-        var userId = GetUserId();
-        var allowedSourceIds = await _context.ScanSources
-            .Where(s => s.UserId == null || s.UserId == userId)
-            .Select(s => s.Id)
-            .ToListAsync();
+        var boundedIds = ids.Count > 500 ? ids.Take(500).ToList() : ids;
+        var (_, allowedSourceIds) = await GetAccessibleSourcesAsync();
 
         var songs = await _context.MediaFiles
-            .Where(m => ids.Contains(m.Id))
+            .Where(m => boundedIds.Contains(m.Id) && !m.IsDeleted)
             .Where(m => allowedSourceIds.Contains(m.ScanSourceId))
-            .Select(m => new { 
-                m.Id, m.Title, m.Artist, m.Album, m.Genre, duration = m.Duration.TotalSeconds, m.Year, m.FilePath, m.CoverArt 
+            .Select(m => new
+            {
+                m.Id,
+                m.ScanSourceId,
+                m.ParentPath,
+                m.Title,
+                m.Artist,
+                m.Album,
+                m.Genre,
+                duration = m.Duration.TotalSeconds,
+                totalSeconds = m.Duration.TotalSeconds,
+                m.Year,
+                m.FilePath,
+                m.CoverArt,
+                m.SizeBytes,
+                m.FileHash,
+                m.Container,
+                m.AudioCodec,
+                m.BitrateKbps,
+                m.SampleRateHz,
+                m.BitDepth,
+                m.Channels
             })
             .ToListAsync();
 
-        // Reorder to match input IDs
-        var orderedSongs = ids
-            .Select(id => songs.FirstOrDefault(s => s.Id == id))
-            .Where(s => s != null)
-            .Select(s => new {
-                s!.Id, s.Title, s.Artist, s.Album, s.Genre, s.duration, s.Year, s.FilePath, s.CoverArt,
-                mediaType = MediaFileFilter.GetMediaType(s.FilePath)
-            })
-            .ToList();
+        var byId = songs.ToDictionary(s => s.Id);
+        var orderedSongs = new List<object>(boundedIds.Count);
+        foreach (var id in boundedIds)
+        {
+            if (byId.TryGetValue(id, out var s))
+            {
+                orderedSongs.Add(new
+                {
+                    s.Id,
+                    s.ScanSourceId,
+                    parentPath = _pathResolver.NormalizePath(s.ParentPath),
+                    s.Title,
+                    s.Artist,
+                    s.Album,
+                    s.Genre,
+                    s.duration,
+                    s.totalSeconds,
+                    s.Year,
+                    s.FilePath,
+                    s.CoverArt,
+                    s.SizeBytes,
+                    s.FileHash,
+                    s.Container,
+                    s.AudioCodec,
+                    s.BitrateKbps,
+                    s.SampleRateHz,
+                    s.BitDepth,
+                    s.Channels,
+                    mediaType = MediaFileFilter.GetMediaType(s.FilePath)
+                });
+            }
+        }
 
         return Ok(orderedSongs);
     }
@@ -1748,6 +1788,7 @@ public class MediaController : ControllerBase
         [FromQuery] int? sourceId = null,
         [FromQuery] bool recursive = true,
         [FromQuery] string? mediaType = null,
+        [FromQuery] string? search = null,
         [FromQuery] string? sortBy = null,
         [FromQuery] string? sortDirection = null)
     {
@@ -1773,13 +1814,24 @@ public class MediaController : ControllerBase
         if (dirError != null) return (ActionResult)dirError;
         if (isEmptyDir) return Ok(new List<int>());
 
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var lowered = search.Trim().ToLower();
+            scopedQuery = scopedQuery.Where(m =>
+                m.Title.ToLower().Contains(lowered) ||
+                m.Artist.ToLower().Contains(lowered) ||
+                m.Album.ToLower().Contains(lowered) ||
+                m.FilePath.ToLower().Contains(lowered) ||
+                (m.Genre != null && m.Genre.ToLower().Contains(lowered)));
+        }
+
         var normalizedSortBy = sortBy?.Trim().ToLowerInvariant();
         var descending = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
 
         if (normalizedSortBy == "episode" || normalizedSortBy == "path_episode")
         {
             var total = await scopedQuery.CountAsync();
-            var scopeKey = $"ids:u={userId}:src={dirResolution?.MatchedSource?.Id.ToString() ?? sourceId?.ToString() ?? "any"}:path={dirResolution?.DbPath ?? ""}:rec={recursive}:mt={targetMediaType}:sort={normalizedSortBy}:desc={descending}";
+            var scopeKey = $"ids:u={userId}:src={dirResolution?.MatchedSource?.Id.ToString() ?? sourceId?.ToString() ?? "any"}:path={dirResolution?.DbPath ?? ""}:rec={recursive}:mt={targetMediaType}:q={search?.Trim() ?? ""}:sort={normalizedSortBy}:desc={descending}";
             var orderedIds = await GetNaturallyOrderedIdsAsync(
                 scopedQuery,
                 scopeKey,
