@@ -32,6 +32,13 @@ class TvLockUnlockController(
     private var okPressStartMs: Long? = null
     private val backTimestamps = ArrayDeque<Long>()
 
+    /**
+     * 长按确认键满 800ms 解锁后，持续消费同一次物理按键后续的重复 KeyDown 与最终 KeyUp，
+     * 避免用户持续按住 3 秒后解锁瞬间误暂停或误点播控按钮（suppressNextConfirmKeyUp）。
+     */
+    var isSuppressingConfirmSequence: Boolean = false
+        private set
+
     fun onOkKeyDown(nowMs: Long): OkHoldUnlockProgress {
         if (okPressStartMs == null) {
             okPressStartMs = nowMs
@@ -45,7 +52,9 @@ class TvLockUnlockController(
         val fraction = (elapsed.toFloat() / okHoldDurationMs.toFloat()).coerceIn(0f, 1f)
         val unlocked = elapsed >= okHoldDurationMs
         if (unlocked) {
-            reset()
+            okPressStartMs = null
+            backTimestamps.clear()
+            isSuppressingConfirmSequence = true
         }
         return OkHoldUnlockProgress(
             isHolding = !unlocked,
@@ -57,6 +66,22 @@ class TvLockUnlockController(
     fun onOkKeyUp(): OkHoldUnlockProgress {
         okPressStartMs = null
         return OkHoldUnlockProgress(isHolding = false, progressFraction = 0f, unlocked = false)
+    }
+
+    /**
+     * 解锁后在非锁屏分支最前方调用：消费同一次长按解锁残余的 KeyDown repeat 及 KeyUp。
+     * 返回 true 表示该确认键事件属于刚才长按解锁的尾部序列，必须直接吞掉。
+     */
+    fun consumePostUnlockConfirmEvent(isDown: Boolean, isUp: Boolean): Boolean {
+        if (!isSuppressingConfirmSequence) return false
+        if (isUp) {
+            isSuppressingConfirmSequence = false
+            return true
+        }
+        if (isDown) {
+            return true
+        }
+        return false
     }
 
     fun onBackPressed(nowMs: Long): BackTripleUnlockResult {
@@ -80,5 +105,6 @@ class TvLockUnlockController(
     fun reset() {
         okPressStartMs = null
         backTimestamps.clear()
+        isSuppressingConfirmSequence = false
     }
 }

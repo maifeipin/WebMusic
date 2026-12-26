@@ -179,6 +179,22 @@ private fun TvVideoPlayerOverlayRoot(
         bumpInteraction()
     }
 
+    fun openDrawerAndCancelCountdown(drawer: TvPlayerDrawer) {
+        if (drawer != TvPlayerDrawer.NONE && core.countdownState != null) {
+            core.cancelCountdown()
+        }
+        activeDrawer = drawer
+        controlsVisible = true
+        bumpInteraction()
+    }
+
+    // 防御性保护：任何路径打开设置/选集/诊断抽屉时立即取消自动连播倒计时，杜绝操作中后台突然切集
+    LaunchedEffect(activeDrawer) {
+        if (activeDrawer != TvPlayerDrawer.NONE && core.countdownState != null) {
+            core.cancelCountdown()
+        }
+    }
+
     // 窗口失焦或切集时立即取消未提交 Seek 预览与解锁计时，防止残留松键误操作
     LaunchedEffect(windowInfo.isWindowFocused, core.song.id) {
         if (!windowInfo.isWindowFocused) {
@@ -380,6 +396,16 @@ private fun TvVideoPlayerOverlayRoot(
                     return@onPreviewKeyEvent true
                 }
 
+                // 刚完成长按确认键 800ms 解锁后的按键序列保护：吞掉本次物理长按残余的 repeat KeyDown 与最终 KeyUp，防止误暂停或误触按钮
+                if (!core.isLocked && (
+                    nativeCode == AndroidKeyEvent.KEYCODE_DPAD_CENTER ||
+                        nativeCode == AndroidKeyEvent.KEYCODE_ENTER ||
+                        nativeCode == AndroidKeyEvent.KEYCODE_NUMPAD_ENTER
+                    ) && lockController.consumePostUnlockConfirmEvent(isDown = isDown, isUp = isUp)
+                ) {
+                    return@onPreviewKeyEvent true
+                }
+
                 if (isDown) {
                     bumpInteraction()
                 }
@@ -422,13 +448,13 @@ private fun TvVideoPlayerOverlayRoot(
                     AndroidKeyEvent.KEYCODE_MENU,
                     AndroidKeyEvent.KEYCODE_INFO -> {
                         if (isDown) {
-                            activeDrawer = if (activeDrawer == TvPlayerDrawer.SETTINGS) {
-                                TvPlayerDrawer.NONE
+                            if (activeDrawer == TvPlayerDrawer.SETTINGS) {
+                                activeDrawer = TvPlayerDrawer.NONE
+                                controlsVisible = true
                             } else {
                                 settingsInitialSection = TvSettingsSection.SPEED
-                                TvPlayerDrawer.SETTINGS
+                                openDrawerAndCancelCountdown(TvPlayerDrawer.SETTINGS)
                             }
-                            controlsVisible = true
                         }
                         return@onPreviewKeyEvent true
                     }
@@ -490,8 +516,7 @@ private fun TvVideoPlayerOverlayRoot(
                         AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
                             if (isDown) {
                                 if (core.effectivePlaylist.size > 1) {
-                                    activeDrawer = TvPlayerDrawer.EPISODES
-                                    controlsVisible = true
+                                    openDrawerAndCancelCountdown(TvPlayerDrawer.EPISODES)
                                 } else {
                                     showControlsAndFocusBar()
                                 }
@@ -535,17 +560,14 @@ private fun TvVideoPlayerOverlayRoot(
                 onQuickBarFocusChanged = { focused -> isQuickBarFocused = focused },
                 onInteraction = ::bumpInteraction,
                 onOpenEpisodes = {
-                    bumpInteraction()
-                    activeDrawer = TvPlayerDrawer.EPISODES
+                    openDrawerAndCancelCountdown(TvPlayerDrawer.EPISODES)
                 },
                 onOpenSettings = { sec ->
-                    bumpInteraction()
                     settingsInitialSection = sec
-                    activeDrawer = TvPlayerDrawer.SETTINGS
+                    openDrawerAndCancelCountdown(TvPlayerDrawer.SETTINGS)
                 },
                 onOpenDiagnostics = {
-                    bumpInteraction()
-                    activeDrawer = TvPlayerDrawer.DIAGNOSTICS
+                    openDrawerAndCancelCountdown(TvPlayerDrawer.DIAGNOSTICS)
                 },
                 onLock = {
                     lockController.reset()

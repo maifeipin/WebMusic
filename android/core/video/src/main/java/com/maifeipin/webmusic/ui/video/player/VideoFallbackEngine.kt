@@ -50,10 +50,12 @@ interface VideoFallbackEngineProvider {
         onControlsVisibilityChanged: (Boolean) -> Unit,
         onProgressSaved: () -> Unit,
         onWatchCompletionChanged: () -> Unit,
-        onEnded: () -> Unit,
+        onEnded: (sessionId: Long, mediaId: Int, launchNonce: Int, durationMs: Long) -> Unit,
         onError: (message: String, isNetworkError: Boolean) -> Unit,
         accentColor: Color,
         useBuiltInControls: Boolean,
+        sessionId: Long,
+        launchNonce: Int,
         isSessionAlreadyCompleted: () -> Boolean,
         modifier: Modifier
     )
@@ -101,10 +103,12 @@ object LiteVideoFallbackEngineProvider : VideoFallbackEngineProvider {
         onControlsVisibilityChanged: (Boolean) -> Unit,
         onProgressSaved: () -> Unit,
         onWatchCompletionChanged: () -> Unit,
-        onEnded: () -> Unit,
+        onEnded: (sessionId: Long, mediaId: Int, launchNonce: Int, durationMs: Long) -> Unit,
         onError: (message: String, isNetworkError: Boolean) -> Unit,
         accentColor: Color,
         useBuiltInControls: Boolean,
+        sessionId: Long,
+        launchNonce: Int,
         isSessionAlreadyCompleted: () -> Boolean,
         modifier: Modifier
     ) {
@@ -164,10 +168,12 @@ object VideoFallbackEngine {
         onControlsVisibilityChanged: (Boolean) -> Unit,
         onProgressSaved: () -> Unit,
         onWatchCompletionChanged: () -> Unit,
-        onEnded: () -> Unit,
+        onEnded: (sessionId: Long, mediaId: Int, launchNonce: Int, durationMs: Long) -> Unit,
         onError: (message: String, isNetworkError: Boolean) -> Unit,
         accentColor: Color = Color(0xFF1DB954),
         useBuiltInControls: Boolean = true,
+        sessionId: Long = 0L,
+        launchNonce: Int = 0,
         isSessionAlreadyCompleted: () -> Boolean = { false },
         modifier: Modifier = Modifier
     ) {
@@ -200,6 +206,8 @@ object VideoFallbackEngine {
             onError = onError,
             accentColor = accentColor,
             useBuiltInControls = useBuiltInControls,
+            sessionId = sessionId,
+            launchNonce = launchNonce,
             isSessionAlreadyCompleted = isSessionAlreadyCompleted,
             modifier = modifier
         )

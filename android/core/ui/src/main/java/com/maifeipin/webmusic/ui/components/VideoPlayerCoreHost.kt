@@ -86,6 +86,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 private data class CoreCommittedEngineLaunch(
+    val sessionId: Long,
+    val mediaId: Int,
     val nonce: Int,
     val decision: EngineSelectionDecision,
     val launchOptions: VideoSwitchLaunchOptions,
@@ -318,15 +320,22 @@ fun VideoPlayerCoreHost(
     val latestUseNativeFallback by rememberUpdatedState(useNativeFallback)
     val latestVlcController by rememberUpdatedState(vlcController)
 
-    // 双内核唯一完播出口（Exo STATE_ENDED 与 LibVLC EndReached 均汇聚于此，经 VideoCompletionCoordinator 幂等防抖）
-    val handleUnifiedPlaybackCompleted by rememberUpdatedState<(Long) -> Unit> { knownDurationMs ->
-        val sessionId = latestActiveSessionId
+    // 双内核唯一完播出口：严格校验回调携带的不可变 (endedSessionId, endedMediaId, endedLaunchNonce)，
+    // 彻底杜绝切集/切核后迟到的旧会话异步完播事件误标新集完播或跳过新集
+    val handleUnifiedPlaybackCompleted by rememberUpdatedState<(Long, Int, Int, Long) -> Unit> { endedSessionId, endedMediaId, endedLaunchNonce, knownDurationMs ->
         val outcome = completionCoordinator.onPlaybackCompleted(
-            sessionId = sessionId,
+            sessionId = endedSessionId,
+            mediaId = endedMediaId,
+            launchNonce = endedLaunchNonce,
             nextEpisode = latestNextEpisode,
             enableCountdown = latestEnableCountdown && latestOnSelectEpisode != null
         )
         if (outcome is VideoCompletionOutcome.IgnoredDuplicate) {
+            Log.d(
+                VIDEO_PERF_TAG,
+                "event=ignored-stale-or-dup-ended endedSid=$endedSessionId endedMedia=$endedMediaId endedNonce=$endedLaunchNonce " +
+                    "activeSid=${completionCoordinator.activeSessionId} activeMedia=${completionCoordinator.activeMediaId} activeNonce=${completionCoordinator.activeLaunchNonce}"
+            )
             return@rememberUpdatedState
         }
         val dur = knownDurationMs.takeIf { it > 0L } ?: latestSong.resolvedDurationMs()
@@ -427,9 +436,8 @@ fun VideoPlayerCoreHost(
             onPlaybackConfirmed = { confirmedSongId, width, height ->
                 latestOnPlaybackConfirmed(confirmedSongId, width, height)
             },
-            onPlaybackEnded = {
-                val dur = exoControllerHolder[0]?.currentDurationMs() ?: 0L
-                handleUnifiedPlaybackCompleted(dur)
+            onPlaybackEnded = { endedSid, endedMediaId, endedNonce, dur ->
+                handleUnifiedPlaybackCompleted(endedSid, endedMediaId, endedNonce, dur)
             },
             onRuntimeFailure = { failureKind, error, errorCode ->
                 latestOnRuntimeFailure(failureKind, error, errorCode)
@@ -504,7 +512,11 @@ fun VideoPlayerCoreHost(
         activeDecision = decision
         val nextNonce = launchNonceCounter + 1
         launchNonceCounter = nextNonce
+        val currentSid = latestActiveSessionId
+        completionCoordinator.bindLaunchNonce(currentSid, nextNonce)
         committedLaunch = CoreCommittedEngineLaunch(
+            sessionId = currentSid,
+            mediaId = song.id,
             nonce = nextNonce,
             decision = decision,
             launchOptions = nextLaunchOpts,
@@ -533,9 +545,12 @@ fun VideoPlayerCoreHost(
         }
     }
 
-    // 切集或主动重试：重置会话代际并由 VideoEngineSelector 决策
+    // 切集或主动重试：重置会话代际并由 VideoEngineSelector 决策（不可变绑定 sessionId+mediaId+launchNonce）
     LaunchedEffect(song.id, localFilePath, retryTrigger) {
-        activeSessionId = completionCoordinator.startEpisodeSession(song.id)
+        val nextNonce = launchNonceCounter + 1
+        launchNonceCounter = nextNonce
+        val newSid = completionCoordinator.startEpisodeSession(song.id, launchNonce = nextNonce)
+        activeSessionId = newSid
         countdownState = null
         classifiedError = null
         isBuffering = true
@@ -583,9 +598,9 @@ fun VideoPlayerCoreHost(
             durationMs = song.resolvedDurationMs(),
             bufferedPositionMs = if (decision.engine == VideoEngineType.EXO) 0L else null
         )
-        val nextNonce = launchNonceCounter + 1
-        launchNonceCounter = nextNonce
         committedLaunch = CoreCommittedEngineLaunch(
+            sessionId = newSid,
+            mediaId = song.id,
             nonce = nextNonce,
             decision = decision,
             launchOptions = initialOpts,
@@ -624,7 +639,9 @@ fun VideoPlayerCoreHost(
                 localFilePath = localFilePath,
                 playbackContext = latestPlaybackContext,
                 startFromBeginning = startFromBeginning,
-                launchOptions = currentLaunch.copy(startPositionMs = startMs)
+                launchOptions = currentLaunch.copy(startPositionMs = startMs),
+                sessionId = activeLaunch.sessionId,
+                launchNonce = activeLaunch.nonce
             )
         )
         if (!currentLaunch.isEngineSwitch && startMs > 0L) {
@@ -864,12 +881,24 @@ fun VideoPlayerCoreHost(
         exoPlayerView = exoPlayerView,
         progressFlow = unifiedProgressFlow.asStateFlow(),
         play = {
+            if (completionCoordinator.countdownState != null) {
+                completionCoordinator.cancelCountdown()
+                countdownState = null
+            }
             if (latestUseNativeFallback) latestVlcController?.play() else exoController.play()
         },
         pause = {
+            if (completionCoordinator.countdownState != null) {
+                completionCoordinator.cancelCountdown()
+                countdownState = null
+            }
             if (latestUseNativeFallback) latestVlcController?.pause() else exoController.pause()
         },
         togglePlayPause = {
+            if (completionCoordinator.countdownState != null) {
+                completionCoordinator.cancelCountdown()
+                countdownState = null
+            }
             if (latestUseNativeFallback) latestVlcController?.togglePlayPause() else exoController.togglePlayPause()
         },
         seekTo = { targetMs ->
@@ -889,17 +918,29 @@ fun VideoPlayerCoreHost(
             unifiedProgressFlow.value = unifiedProgressFlow.value.copy(positionMs = clamped)
         },
         setPlaybackSpeed = { speed ->
+            if (completionCoordinator.countdownState != null) {
+                completionCoordinator.cancelCountdown()
+                countdownState = null
+            }
             playbackSpeed = speed
             if (latestUseNativeFallback) latestVlcController?.setPlaybackSpeed(speed)
             else exoController.setPlaybackSpeed(speed)
         },
         setAspectMode = { mode ->
+            if (completionCoordinator.countdownState != null) {
+                completionCoordinator.cancelCountdown()
+                countdownState = null
+            }
             aspectMode = mode
             if (latestUseNativeFallback) latestVlcController?.setAspectMode(mode)
             else exoController.setAspectMode(mode)
         },
         setLocked = { locked -> isLockedState = locked },
         selectAudioTrack = { trackId ->
+            if (completionCoordinator.countdownState != null) {
+                completionCoordinator.cancelCountdown()
+                countdownState = null
+            }
             val ctrl = if (latestUseNativeFallback) latestVlcController else exoController
             val chosen = activeAudioTracks.firstOrNull { it.id == trackId }
             if (chosen != null) {
@@ -908,12 +949,20 @@ fun VideoPlayerCoreHost(
             ctrl?.selectAudioTrack(trackId)
         },
         selectSubtitleTrack = { trackId ->
+            if (completionCoordinator.countdownState != null) {
+                completionCoordinator.cancelCountdown()
+                countdownState = null
+            }
             val ctrl = if (latestUseNativeFallback) latestVlcController else exoController
             val chosen = trackId?.let { id -> activeSubtitleTracks.firstOrNull { it.id == id } }
             trackPreferences = VideoTrackPreferenceMatcher.updateSubtitlePreference(trackPreferences, chosen)
             ctrl?.selectSubtitleTrack(trackId)
         },
         setEngineMode = { option ->
+            if (completionCoordinator.countdownState != null) {
+                completionCoordinator.cancelCountdown()
+                countdownState = null
+            }
             if (engineMode != option) {
                 engineMode = option
                 val newDecision = VideoEngineSelector.selectInitialEngine(
@@ -1081,9 +1130,8 @@ fun VideoPlayerCoreHost(
                 },
                 onProgressSaved = { latestOnProgressSaved?.invoke() },
                 onWatchCompletionChanged = { latestOnWatchCompletionChanged?.invoke() },
-                onEnded = {
-                    val dur = latestVlcController?.currentDurationMs() ?: 0L
-                    handleUnifiedPlaybackCompleted(dur)
+                onEnded = { endedSid, endedMediaId, endedNonce, dur ->
+                    handleUnifiedPlaybackCompleted(endedSid, endedMediaId, endedNonce, dur)
                 },
                 onError = { msg, isNetworkError ->
                     val failureKind = if (isNetworkError) {
@@ -1120,7 +1168,9 @@ fun VideoPlayerCoreHost(
                 },
                 accentColor = accentColor,
                 useBuiltInControls = useNativeControls,
-                isSessionAlreadyCompleted = { completionCoordinator.isSessionCompleted(latestActiveSessionId) },
+                sessionId = activeLaunch.sessionId,
+                launchNonce = activeLaunch.nonce,
+                isSessionAlreadyCompleted = { completionCoordinator.isSessionCompleted(activeLaunch.sessionId) },
                 modifier = Modifier.fillMaxSize()
             )
         } else {

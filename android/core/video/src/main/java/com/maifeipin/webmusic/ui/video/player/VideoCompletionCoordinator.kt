@@ -43,20 +43,33 @@ class VideoCompletionCoordinator(
     var activeMediaId: Int = -1
         private set
 
+    var activeLaunchNonce: Int = 0
+        private set
+
     private var completedSessionId: Long? = null
 
     var countdownState: NextEpisodeCountdownState? = null
         private set
 
     /**
-     * 切换到新剧集、重播或主动重试时调用：递增会话代际、清空旧倒计时与旧完播标记。
+     * 切换到新剧集、重播或主动重试时调用：递增会话代际、绑定当前媒体与启动令牌，清空旧倒计时与旧完播标记。
      */
-    fun startEpisodeSession(mediaId: Int): Long {
+    fun startEpisodeSession(mediaId: Int, launchNonce: Int = 0): Long {
         activeSessionId++
         activeMediaId = mediaId
+        activeLaunchNonce = launchNonce
         completedSessionId = null
         countdownState = null
         return activeSessionId
+    }
+
+    /**
+     * 同集切核或重新提交启动令牌时更新活跃 launchNonce，拒绝旧内核实例延迟发出的过期完播回调。
+     */
+    fun bindLaunchNonce(sessionId: Long, launchNonce: Int) {
+        if (sessionId == activeSessionId) {
+            activeLaunchNonce = launchNonce
+        }
     }
 
     /**
@@ -66,14 +79,22 @@ class VideoCompletionCoordinator(
         completedSessionId != null && completedSessionId == sessionId
 
     /**
-     * 双内核唯一完播出口：同一会话仅接受第一次完播信号，其余全部幂等忽略。
+     * 双内核唯一完播出口：
+     * 严格校验回调携带的不可变 (sessionId, mediaId, launchNonce) 与当前活跃会话完全一致，
+     * 拒绝切集/切核后迟到的旧会话完播信号；同一会话仅接受第一次完播信号，其余幂等忽略。
      */
     fun onPlaybackCompleted(
         sessionId: Long,
+        mediaId: Int = activeMediaId,
+        launchNonce: Int = activeLaunchNonce,
         nextEpisode: MediaFileDto?,
         enableCountdown: Boolean
     ): VideoCompletionOutcome {
-        if (sessionId != activeSessionId || completedSessionId == sessionId) {
+        if (sessionId != activeSessionId ||
+            mediaId != activeMediaId ||
+            launchNonce != activeLaunchNonce ||
+            completedSessionId == sessionId
+        ) {
             return VideoCompletionOutcome.IgnoredDuplicate
         }
         completedSessionId = sessionId

@@ -89,11 +89,20 @@ class TvPlayerControllersTest {
         assertEquals(0.625f, mid.progressFraction, 0.01f)
         lock.onOkKeyUp()
 
-        // 按住满 800ms 立即解锁
+        // 按住满 800ms 立即解锁，并启动后续按键序列保护（模拟用户持续按住 3 秒再松手）
         lock.onOkKeyDown(2_000L)
         val done = lock.updateOkHold(2_800L)
         assertTrue(done.unlocked)
         assertEquals(1f, done.progressFraction, 0.001f)
+        assertTrue(lock.isSuppressingConfirmSequence)
+
+        // 持续按住至 3 秒期间产生的硬件 repeat KeyDown 必须全部被吞掉，不得触发误暂停
+        assertTrue(lock.consumePostUnlockConfirmEvent(isDown = true, isUp = false))
+        assertTrue(lock.consumePostUnlockConfirmEvent(isDown = true, isUp = false))
+        // 3 秒后最终松手 KeyUp 也必须被吞掉，并解除抑制让下一次正常点击生效
+        assertTrue(lock.consumePostUnlockConfirmEvent(isDown = false, isUp = true))
+        assertFalse(lock.isSuppressingConfirmSequence)
+        assertFalse(lock.consumePostUnlockConfirmEvent(isDown = true, isUp = false))
 
         // 1.5s 内连按 3 次返回解锁
         val b1 = lock.onBackPressed(5_000L)

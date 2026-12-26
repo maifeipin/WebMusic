@@ -212,7 +212,9 @@ data class VideoMediaRequest(
     val localFilePath: String?,
     val playbackContext: VideoPlaybackContext,
     val startFromBeginning: Boolean,
-    val launchOptions: VideoSwitchLaunchOptions
+    val launchOptions: VideoSwitchLaunchOptions,
+    val sessionId: Long = 0L,
+    val launchNonce: Int = 0
 )
 
 /**

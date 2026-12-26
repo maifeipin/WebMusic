@@ -91,10 +91,12 @@ internal fun VlcVideoPlayerView(
     onControlsVisibilityChanged: (Boolean) -> Unit = {},
     onProgressSaved: () -> Unit = {},
     onWatchCompletionChanged: () -> Unit = {},
-    onEnded: () -> Unit,
+    onEnded: (sessionId: Long, mediaId: Int, launchNonce: Int, durationMs: Long) -> Unit,
     onError: (message: String, isNetworkError: Boolean) -> Unit,
     accentColor: Color = Color(0xFF1DB954),
     useBuiltInControls: Boolean = true,
+    sessionId: Long = 0L,
+    launchNonce: Int = 0,
     isSessionAlreadyCompleted: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
@@ -259,11 +261,14 @@ internal fun VlcVideoPlayerView(
         }
     }
 
-    // 绑定事件监听并加载媒体（支持跨内核无缝继承位置、暂停态、倍速与画面比例）
-    DisposableEffect(song.id, localFilePath, remoteTicketUrl, retryTrigger, vlcPlayer) {
+    // 绑定事件监听并加载媒体（支持跨内核无缝继承位置、暂停态、倍速与画面比例；不可变绑定 sessionId+mediaId+launchNonce）
+    DisposableEffect(song.id, localFilePath, remoteTicketUrl, retryTrigger, sessionId, launchNonce, vlcPlayer) {
         if (localFilePath.isNullOrEmpty() && remoteTicketUrl.isNullOrBlank()) {
             return@DisposableEffect onDispose { }
         }
+        val boundSessionId = sessionId
+        val boundMediaId = song.id
+        val boundLaunchNonce = launchNonce
         var pfd: ParcelFileDescriptor? = null
         val switchOpts = latestLaunchOptions
         val explicitStartMs = switchOpts.startPositionMs
@@ -467,17 +472,19 @@ internal fun VlcVideoPlayerView(
                     vlcController.refreshTracksFromVlc()
                 }
                 VlcMediaPlayer.Event.EndReached -> {
-                    // 统一完播出口：不再在此直接写完播或直接切集，全部交由 VideoPlayerCoreHost + VideoCompletionCoordinator 幂等收口
+                    // 统一完播出口：携带本次启动不可变绑定的 (boundSessionId, boundMediaId, boundLaunchNonce)，
+                    // 杜绝异步 post 回主线程时因用户已切集而误标新集完播或跳过新集
                     endedReached = true
+                    val endedDurationMs = durationMs
                     isPlaying = false
-                    vlcController.updateRuntimeState(isPlaying = false, isBuffering = false, positionMs = durationMs, durationMs = durationMs)
+                    vlcController.updateRuntimeState(isPlaying = false, isBuffering = false, positionMs = endedDurationMs, durationMs = endedDurationMs)
                     onPlayingChanged(false)
                     if (useBuiltInControls) {
                         showControls = true
                     }
-                    bridgePlayer.updateVlcState(false, false, durationMs, durationMs, false)
+                    bridgePlayer.updateVlcState(false, false, endedDurationMs, endedDurationMs, false)
                     hostView.post {
-                        latestOnEnded()
+                        latestOnEnded(boundSessionId, boundMediaId, boundLaunchNonce, endedDurationMs)
                     }
                 }
                 VlcMediaPlayer.Event.TimeChanged -> {

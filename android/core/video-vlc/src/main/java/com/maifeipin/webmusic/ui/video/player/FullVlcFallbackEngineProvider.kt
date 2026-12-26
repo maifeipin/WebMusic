@@ -62,10 +62,12 @@ object FullVlcFallbackEngineProvider : VideoFallbackEngineProvider {
         onControlsVisibilityChanged: (Boolean) -> Unit,
         onProgressSaved: () -> Unit,
         onWatchCompletionChanged: () -> Unit,
-        onEnded: () -> Unit,
+        onEnded: (sessionId: Long, mediaId: Int, launchNonce: Int, durationMs: Long) -> Unit,
         onError: (message: String, isNetworkError: Boolean) -> Unit,
         accentColor: Color,
         useBuiltInControls: Boolean,
+        sessionId: Long,
+        launchNonce: Int,
         isSessionAlreadyCompleted: () -> Boolean,
         modifier: Modifier
     ) {
@@ -99,6 +101,8 @@ object FullVlcFallbackEngineProvider : VideoFallbackEngineProvider {
             onError = onError,
             accentColor = accentColor,
             useBuiltInControls = useBuiltInControls,
+            sessionId = sessionId,
+            launchNonce = launchNonce,
             isSessionAlreadyCompleted = isSessionAlreadyCompleted,
             modifier = modifier
         )

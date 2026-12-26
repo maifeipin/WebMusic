@@ -61,7 +61,7 @@ data class ExoRuntimeTelemetry(
 class ExoVideoPlayerController(
     private val appContext: Context,
     private val onPlaybackConfirmed: (songId: Int, width: Int, height: Int) -> Unit = { _, _, _ -> },
-    private val onPlaybackEnded: () -> Unit = {},
+    private val onPlaybackEnded: (sessionId: Long, mediaId: Int, launchNonce: Int, durationMs: Long) -> Unit = { _, _, _, _ -> },
     private val onRuntimeFailure: (kind: RuntimeFailureKind, error: ClassifiedVideoError, errorCode: Int) -> Unit = { _, _, _ -> }
 ) : VideoPlayerController {
 
@@ -87,6 +87,8 @@ class ExoVideoPlayerController(
     private var boundPlayerView: PlayerView? = null
     private var wasStoppedByHost: Boolean = false
     private var activeSongId: Int = -1
+    private var activeSessionId: Long = 0L
+    private var activeLaunchNonce: Int = 0
     private var firstFrameLogged: Boolean = false
     private var playbackConfirmedReported: Boolean = false
     private var lastVideoWidth: Int = 0
@@ -432,7 +434,7 @@ class ExoVideoPlayerController(
                     )
                 }
             } else if (playbackState == Player.STATE_ENDED) {
-                onPlaybackEnded()
+                onPlaybackEnded(activeSessionId, activeSongId, activeLaunchNonce, currentDurationMs())
             }
             refreshProgress()
         }
@@ -472,6 +474,8 @@ class ExoVideoPlayerController(
     fun setEngineStandbyWithPlaceholder(song: MediaFileDto) {
         isActiveEngine = false
         activeSongId = song.id
+        activeSessionId = 0L
+        activeLaunchNonce = 0
         val metadata = buildMediaMetadata(song)
         val placeholderItem = MediaItem.Builder()
             .setUri(Uri.parse("webmusic://video/${song.id}"))
@@ -495,6 +499,8 @@ class ExoVideoPlayerController(
         if (released) return
         isActiveEngine = true
         activeSongId = request.song.id
+        activeSessionId = request.sessionId
+        activeLaunchNonce = request.launchNonce
         firstFrameLogged = false
         playbackConfirmedReported = false
         lastVideoWidth = 0

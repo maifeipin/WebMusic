@@ -70,6 +70,67 @@ class VideoCompletionCoordinatorTest {
     }
 
     @Test
+    fun ignoresStaleSessionAndStaleLaunchNonceCompletionAfterFastSwitch() {
+        val coord = VideoCompletionCoordinator(countdownSeconds = 4)
+        val s1 = coord.startEpisodeSession(mediaId = 101, launchNonce = 1)
+
+        // 用户在完播前快速手动切到第 102 集
+        val s2 = coord.startEpisodeSession(mediaId = 102, launchNonce = 2)
+
+        // 上一集（101, s1, nonce=1）的异步 EndReached / STATE_ENDED 迟到：必须被彻底拒绝，绝不误标 102 完播或跳过 102！
+        val stale = coord.onPlaybackCompleted(
+            sessionId = s1,
+            mediaId = 101,
+            launchNonce = 1,
+            nextEpisode = fakeEp(103),
+            enableCountdown = true
+        )
+        assertTrue(stale is VideoCompletionOutcome.IgnoredDuplicate)
+        assertFalse("旧集完播回调绝不可误标新集已完成", coord.isSessionCompleted(s2))
+        assertNull(coord.countdownState)
+
+        // 同集手动切换内核（launchNonce 升为 3），旧内核（nonce=2）迟到完播同样必须被拒绝
+        coord.bindLaunchNonce(s2, launchNonce = 3)
+        val staleEngine = coord.onPlaybackCompleted(
+            sessionId = s2,
+            mediaId = 102,
+            launchNonce = 2,
+            nextEpisode = fakeEp(103),
+            enableCountdown = true
+        )
+        assertTrue(staleEngine is VideoCompletionOutcome.IgnoredDuplicate)
+        assertFalse(coord.isSessionCompleted(s2))
+    }
+
+    @Test
+    fun lastSecondPlayNowSwitchesOnlyOnce() {
+        val coord = VideoCompletionCoordinator(countdownSeconds = 4)
+        val s1 = coord.startEpisodeSession(mediaId = 50, launchNonce = 1)
+        val ep51 = fakeEp(51)
+        coord.onPlaybackCompleted(
+            sessionId = s1,
+            mediaId = 50,
+            launchNonce = 1,
+            nextEpisode = ep51,
+            enableCountdown = true
+        )
+        // 倒计时推进至最后 1 秒
+        coord.tickCountdown(s1) // 3
+        coord.tickCountdown(s1) // 2
+        val lastSec = coord.tickCountdown(s1) as CountdownTickOutcome.Ticked
+        assertEquals(1, lastSec.state.remainingSeconds)
+
+        // 用户在最后一秒按下「立即播放」
+        val chosen = coord.consumePlayNow()
+        assertEquals(51, chosen?.id)
+        assertNull(coord.countdownState)
+
+        // 即使旧倒计时协程紧接着再 tick 一次或再次调用 consumePlayNow，绝不二次切集
+        assertTrue(coord.tickCountdown(s1) is CountdownTickOutcome.IgnoredStale)
+        assertNull(coord.consumePlayNow())
+    }
+
+    @Test
     fun cancelAndReplayBehaveCleanly() {
         val coord = VideoCompletionCoordinator(countdownSeconds = 4)
         val s1 = coord.startEpisodeSession(1)
