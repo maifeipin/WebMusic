@@ -34,6 +34,8 @@ public class ScannerService
     private readonly ScanStateService _scanState;
     private readonly IMediaAutoTaggingService _autoTagging;
     private readonly IStorageReadRouter? _readRouter;
+    private readonly DirectoryTreeIndexCache? _directoryTreeCache;
+    private readonly DirectoryEpisodeOrderCache? _episodeOrderCache;
 
     public ISmbService SmbService => _smbService;
 
@@ -44,7 +46,9 @@ public class ScannerService
         IServiceScopeFactory scopeFactory,
         ScanStateService scanState,
         IMediaAutoTaggingService? autoTagging = null,
-        IStorageReadRouter? readRouter = null)
+        IStorageReadRouter? readRouter = null,
+        DirectoryTreeIndexCache? directoryTreeCache = null,
+        DirectoryEpisodeOrderCache? episodeOrderCache = null)
     {
         _context = context;
         _smbService = smbService;
@@ -53,6 +57,8 @@ public class ScannerService
         _scanState = scanState;
         _autoTagging = autoTagging ?? new MediaAutoTaggingService(context);
         _readRouter = readRouter;
+        _directoryTreeCache = directoryTreeCache;
+        _episodeOrderCache = episodeOrderCache;
     }
 
     private Stream? OpenReadStream(ScanSource source, string path) =>
@@ -104,6 +110,9 @@ public class ScannerService
                 .Select(m => m.FilePath)
                 .ToListAsync(), StringComparer.Ordinal);
 
+            var addedSinceLastCacheInvalidate = 0;
+            var lastCacheInvalidateUtc = DateTime.UtcNow;
+
             foreach (var path in filePaths)
             {
                 if (existingPaths.Contains(path))
@@ -118,12 +127,23 @@ public class ScannerService
                     {
                         existingPaths.Add(path);
                         count++;
+                        addedSinceLastCacheInvalidate++;
                         if (count % 20 == 0)
                         {
                             try
                             {
                                 await _context.SaveChangesAsync();
                                 _scanState.UpdateProgress(count);
+
+                                // Batch-throttled invalidation during large scans: never invalidate per song.
+                                if (_directoryTreeCache != null &&
+                                    addedSinceLastCacheInvalidate >= 200 &&
+                                    (DateTime.UtcNow - lastCacheInvalidateUtc) >= TimeSpan.FromSeconds(5))
+                                {
+                                    _directoryTreeCache.InvalidateSource(source.Id);
+                                    addedSinceLastCacheInvalidate = 0;
+                                    lastCacheInvalidateUtc = DateTime.UtcNow;
+                                }
                             }
                             catch (Exception dbEx)
                             {
@@ -145,6 +165,7 @@ public class ScannerService
                 .Where(m => m.ScanSourceId == source.Id && !m.IsDeleted && m.FileStatus == "Online")
                 .ToListAsync();
 
+            var missingMarkedCount = 0;
             if (currentSourcePaths.Count == 0 && vanishedFiles.Count > 0)
             {
                 _logger.LogWarning(
@@ -158,11 +179,20 @@ public class ScannerService
                     if (!currentSourcePaths.Contains(vf.FilePath))
                     {
                         vf.FileStatus = "Missing";
+                        missingMarkedCount++;
                     }
                 }
             }
 
-            try { await _context.SaveChangesAsync(); }
+            try
+            {
+                await _context.SaveChangesAsync();
+                if (count > 0 || missingMarkedCount > 0)
+                {
+                    _directoryTreeCache?.InvalidateSource(source.Id);
+                    _episodeOrderCache?.InvalidateAll();
+                }
+            }
             catch (Exception dbEx)
             {
                 _logger.LogError(dbEx, $"Final DB Save Failed: {dbEx.InnerException?.Message ?? dbEx.Message}");

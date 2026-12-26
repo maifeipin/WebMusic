@@ -17,13 +17,23 @@ public class DuplicatesController : ControllerBase
     private readonly ISmbService _smbService;
     private readonly PathResolver _pathResolver;
     private readonly ILogger<DuplicatesController> _logger;
+    private readonly DirectoryTreeIndexCache? _directoryTreeCache;
+    private readonly DirectoryEpisodeOrderCache? _episodeOrderCache;
 
-    public DuplicatesController(AppDbContext context, ISmbService smbService, PathResolver pathResolver, ILogger<DuplicatesController> logger)
+    public DuplicatesController(
+        AppDbContext context,
+        ISmbService smbService,
+        PathResolver pathResolver,
+        ILogger<DuplicatesController> logger,
+        DirectoryTreeIndexCache? directoryTreeCache = null,
+        DirectoryEpisodeOrderCache? episodeOrderCache = null)
     {
         _context = context;
         _smbService = smbService;
         _pathResolver = pathResolver;
         _logger = logger;
+        _directoryTreeCache = directoryTreeCache;
+        _episodeOrderCache = episodeOrderCache;
     }
 
     private int GetUserId()
@@ -216,6 +226,11 @@ public class DuplicatesController : ControllerBase
         }
 
         await _context.SaveChangesAsync();
+        if (successCount > 0)
+        {
+            _directoryTreeCache?.InvalidateAll();
+            _episodeOrderCache?.InvalidateAll();
+        }
 
         return Ok(new { successCount, failedCount });
     }

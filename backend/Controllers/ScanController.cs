@@ -19,6 +19,8 @@ public class ScanController : ControllerBase
     private readonly ISmbService _smbService;
     private readonly AudioBackfillHostedService _backfill;
     private readonly AudioBackfillStateService _backfillState;
+    private readonly DirectoryTreeIndexCache? _directoryTreeCache;
+    private readonly DirectoryEpisodeOrderCache? _episodeOrderCache;
 
     public ScanController(
         AppDbContext context,
@@ -26,7 +28,9 @@ public class ScanController : ControllerBase
         ScanStateService scanState,
         ISmbService smbService,
         AudioBackfillHostedService backfill,
-        AudioBackfillStateService backfillState)
+        AudioBackfillStateService backfillState,
+        DirectoryTreeIndexCache? directoryTreeCache = null,
+        DirectoryEpisodeOrderCache? episodeOrderCache = null)
     {
         _context = context;
         _queue = queue;
@@ -34,6 +38,8 @@ public class ScanController : ControllerBase
         _smbService = smbService;
         _backfill = backfill;
         _backfillState = backfillState;
+        _directoryTreeCache = directoryTreeCache;
+        _episodeOrderCache = episodeOrderCache;
     }
 
     private int GetUserId()
@@ -107,6 +113,7 @@ public class ScanController : ControllerBase
 
         _context.ScanSources.Add(source);
         await _context.SaveChangesAsync();
+        _directoryTreeCache?.InvalidateSource(source.Id);
         return CreatedAtAction(nameof(GetSources), new { id = source.Id }, source);
     }
     
@@ -142,6 +149,8 @@ public class ScanController : ControllerBase
         
         _context.ScanSources.Remove(source);
         await _context.SaveChangesAsync();
+        _directoryTreeCache?.InvalidateSource(id);
+        _episodeOrderCache?.InvalidateAll();
         return NoContent();
     }
 
