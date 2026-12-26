@@ -70,11 +70,12 @@ fun MusicDirectoryScreen(
     onPlayUnifiedDirectoryAudioQueue: (
         ref: DirectoryRef,
         recursive: Boolean,
+        sortBy: String,
         sortDescending: Boolean,
         searchQuery: String,
         seedSongs: List<MediaFileDto>,
         startSongId: Int?
-    ) -> Unit = { _, _, _, _, _, _ -> },
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
     onPlayVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit = { _, _, _ -> },
     onRestartVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit = { _, _, _ -> },
     onToggleFavorite: (Int) -> Unit,

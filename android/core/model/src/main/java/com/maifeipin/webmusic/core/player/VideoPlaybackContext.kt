@@ -15,6 +15,7 @@ enum class VideoPlaybackSource {
 enum class VideoSortMode(val apiSortBy: String) {
     EPISODE("episode"),
     PATH_EPISODE("path_episode"),
+    TITLE("title"),
     ORIGINAL("original");
 
     companion object {
@@ -47,6 +48,7 @@ data class VideoPlaybackContext(
             (sourceId != null || !normalizedDirectoryPath.isNullOrBlank())
 
     fun effectiveSortBy(): String = when {
+        sortMode == VideoSortMode.TITLE -> VideoSortMode.TITLE.apiSortBy
         sortMode == VideoSortMode.PATH_EPISODE || recursive -> VideoSortMode.PATH_EPISODE.apiSortBy
         else -> VideoSortMode.EPISODE.apiSortBy
     }
@@ -57,7 +59,8 @@ data class VideoPlaybackContext(
         fun forDirectory(
             ref: DirectoryRef,
             recursive: Boolean,
-            sortDescending: Boolean = false
+            sortDescending: Boolean = false,
+            sortMode: VideoSortMode = if (recursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE
         ): VideoPlaybackContext {
             return VideoPlaybackContext(
                 source = if (recursive) VideoPlaybackSource.RECURSIVE_DIRECTORY else VideoPlaybackSource.DIRECTORY,
@@ -65,7 +68,7 @@ data class VideoPlaybackContext(
                 directoryPath = ref.normalizedPath,
                 directoryDisplayName = ref.displayName,
                 recursive = recursive,
-                sortMode = if (recursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE,
+                sortMode = sortMode,
                 sortDescending = sortDescending
             )
         }

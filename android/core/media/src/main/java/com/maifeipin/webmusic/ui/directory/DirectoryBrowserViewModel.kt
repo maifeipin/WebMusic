@@ -14,7 +14,9 @@ import com.maifeipin.webmusic.core.network.TokenManager
 import com.maifeipin.webmusic.core.player.PinnedVideoDirectory
 import com.maifeipin.webmusic.core.player.VideoPinnedDirectoryRepository
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -33,7 +35,9 @@ class DirectoryBrowserSession(
     private val scope: CoroutineScope,
     private val stateStore: DirectoryBrowserStateStore,
     private val tokenManagerProvider: () -> TokenManager?,
-    private val readPinnedKeys: () -> Set<String>
+    private val readPinnedKeys: () -> Set<String>,
+    private val dataSource: DirectoryBrowserRemoteDataSource = RetrofitDirectoryBrowserDataSource(tokenManagerProvider),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     var uiState by mutableStateOf(
         DirectoryBrowserUiState(
@@ -52,7 +56,8 @@ class DirectoryBrowserSession(
 
     val coordinator = DirectoryBrowserCoordinator(
         scope = scope,
-        dataSource = RetrofitDirectoryBrowserDataSource(tokenManagerProvider),
+        dataSource = dataSource,
+        ioDispatcher = ioDispatcher,
         readPinnedKeys = readPinnedKeys,
         readState = { uiState },
         writeState = { uiState = it },
@@ -124,6 +129,7 @@ class DirectoryBrowserSession(
 
     /** TV 左侧树上下移焦 280ms 防抖预览（绝不提前建队列、绝不覆写正式历史）。 */
     fun scheduleFocusPreview(node: DirectoryTreeNode, delayMs: Long = 280L) {
+        searchDebounceJob?.cancel()
         previewDebounceJob?.cancel()
         coordinator.updateFocusMemory(focusedTreeKey = node.nodeKey)
         if (uiState.selectedNodeKey == node.nodeKey && !uiState.isContentLoading && uiState.contentError == null) {
@@ -145,6 +151,7 @@ class DirectoryBrowserSession(
         pushToHistory: Boolean = true,
         alsoExpandInTree: Boolean = false
     ) {
+        searchDebounceJob?.cancel()
         previewDebounceJob?.cancel()
         coordinator.selectDirectory(
             ref = ref,
@@ -155,6 +162,7 @@ class DirectoryBrowserSession(
     }
 
     fun openChildFolder(child: DirectoryTreeNode) {
+        searchDebounceJob?.cancel()
         previewDebounceJob?.cancel()
         coordinator.openChildFolder(child)
     }
@@ -192,16 +200,19 @@ class DirectoryBrowserSession(
     }
 
     fun popHistory(): Boolean {
+        searchDebounceJob?.cancel()
         previewDebounceJob?.cancel()
         return coordinator.popHistory()
     }
 
     fun navigateToRootOverview() {
+        searchDebounceJob?.cancel()
         previewDebounceJob?.cancel()
         coordinator.navigateToRootOverview()
     }
 
     fun navigateUpOneLevel(): Boolean {
+        searchDebounceJob?.cancel()
         previewDebounceJob?.cancel()
         return coordinator.navigateUpOneLevel()
     }
@@ -222,11 +233,15 @@ class DirectoryBrowserSession(
     }
 
     fun updateInDirectorySearch(query: String, debounceMs: Long = 350L) {
+        val targetNodeKey = uiState.selectedNodeKey
         uiState = uiState.copy(inDirSearch = query)
         searchDebounceJob?.cancel()
         searchDebounceJob = scope.launch {
             delay(debounceMs)
-            coordinator.applyInDirectorySearch(query)
+            // P1 边界守卫：防抖落点必须校验仍在原目录且搜索仍开启，杜绝搜索词串到新目录
+            if (uiState.selectedNodeKey == targetNodeKey && uiState.searchActive) {
+                coordinator.applyInDirectorySearch(query)
+            }
         }
     }
 
@@ -251,8 +266,9 @@ class DirectoryBrowserSession(
         ref: DirectoryRef,
         recursive: Boolean,
         sortDescending: Boolean,
+        sortField: DirectorySortField = uiState.sortField,
         forceRefresh: Boolean = false
-    ): List<MediaFileDto> = coordinator.getOrFetchVideoPlaylist(ref, recursive, sortDescending, forceRefresh)
+    ): List<MediaFileDto> = coordinator.getOrFetchVideoPlaylist(ref, recursive, sortDescending, sortField, forceRefresh)
 }
 
 /**

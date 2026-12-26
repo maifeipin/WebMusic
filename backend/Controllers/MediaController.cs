@@ -1314,14 +1314,26 @@ public class MediaController : ControllerBase
             });
         }
 
-        var sortByPathThenEpisode = effectiveSortBy == "path_episode";
-        var scopeKey = $"playlist:u={userId}:src={dirResolution?.MatchedSource?.Id.ToString() ?? sourceId?.ToString() ?? "any"}:path={dirResolution?.DbPath ?? ""}:rec={recursive}:mt={targetMediaType}:sort={effectiveSortBy}:desc={descending}";
-        var orderedIds = await GetNaturallyOrderedIdsAsync(
-            scopedQuery,
-            scopeKey,
-            total,
-            sortByPathThenEpisode,
-            descending);
+        IReadOnlyList<int> orderedIds;
+        if (effectiveSortBy == "title")
+        {
+            orderedIds = await (descending
+                    ? scopedQuery.OrderByDescending(m => m.Title).ThenBy(m => m.Id)
+                    : scopedQuery.OrderBy(m => m.Title).ThenBy(m => m.Id))
+                .Select(m => m.Id)
+                .ToListAsync();
+        }
+        else
+        {
+            var sortByPathThenEpisode = effectiveSortBy == "path_episode";
+            var scopeKey = $"playlist:u={userId}:src={dirResolution?.MatchedSource?.Id.ToString() ?? sourceId?.ToString() ?? "any"}:path={dirResolution?.DbPath ?? ""}:rec={recursive}:mt={targetMediaType}:sort={effectiveSortBy}:desc={descending}";
+            orderedIds = await GetNaturallyOrderedIdsAsync(
+                scopedQuery,
+                scopeKey,
+                total,
+                sortByPathThenEpisode,
+                descending);
+        }
 
         var rows = await _context.MediaFiles
             .Where(m => orderedIds.Contains(m.Id))

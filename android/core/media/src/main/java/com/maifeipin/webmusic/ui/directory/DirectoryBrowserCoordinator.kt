@@ -9,6 +9,7 @@ import com.maifeipin.webmusic.core.network.TokenManager
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoPlaybackSource
+import com.maifeipin.webmusic.core.player.VideoSortMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -251,10 +252,15 @@ fun resolveBrowserVideoPlayback(
             sortDescending = state.sortDescending
         ) to listOf(video)
     } else {
+        val sortMode = when (state.sortField) {
+            DirectorySortField.TITLE -> VideoSortMode.TITLE
+            DirectorySortField.EPISODE_NATURAL -> if (state.recursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE
+        }
         val ctx = VideoPlaybackContext.forDirectory(
             ref = ref,
             recursive = state.recursive,
-            sortDescending = state.sortDescending
+            sortDescending = state.sortDescending,
+            sortMode = sortMode
         )
         val candidates = state.videoFullPlaylist.ifEmpty { state.contentItems.filter { it.isVideo() } }
         ctx to candidates
@@ -1119,9 +1125,10 @@ class DirectoryBrowserCoordinator(
         ref: DirectoryRef,
         recursive: Boolean,
         sortDescending: Boolean,
+        sortField: DirectorySortField = DirectorySortField.EPISODE_NATURAL,
         forceRefresh: Boolean = false
     ): List<MediaFileDto> {
-        val sortBy = if (recursive) "path_episode" else "episode"
+        val sortBy = sortField.apiSortBy(recursive)
         val sortDir = if (sortDescending) "desc" else "asc"
         val key = VideoPlaylistCacheKey(
             sourceId = ref.sourceId,
@@ -1362,6 +1369,13 @@ class DirectoryBrowserCoordinator(
             isPreviewSelection = isPreview,
             searchActive = if (sameDir) cur.searchActive else false,
             inDirSearch = if (sameDir) cur.inDirSearch else "",
+            // P1 边界守卫：跨目录切换时立即清空上一目录的子目录与媒体列表，杜绝弱网失败后残留旧目录内容
+            contentSubfolders = if (sameDir) cur.contentSubfolders else emptyList(),
+            contentItems = if (sameDir) cur.contentItems else emptyList(),
+            totalItems = if (sameDir) cur.totalItems else 0,
+            loadedStartPage = if (sameDir) cur.loadedStartPage else 1,
+            loadedEndPage = if (sameDir) cur.loadedEndPage else 1,
+            contentError = null,
             highlightMediaId = highlightMediaId,
             locatedIndex = null,
             videoFullPlaylist = if (sameDir && !isPreview) cur.videoFullPlaylist else emptyList(),
@@ -1516,6 +1530,7 @@ class DirectoryBrowserCoordinator(
                         ref = ref,
                         recursive = state.recursive,
                         sortDescending = state.sortDescending,
+                        sortField = state.sortField,
                         forceRefresh = forceRefresh
                     )
                     val latest = readState()

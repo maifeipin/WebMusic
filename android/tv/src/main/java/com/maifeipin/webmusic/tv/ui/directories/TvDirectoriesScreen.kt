@@ -53,6 +53,7 @@ import com.maifeipin.webmusic.core.network.ActiveRouteKind
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.ResolvedNetworkRoute
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
+import com.maifeipin.webmusic.core.player.VideoSortMode
 import com.maifeipin.webmusic.tv.ui.components.TvActionChip
 import com.maifeipin.webmusic.tv.ui.components.TvContextMenuDialog
 import com.maifeipin.webmusic.tv.ui.components.TvMenuActionItem
@@ -261,14 +262,19 @@ fun TvDirectoriesScreen(
         scope.launch {
             val playlist = uiState.videoFullPlaylist.ifEmpty {
                 runCatching {
-                    session.getOrFetchVideoPlaylist(ref, uiState.recursive, uiState.sortDescending)
+                    session.getOrFetchVideoPlaylist(ref, uiState.recursive, uiState.sortDescending, uiState.sortField)
                 }.getOrDefault(uiState.contentItems.filter { it.isVideo() })
             }
             val startVideo = target ?: playlist.firstOrNull() ?: return@launch
+            val sortMode = when (uiState.sortField) {
+                DirectorySortField.TITLE -> VideoSortMode.TITLE
+                DirectorySortField.EPISODE_NATURAL -> if (uiState.recursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE
+            }
             val ctx = VideoPlaybackContext.forDirectory(
                 ref = ref,
                 recursive = uiState.recursive,
-                sortDescending = uiState.sortDescending
+                sortDescending = uiState.sortDescending,
+                sortMode = sortMode
             )
             host.video.openVideo(
                 song = startVideo,
@@ -282,12 +288,15 @@ fun TvDirectoriesScreen(
     fun playAudioInCurrentBrowser(startSong: MediaFileDto?) {
         val ref = uiState.selectedRef ?: return
         val audioSeeds = uiState.contentItems.filter { !it.isVideo() }
+        val effRec = uiState.recursive || uiState.inDirSearch.isNotBlank()
+        val sortBy = uiState.sortField.apiSortBy(effRec)
         if (startSong != null) {
             session.updateFocusMemory(focusedMediaId = startSong.id)
         }
         host.audio.onPlayUnifiedDirectoryAudioQueue(
             ref,
             uiState.recursive,
+            sortBy,
             uiState.sortDescending,
             uiState.inDirSearch,
             audioSeeds,
@@ -578,13 +587,14 @@ fun TvDirectoriesScreen(
                         session.selectDirectory(node.ref, pushToHistory = true)
                         scope.launch {
                             val list = runCatching {
-                                session.getOrFetchVideoPlaylist(node.ref, recursive = true, sortDescending = uiState.sortDescending)
+                                session.getOrFetchVideoPlaylist(node.ref, recursive = true, sortDescending = uiState.sortDescending, sortField = uiState.sortField)
                             }.getOrDefault(emptyList())
                             val first = list.firstOrNull() ?: return@launch
+                            val sortMode = if (uiState.sortField == DirectorySortField.TITLE) VideoSortMode.TITLE else VideoSortMode.PATH_EPISODE
                             host.video.openVideo(
                                 song = first,
                                 candidates = list,
-                                playbackContext = VideoPlaybackContext.forDirectory(node.ref, recursive = true, sortDescending = uiState.sortDescending)
+                                playbackContext = VideoPlaybackContext.forDirectory(node.ref, recursive = true, sortDescending = uiState.sortDescending, sortMode = sortMode)
                             )
                         }
                     }
@@ -596,6 +606,7 @@ fun TvDirectoriesScreen(
                         host.audio.onPlayUnifiedDirectoryAudioQueue(
                             node.ref,
                             true,
+                            uiState.sortField.apiSortBy(recursive = true),
                             uiState.sortDescending,
                             "",
                             emptyList(),

@@ -45,6 +45,7 @@ import com.maifeipin.webmusic.core.player.PinnedVideoDirectory
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoProgressStore
+import com.maifeipin.webmusic.core.player.VideoSortMode
 import com.maifeipin.webmusic.core.player.VideoWatchRecord
 import com.maifeipin.webmusic.core.player.VideoWatchRepository
 import com.maifeipin.webmusic.core.storage.OfflineDownloadManager
@@ -91,6 +92,7 @@ fun MobileDirectoryBrowserScreen(
     onPlayUnifiedDirectoryAudioQueue: (
         ref: DirectoryRef,
         recursive: Boolean,
+        sortBy: String,
         sortDescending: Boolean,
         searchQuery: String,
         seedSongs: List<MediaFileDto>,
@@ -518,7 +520,7 @@ fun MobileDirectoryBrowserScreen(
                                     scope.launch {
                                         val playlist = uiState.videoFullPlaylist.ifEmpty {
                                             runCatching {
-                                                session.getOrFetchVideoPlaylist(currentRef, uiState.recursive, uiState.sortDescending)
+                                                session.getOrFetchVideoPlaylist(currentRef, uiState.recursive, uiState.sortDescending, uiState.sortField)
                                             }.getOrDefault(uiState.contentItems.filter { it.isVideo() })
                                         }
                                         val target = when (val act = resumeAction) {
@@ -526,7 +528,11 @@ fun MobileDirectoryBrowserScreen(
                                             is DirectoryResumeAction.ContinueNextUp -> act.nextEpisode
                                             else -> playlist.firstOrNull()
                                         } ?: return@launch
-                                        val ctx = VideoPlaybackContext.forDirectory(currentRef, uiState.recursive, uiState.sortDescending)
+                                        val sortMode = when (uiState.sortField) {
+                                            DirectorySortField.TITLE -> VideoSortMode.TITLE
+                                            DirectorySortField.EPISODE_NATURAL -> if (uiState.recursive) VideoSortMode.PATH_EPISODE else VideoSortMode.EPISODE
+                                        }
+                                        val ctx = VideoPlaybackContext.forDirectory(currentRef, uiState.recursive, uiState.sortDescending, sortMode)
                                         onPlayVideo(target, ctx, playlist)
                                     }
                                 },
@@ -545,9 +551,11 @@ fun MobileDirectoryBrowserScreen(
                             OutlinedButton(
                                 onClick = {
                                     val seeds = uiState.contentItems.filter { !it.isVideo() }
+                                    val effRec = uiState.recursive || uiState.inDirSearch.isNotBlank()
                                     onPlayUnifiedDirectoryAudioQueue(
                                         currentRef,
                                         uiState.recursive,
+                                        uiState.sortField.apiSortBy(effRec),
                                         uiState.sortDescending,
                                         uiState.inDirSearch,
                                         seeds,
@@ -690,8 +698,9 @@ fun MobileDirectoryBrowserScreen(
                                         updatedCoverUrls = updatedCoverUrls,
                                         onClick = {
                                             val seeds = uiState.contentItems.filter { !it.isVideo() }
+                                            val effRec = uiState.recursive || uiState.inDirSearch.isNotBlank()
                                             onPlayUnifiedDirectoryAudioQueue(
-                                                currentRef, uiState.recursive, uiState.sortDescending, uiState.inDirSearch, seeds, media.id
+                                                currentRef, uiState.recursive, uiState.sortField.apiSortBy(effRec), uiState.sortDescending, uiState.inDirSearch, seeds, media.id
                                             )
                                         },
                                         onToggleFavorite = { onToggleFavorite(media.id) },
@@ -795,8 +804,9 @@ fun MobileDirectoryBrowserScreen(
                                         updatedCoverUrls = updatedCoverUrls,
                                         onClick = {
                                             val seeds = uiState.contentItems.filter { !it.isVideo() }
+                                            val effRec = uiState.recursive || uiState.inDirSearch.isNotBlank()
                                             onPlayUnifiedDirectoryAudioQueue(
-                                                currentRef, uiState.recursive, uiState.sortDescending, uiState.inDirSearch, seeds, media.id
+                                                currentRef, uiState.recursive, uiState.sortField.apiSortBy(effRec), uiState.sortDescending, uiState.inDirSearch, seeds, media.id
                                             )
                                         },
                                         onToggleFavorite = { onToggleFavorite(media.id) },

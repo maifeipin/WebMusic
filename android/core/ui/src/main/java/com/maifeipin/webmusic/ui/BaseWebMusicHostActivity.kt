@@ -381,7 +381,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                             )
                         }
                     },
-                    onPlayUnifiedDirectoryAudioQueue = { ref, recursive, sortDescending, searchQuery, seedSongs, startSongId ->
+                    onPlayUnifiedDirectoryAudioQueue = { ref, recursive, sortBy, sortDescending, searchQuery, seedSongs, startSongId ->
                         playQueueFromIdSource(
                             seedSongs = seedSongs,
                             startSongId = startSongId
@@ -393,7 +393,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                                 recursive = recursive || q != null,
                                 mediaType = "audio",
                                 search = q,
-                                sortBy = "title",
+                                sortBy = sortBy,
                                 sortDirection = if (sortDescending) "desc" else "asc"
                             )
                         }
@@ -880,11 +880,12 @@ fun MainAppScreen(
     onPlayUnifiedDirectoryAudioQueue: (
         ref: DirectoryRef,
         recursive: Boolean,
+        sortBy: String,
         sortDescending: Boolean,
         searchQuery: String,
         seedSongs: List<MediaFileDto>,
         startSongId: Int?
-    ) -> Unit = { _, _, _, _, seedSongs, startId ->
+    ) -> Unit = { _, _, _, _, _, seedSongs, startId ->
         val idx = startId?.let { id -> seedSongs.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
         if (seedSongs.isNotEmpty()) onPlaySongFromList(seedSongs, idx)
     },
@@ -2010,9 +2011,9 @@ fun MainAppScreen(
                                     dirState.songs.forEach { knownSongDetails[it.id] = it }
                                     onPlayDirectoryQueue(dirState, startSongId)
                                 },
-                                onPlayUnifiedDirectoryAudioQueue = { ref, rec, desc, q, seeds, startId ->
+                                onPlayUnifiedDirectoryAudioQueue = { ref, rec, sortBy, desc, q, seeds, startId ->
                                     seeds.forEach { knownSongDetails[it.id] = it }
-                                    onPlayUnifiedDirectoryAudioQueue(ref, rec, desc, q, seeds, startId)
+                                    onPlayUnifiedDirectoryAudioQueue(ref, rec, sortBy, desc, q, seeds, startId)
                                 },
                                 onPlayVideo = { mv, ctx, candidates ->
                                     if (isPlaying) onPlayPauseClick()
@@ -2111,9 +2112,9 @@ fun MainAppScreen(
                                 startFromBeginning = true
                             )
                         },
-                        onPlayUnifiedDirectoryAudioQueue = { ref, rec, desc, q, seeds, startId ->
+                        onPlayUnifiedDirectoryAudioQueue = { ref, rec, sortBy, desc, q, seeds, startId ->
                             seeds.forEach { knownSongDetails[it.id] = it }
-                            onPlayUnifiedDirectoryAudioQueue(ref, rec, desc, q, seeds, startId)
+                            onPlayUnifiedDirectoryAudioQueue(ref, rec, sortBy, desc, q, seeds, startId)
                         },
                         onToggleFavorite = { toggleFavorite(it) },
                         onAddToPlaylist = { songToAddToPlaylist = it },

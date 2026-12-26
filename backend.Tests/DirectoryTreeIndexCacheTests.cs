@@ -371,5 +371,12 @@ public class DirectoryTreeIndexCacheTests
             page: 1, pageSize: 2, sourceId: 22, path: "media/mix", mediaType: "audio",
             sortBy: "title", sortDirection: "asc", locateMediaId: 12)).Result!);
         Assert.Equal(JsonValueKind.Null, locateWrongMediaType.GetProperty("locatedIndex").ValueKind);
+
+        // 6. GetDirectoryPlaylist with sortBy=title & sortDirection=desc matches exact title desc order
+        var playlistDesc = SerializeOk(await controller.GetDirectoryPlaylist(
+            sourceId: 22, path: "media/mix", recursive: false, mediaType: "all",
+            sortBy: "title", sortDirection: "desc"));
+        var plIds = playlistDesc.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("Id").GetInt32()).ToArray();
+        Assert.Equal(new[] { 14, 12, 13, 11, 10 }, plIds);
     }
 }

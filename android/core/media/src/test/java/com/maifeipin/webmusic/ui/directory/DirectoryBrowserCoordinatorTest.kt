@@ -41,6 +41,7 @@ private class FakeDirectoryBrowserDataSource : DirectoryBrowserRemoteDataSource 
 
     val dirCalls = CopyOnWriteArrayList<DirCall>()
     val mediaCalls = CopyOnWriteArrayList<MediaCall>()
+    val playlistSortCalls = CopyOnWriteArrayList<Pair<String?, String?>>()
     val playlistCallCount = AtomicInteger(0)
 
     var onGetDirectory: suspend (DirCall) -> List<DirectoryNodeDto> = { emptyList() }
@@ -97,6 +98,7 @@ private class FakeDirectoryBrowserDataSource : DirectoryBrowserRemoteDataSource 
         sortDirection: String?
     ): DirectoryPlaylistResponse {
         playlistCallCount.incrementAndGet()
+        playlistSortCalls.add(sortBy to sortDirection)
         return onGetDirectoryPlaylist(sourceId, path, recursive, mediaType)
     }
 }
@@ -653,6 +655,134 @@ class DirectoryBrowserCoordinatorTest {
         assertTrue(state.contentError!!.contains("403"))
         // 缓存被清空后，展开的根节点下不再残留旧缓存子节点
         assertEquals(1, state.visibleTreeRows.size)
+
+        scope.cancel()
+    }
+
+    @Test
+    fun `switching to directory B that fails immediately clears directory A items so stale media never bleeds`() = runBlocking {
+        val ds = FakeDirectoryBrowserDataSource()
+        ds.onGetDirectory = { emptyList() }
+        ds.onGetMediaFiles = { call ->
+            if (call.path == "dirA") {
+                PagedResult(total = 1, page = 1, pageSize = 40, files = listOf(mediaDto(101, 22, "dirA", "A.mkv", true)))
+            } else {
+                throw java.io.IOException("Weak network on dirB")
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var state = DirectoryBrowserUiState()
+        val coordinator = DirectoryBrowserCoordinator(
+            scope = scope,
+            dataSource = ds,
+            ioDispatcher = Dispatchers.Unconfined,
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        coordinator.selectDirectory(DirectoryRef(22, "dirA", "dirA"))
+        waitUntil { !state.isContentLoading && state.contentItems.size == 1 }
+        assertEquals(listOf(101), state.contentItems.map { it.id })
+
+        // 切至目录 B 且网络失败：必须立刻清空目录 A 的内容，不可在 B 的标题下残留 A.mkv
+        coordinator.selectDirectory(DirectoryRef(22, "dirB", "dirB"))
+        waitUntil { !state.isContentLoading && state.contentError != null }
+        assertEquals("dirB", state.selectedRef?.normalizedPath)
+        assertTrue(state.contentItems.isEmpty())
+        assertTrue(state.contentSubfolders.isEmpty())
+        assertEquals(0, state.totalItems)
+
+        scope.cancel()
+    }
+
+    @Test
+    fun `browse sortField TITLE descending propagates consistently to both video playlist request and playback context`() = runBlocking {
+        val ds = FakeDirectoryBrowserDataSource()
+        ds.onGetDirectory = { emptyList() }
+        val vid = mediaDto(501, 22, "mix", "Zeta.mkv", isVideo = true)
+        ds.onGetMediaFiles = { PagedResult(total = 1, page = 1, pageSize = 40, files = listOf(vid)) }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var state = DirectoryBrowserUiState()
+        val coordinator = DirectoryBrowserCoordinator(
+            scope = scope,
+            dataSource = ds,
+            ioDispatcher = Dispatchers.Unconfined,
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        coordinator.selectDirectory(DirectoryRef(22, "mix", "mix"))
+        waitUntil { !state.isContentLoading && ds.playlistSortCalls.isNotEmpty() }
+
+        // 切换为「名称倒序」
+        coordinator.setSort(DirectorySortField.TITLE, descending = true)
+        waitUntil { !state.isContentLoading && ds.playlistSortCalls.size >= 2 }
+
+        assertEquals("title" to "desc", ds.playlistSortCalls.last())
+        val (ctx, _) = resolveBrowserVideoPlayback(state, vid)
+        assertEquals("title", ctx.effectiveSortBy())
+        assertEquals("desc", ctx.effectiveSortDirection())
+
+        scope.cancel()
+    }
+
+    @Test
+    fun `DirectoryBrowserSession cancels pending search debounce when switching directory so stale query never bleeds`() = runBlocking {
+        val ds = FakeDirectoryBrowserDataSource()
+        ds.onGetDirectory = { emptyList() }
+        val fileCalls = mutableListOf<Pair<String, String?>>()
+        ds.onGetMediaFiles = { call ->
+            val p = call.path ?: ""
+            synchronized(fileCalls) { fileCalls.add(p to call.search) }
+            PagedResult(
+                total = 1,
+                page = 1,
+                pageSize = 40,
+                files = listOf(mediaDto(if (p == "dirA") 1 else 2, 22, p, "$p.mp3", false))
+            )
+        }
+
+        val memStore = object : com.maifeipin.webmusic.core.player.KeyValueStore {
+            private val map = HashMap<String, String>()
+            override fun getString(key: String): String? = map[key]
+            override fun putString(key: String, value: String) { map[key] = value }
+            override fun remove(key: String) { map.remove(key) }
+        }
+        val stateStore = com.maifeipin.webmusic.core.directory.DirectoryBrowserStateStore(memStore)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val session = DirectoryBrowserSession(
+            scopeId = "mobile_music",
+            defaultFilter = DirectoryMediaFilter.AUDIO,
+            defaultViewMode = DirectoryContentViewMode.LIST,
+            autoSelectDefaultSource = false,
+            scope = scope,
+            stateStore = stateStore,
+            tokenManagerProvider = { null },
+            readPinnedKeys = { emptySet() },
+            dataSource = ds,
+            ioDispatcher = Dispatchers.Default
+        )
+
+        // 1) 进入目录 A，开启目录内搜索并键入关键词（350ms 防抖待触发）
+        session.selectDirectory(DirectoryRef(22, "dirA", "dirA"))
+        waitUntil { !session.uiState.isContentLoading && session.uiState.selectedRef?.normalizedPath == "dirA" }
+        session.setSearchActive(true)
+        session.updateInDirectorySearch("周杰伦", debounceMs = 120L)
+
+        // 2) 在防抖触发前立即切换至目录 B
+        delay(20)
+        session.selectDirectory(DirectoryRef(22, "dirB", "dirB"))
+        waitUntil { !session.uiState.isContentLoading && session.uiState.selectedRef?.normalizedPath == "dirB" }
+
+        // 3) 等待超过防抖窗口，确认目录 B 从未收到旧搜索词 "周杰伦"
+        delay(200)
+        assertEquals("", session.uiState.inDirSearch)
+        assertFalse(session.uiState.searchActive)
+        val dirBCalls = synchronized(fileCalls) { fileCalls.filter { it.first == "dirB" } }
+        assertTrue(dirBCalls.isNotEmpty())
+        assertTrue(dirBCalls.none { !it.second.isNullOrBlank() })
 
         scope.cancel()
     }

@@ -312,11 +312,12 @@ class HostAudioPlaybackState(
     val onPlayUnifiedDirectoryAudioQueue: (
         ref: DirectoryRef,
         recursive: Boolean,
+        sortBy: String,
         sortDescending: Boolean,
         searchQuery: String,
         seedSongs: List<MediaFileDto>,
         startSongId: Int?
-    ) -> Unit = { _, _, _, _, seedSongs, startSongId ->
+    ) -> Unit = { _, _, _, _, _, seedSongs, startSongId ->
         val idx = startSongId?.let { id -> seedSongs.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
         if (seedSongs.isNotEmpty()) onPlaySongFromList(seedSongs, idx)
     },
