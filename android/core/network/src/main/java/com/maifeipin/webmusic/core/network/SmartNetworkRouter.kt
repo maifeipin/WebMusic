@@ -19,9 +19,14 @@ import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.net.InetAddress
 import java.net.URI
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import okhttp3.Call
 
 private const val SMART_NET_TAG = "SmartNetworkRouter"
 
@@ -298,14 +303,110 @@ object SmartNetworkSelector {
 }
 
 /**
+ * 纯 JVM 可测的并发探测版本锁：
+ * 保证任何较早启动、较晚返回的同步 OkHttp 探测（自动探测或手动测速）绝不会覆盖更新的配置或探测结果。
+ */
+internal class ProbeGenerationGate {
+    private val latestGeneration = AtomicLong(0L)
+    private val lock = Any()
+
+    fun nextGeneration(): Long = latestGeneration.incrementAndGet()
+
+    fun currentGeneration(): Long = latestGeneration.get()
+
+    fun isCurrent(generation: Long): Boolean = generation == latestGeneration.get()
+
+    fun <T> commitIfCurrent(generation: Long, onCommit: () -> T, onStale: () -> T): T {
+        synchronized(lock) {
+            return if (generation == latestGeneration.get()) {
+                onCommit()
+            } else {
+                onStale()
+            }
+        }
+    }
+}
+
+/**
+ * 同网络下直连入口失效的主动恢复状态机（纯 JVM 可测）：
+ * - 仅在 [NetworkRouteMode.AUTO] 且当前位于 LAN_DIRECT / TAILSCALE 时生效；
+ * - 严格尊重用户手动指定的 FORCE_* 模式，绝不越权切线；
+ * - HTTP 401/403/4xx 等任何服务端响应（含鉴权失败）说明网络可达，重置失败计数且绝不触发切线；
+ * - 连续传输层连接失败达到阈值后触发重探，并按 5s → 15s → 30s → 60s 指数退避，防止抖动期间探测风暴。
+ */
+internal class RouteFailoverTracker(
+    private val failureThreshold: Int = 2,
+    private val backoffStepsMs: LongArray = longArrayOf(5_000L, 15_000L, 30_000L, 60_000L),
+    private val nowMsProvider: () -> Long = { System.currentTimeMillis() }
+) {
+    private var consecutiveFailures: Int = 0
+    private var backoffLevel: Int = 0
+    private var nextAllowedReprobeAtMs: Long = 0L
+
+    @Synchronized
+    fun reset() {
+        consecutiveFailures = 0
+        backoffLevel = 0
+        nextAllowedReprobeAtMs = 0L
+    }
+
+    /** 收到任意 HTTP 状态码（含 2xx / 401 / 403 / 404）说明传输链路畅通，清空连续失败记录与退避。 */
+    @Synchronized
+    fun onHttpResponse(@Suppress("UNUSED_PARAMETER") statusCode: Int) {
+        consecutiveFailures = 0
+        backoffLevel = 0
+        nextAllowedReprobeAtMs = 0L
+    }
+
+    /**
+     * 记录一次非取消的传输层异常；返回 true 表示允许立刻触发一次后台重探（LAN → Tailscale → 公网）。
+     */
+    @Synchronized
+    fun onTransportFailure(route: ResolvedNetworkRoute, error: Throwable, callCanceled: Boolean = false): Boolean {
+        if (callCanceled) return false
+        if (route.mode != NetworkRouteMode.AUTO) return false
+        if (route.activeKind == ActiveRouteKind.PUBLIC_HTTPS) return false
+        if (route.isProbing) return false
+
+        val msg = error.message.orEmpty()
+        if (msg.contains("Canceled", ignoreCase = true) ||
+            msg.contains("拒绝在未验证", ignoreCase = false)
+        ) {
+            return false
+        }
+
+        consecutiveFailures++
+        if (consecutiveFailures < failureThreshold) {
+            return false
+        }
+
+        val now = nowMsProvider()
+        if (now < nextAllowedReprobeAtMs) {
+            return false
+        }
+
+        val delayMs = backoffStepsMs[backoffLevel.coerceAtMost(backoffStepsMs.lastIndex)]
+        backoffLevel++
+        consecutiveFailures = 0
+        nextAllowedReprobeAtMs = now + delayMs
+        return true
+    }
+}
+
+/**
  * 手机与 TV 共享的智能网络选路协调器（单例，位于 :core:network）：
  * - 冷启动零阻塞：先以安全默认路径立即可用，后台 IO 异步探测并平滑切换；
  * - 监听 Android ConnectivityManager 网络变化（Wi-Fi / 蜂窝 / 有线 / VPN），自动重新探测；
+ * - 通过探测版本号（ProbeGenerationGate）与在途 Call 取消杜绝并发旧结果覆盖；
+ * - 同网络下内网直连入口故障时自动带退避重探（LAN → Tailscale → 公网），且严守 FORCE_* 与 401/403 边界；
  * - 通过自定义 OkHttp Dns（SmartNetworkDns）统一接管 Retrofit API、Media3、Coil 封面、离线下载与 LibVLC 桥接。
  */
 object SmartNetworkRouter {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val probeGate = ProbeGenerationGate()
+    private val failoverTracker = RouteFailoverTracker()
+    private val activeProbeCalls = Collections.newSetFromMap(ConcurrentHashMap<Call, Boolean>())
 
     @Volatile
     private var appContext: Context? = null
@@ -439,6 +540,10 @@ object SmartNetworkRouter {
     fun onConfigChanged(context: Context? = appContext) {
         val ctx = context?.applicationContext ?: return
         appContext = ctx
+        // 配置变更立刻使全部旧在途探测失效并取消，防止旧结果回写覆盖新模式
+        probeGate.nextGeneration()
+        cancelActiveProbeCalls()
+        failoverTracker.reset()
         WebMusicNetwork.evictConnectionPool()
         applyImmediateBaseline(ctx)
         reprobeAsync("config-changed")
@@ -446,17 +551,53 @@ object SmartNetworkRouter {
 
     fun reprobeAsync(reason: String = "manual") {
         val ctx = appContext ?: return
+        val generation = probeGate.nextGeneration()
         probeJob?.cancel()
+        cancelActiveProbeCalls()
         probeJob = scope.launch {
-            runProbeInternal(ctx, reason)
+            runProbeInternal(ctx, reason, generation)
         }
     }
 
     suspend fun probeNow(context: Context? = appContext): ResolvedNetworkRoute {
         val ctx = context?.applicationContext ?: appContext ?: return _currentRoute.value
         appContext = ctx
+        val generation = probeGate.nextGeneration()
+        probeJob?.cancel()
+        cancelActiveProbeCalls()
         return withContext(Dispatchers.IO) {
-            runProbeInternal(ctx, "user-test")
+            runProbeInternal(ctx, "user-test", generation)
+        }
+    }
+
+    /** 业务层收到任意 HTTP 响应（包括 200 / 401 / 403 / 404）后调用：说明链路可达，清除连续失败计数。 */
+    fun reportHttpResponse(statusCode: Int) {
+        failoverTracker.onHttpResponse(statusCode)
+    }
+
+    /**
+     * 业务层遭遇传输层 IOException 时调用：
+     * - AUTO 模式下若当前直连入口连续连接失败达到阈值且超过退避窗，触发一次后台重新选路（LAN → Tailscale → 公网）；
+     * - 强制线路（FORCE_*）或已处于公网 HTTPS 时直接忽略。
+     */
+    fun reportTransportFailure(error: Throwable, callCanceled: Boolean = false) {
+        if (appContext == null) return
+        val current = _currentRoute.value
+        if (failoverTracker.onTransportFailure(current, error, callCanceled)) {
+            runCatching {
+                Log.w(
+                    SMART_NET_TAG,
+                    "Active direct route ${current.activeKind} failed consecutively (${error.javaClass.simpleName}), scheduling auto-failover reprobe"
+                )
+            }
+            reprobeAsync("auto-failover")
+        }
+    }
+
+    private fun cancelActiveProbeCalls() {
+        val snapshot = activeProbeCalls.toList()
+        snapshot.forEach { call ->
+            runCatching { call.cancel() }
         }
     }
 
@@ -478,6 +619,7 @@ object SmartNetworkRouter {
     }
 
     private fun scheduleDebouncedReprobe(reason: String) {
+        failoverTracker.reset()
         debounceJob?.cancel()
         debounceJob = scope.launch {
             delay(800L)
@@ -485,7 +627,8 @@ object SmartNetworkRouter {
         }
     }
 
-    private fun runProbeInternal(ctx: Context, reason: String): ResolvedNetworkRoute {
+    private fun runProbeInternal(ctx: Context, reason: String, generation: Long): ResolvedNetworkRoute {
+        if (!probeGate.isCurrent(generation)) return _currentRoute.value
         val tm = TokenManager(ctx)
         val mode = tm.routeMode
         val publicUrl = tm.serverUrl
@@ -493,10 +636,19 @@ object SmartNetworkRouter {
         val tsUrl = tm.intranetUrl
         val tsVpnOk = tm.isIntranetVpnCurrentlyVerified()
 
-        _currentRoute.value = _currentRoute.value.copy(isProbing = true)
+        val enteredProbing = probeGate.commitIfCurrent(
+            generation = generation,
+            onCommit = {
+                _currentRoute.value = _currentRoute.value.copy(isProbing = true)
+                true
+            },
+            onStale = { false }
+        )
+        if (!enteredProbing) return _currentRoute.value
 
         // 1. 探测局域网直连（严格 CA TLS + WebMusic 后端身份校验）
         val lanProbe: RouteProbeResult? = if (lanSpec != null) {
+            if (!probeGate.isCurrent(generation)) return _currentRoute.value
             probeWebMusicEndpoint(
                 kind = ActiveRouteKind.LAN_DIRECT,
                 targetDisplay = lanSpec.displayLabel,
@@ -516,6 +668,8 @@ object SmartNetworkRouter {
                 detail = "格式不受信任（需内网 HTTPS 或私有 IP）"
             )
         } else null
+
+        if (!probeGate.isCurrent(generation)) return _currentRoute.value
 
         // 2. 探测 Tailscale（若为 HTTP CGNAT 必须先通过实时 VPN 路由校验）
         val tsProbe: RouteProbeResult? = if (PkceHelper.isTrustedIntranetUrl(tsUrl)) {
@@ -540,6 +694,8 @@ object SmartNetworkRouter {
                 )
             }
         } else null
+
+        if (!probeGate.isCurrent(generation)) return _currentRoute.value
 
         // 3. 探测公网 HTTPS（在自动且局域网已命中、且非用户手动测试时可跳过以节省冷启动开销）
         val shouldProbePublic = (reason == "user-test") ||
@@ -569,22 +725,34 @@ object SmartNetworkRouter {
             publicProbe = publicProbe,
             nowMs = System.currentTimeMillis()
         )
-        val prevRoute = _currentRoute.value
-        _currentRoute.value = resolved
-        if (prevRoute.activeKind != resolved.activeKind ||
-            prevRoute.activeBaseUrl != resolved.activeBaseUrl ||
-            prevRoute.lanDnsOverrideIp != resolved.lanDnsOverrideIp
-        ) {
-            WebMusicNetwork.evictConnectionPool()
-        }
-        runCatching {
-            Log.i(
-                SMART_NET_TAG,
-                "reason=$reason mode=${resolved.mode.storageKey} active=${resolved.activeKind} base=${resolved.activeBaseUrl} " +
-                    "lanIp=${resolved.lanDnsOverrideIp} latencyMs=${resolved.latencyMs}"
-            )
-        }
-        return resolved
+        return probeGate.commitIfCurrent(
+            generation = generation,
+            onCommit = {
+                val prevRoute = _currentRoute.value
+                _currentRoute.value = resolved
+                if (prevRoute.activeKind != resolved.activeKind ||
+                    prevRoute.activeBaseUrl != resolved.activeBaseUrl ||
+                    prevRoute.lanDnsOverrideIp != resolved.lanDnsOverrideIp
+                ) {
+                    failoverTracker.reset()
+                    WebMusicNetwork.evictConnectionPool()
+                }
+                runCatching {
+                    Log.i(
+                        SMART_NET_TAG,
+                        "gen=$generation reason=$reason mode=${resolved.mode.storageKey} active=${resolved.activeKind} base=${resolved.activeBaseUrl} " +
+                            "lanIp=${resolved.lanDnsOverrideIp} latencyMs=${resolved.latencyMs}"
+                    )
+                }
+                resolved
+            },
+            onStale = {
+                runCatching {
+                    Log.d(SMART_NET_TAG, "Discarded stale probe result gen=$generation (latest=${probeGate.currentGeneration()}, reason=$reason)")
+                }
+                _currentRoute.value
+            }
+        )
     }
 
     private fun probeWebMusicEndpoint(
@@ -627,19 +795,27 @@ object SmartNetworkRouter {
             .build()
 
         val t0 = System.nanoTime()
+        val firstCall = client.newCall(req)
+        activeProbeCalls.add(firstCall)
         return try {
-            client.newCall(req).execute().use { resp ->
+            firstCall.execute().use { resp ->
                 val coldMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                 val body = resp.body?.string()
                 if (resp.isSuccessful && SmartNetworkSelector.isValidWebMusicAuthConfigBody(body)) {
                     // 复测同一条已建连 TLS Keep-Alive 通道的真实稳态业务 RTT（排除低功耗电视首次 TLS 握手 CPU 耗时干扰）
                     val warmMs = runCatching {
                         val tWarm = System.nanoTime()
-                        client.newCall(req).execute().use { resp2 ->
-                            resp2.body?.close()
-                            if (resp2.isSuccessful) {
-                                ((System.nanoTime() - tWarm) / 1_000_000L).coerceAtLeast(1L)
-                            } else coldMs
+                        val warmCall = client.newCall(req)
+                        activeProbeCalls.add(warmCall)
+                        try {
+                            warmCall.execute().use { resp2 ->
+                                resp2.body?.close()
+                                if (resp2.isSuccessful) {
+                                    ((System.nanoTime() - tWarm) / 1_000_000L).coerceAtLeast(1L)
+                                } else coldMs
+                            }
+                        } finally {
+                            activeProbeCalls.remove(warmCall)
                         }
                     }.getOrDefault(coldMs)
                     RouteProbeResult(
@@ -669,6 +845,7 @@ object SmartNetworkRouter {
                 detail = "$simple: ${e.message?.take(60) ?: "不可达"}"
             )
         } finally {
+            activeProbeCalls.remove(firstCall)
             runCatching { client.connectionPool.evictAll() }
             runCatching { client.dispatcher.executorService.shutdown() }
         }

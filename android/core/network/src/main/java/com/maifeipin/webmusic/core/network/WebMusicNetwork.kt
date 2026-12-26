@@ -322,6 +322,20 @@ object WebMusicNetwork {
         }
     }
 
+    /** 业务链路健康观测拦截器：同网络下直连入口故障时向 SmartNetworkRouter 上报传输层异常；401/403 等 HTTP 响应不切线。 */
+    private class RouteHealthInterceptor : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            return try {
+                val response = chain.proceed(chain.request())
+                SmartNetworkRouter.reportHttpResponse(response.code)
+                response
+            } catch (e: java.io.IOException) {
+                SmartNetworkRouter.reportTransportFailure(e, callCanceled = chain.call().isCanceled())
+                throw e
+            }
+        }
+    }
+
     /** 跨 API / 封面 / Media3 共享的 TLS 长连接池，避免电视端每次请求重复支付 ~120ms 冷 TLS 握手耗时；切网时自动清理。 */
     private val sharedConnectionPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
 
@@ -340,6 +354,7 @@ object WebMusicNetwork {
             .connectionPool(sharedConnectionPool)
             .dns(SmartNetworkRouter.createDns())
             .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
+            .addInterceptor(RouteHealthInterceptor())
             .addInterceptor(StaticAuthInterceptor(token))
             .addInterceptor(logging)
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -354,6 +369,7 @@ object WebMusicNetwork {
             .connectionPool(sharedConnectionPool)
             .dns(SmartNetworkRouter.createDns())
             .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
+            .addInterceptor(RouteHealthInterceptor())
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .build()
@@ -371,6 +387,7 @@ object WebMusicNetwork {
             .connectionPool(sharedConnectionPool)
             .dns(SmartNetworkRouter.createDns())
             .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
+            .addInterceptor(RouteHealthInterceptor())
             .addInterceptor(AuthInterceptor(tokenManager))
             .addInterceptor(logging)
             .connectTimeout(15, TimeUnit.SECONDS)

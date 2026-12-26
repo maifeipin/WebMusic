@@ -214,4 +214,97 @@ class SmartNetworkRouterTest {
             serverThread.join(1000)
         }
     }
+
+    @Test
+    fun probeGenerationGate_rejectsStaleSlowerProbeCommit() {
+        val gate = ProbeGenerationGate()
+        var committedRoute = "initial"
+
+        val oldGen = gate.nextGeneration()
+        val newGen = gate.nextGeneration()
+
+        // 新探测先完成并提交
+        val rNew = gate.commitIfCurrent(
+            generation = newGen,
+            onCommit = {
+                committedRoute = "PUBLIC_HTTPS"
+                committedRoute
+            },
+            onStale = { committedRoute }
+        )
+        assertEquals("PUBLIC_HTTPS", rNew)
+
+        // 旧探测后完成，必须被版本号拦下，不能覆写新选路结果
+        val rOld = gate.commitIfCurrent(
+            generation = oldGen,
+            onCommit = {
+                committedRoute = "STALE_LAN_DIRECT"
+                committedRoute
+            },
+            onStale = { committedRoute }
+        )
+        assertEquals("PUBLIC_HTTPS", rOld)
+        assertEquals("PUBLIC_HTTPS", committedRoute)
+        assertFalse(gate.isCurrent(oldGen))
+        assertTrue(gate.isCurrent(newGen))
+    }
+
+    @Test
+    fun routeFailoverTracker_triggersAutoFailoverWithBackoff_andRespectsAuthAndForceModes() {
+        var fakeNow = 10_000L
+        val tracker = RouteFailoverTracker(
+            failureThreshold = 2,
+            backoffStepsMs = longArrayOf(5_000L, 15_000L, 30_000L),
+            nowMsProvider = { fakeNow }
+        )
+        val autoLan = ResolvedNetworkRoute(
+            mode = NetworkRouteMode.AUTO,
+            activeKind = ActiveRouteKind.LAN_DIRECT,
+            activeBaseUrl = publicUrl,
+            lanDnsOverrideHost = "music.maifeipin.com",
+            lanDnsOverrideIp = "10.67.89.105"
+        )
+        val forceLan = autoLan.copy(mode = NetworkRouteMode.FORCE_LAN)
+        val autoPublic = autoLan.copy(activeKind = ActiveRouteKind.PUBLIC_HTTPS, lanDnsOverrideIp = null)
+        val connErr = java.net.ConnectException("Connection refused")
+
+        // 1. 强制局域网模式严格尊重用户选择，永不自动切线
+        assertFalse(tracker.onTransportFailure(forceLan, connErr))
+        assertFalse(tracker.onTransportFailure(forceLan, connErr))
+        assertFalse(tracker.onTransportFailure(forceLan, connErr))
+
+        // 2. 已在公网 HTTPS 时不触发直连失败重探
+        assertFalse(tracker.onTransportFailure(autoPublic, connErr))
+        assertFalse(tracker.onTransportFailure(autoPublic, connErr))
+
+        // 3. 鉴权失败（HTTP 401/403）说明服务端可达，清零连续失败计数且绝不切线
+        assertFalse(tracker.onTransportFailure(autoLan, connErr)) // 第 1 次失败
+        tracker.onHttpResponse(401) // 401 重置计数
+        assertFalse(tracker.onTransportFailure(autoLan, connErr)) // 重置后的第 1 次失败，未达阈值
+        tracker.onHttpResponse(403) // 403 再次重置计数
+        assertFalse(tracker.onTransportFailure(autoLan, connErr)) // 第 1 次失败
+
+        // 4. 连续 2 次连接失败后触发首次自动重探，进入 5s 退避窗
+        assertTrue(tracker.onTransportFailure(autoLan, connErr))
+
+        // 退避窗内（5s 内）连续失败不会反复探测
+        fakeNow += 2_000L
+        assertFalse(tracker.onTransportFailure(autoLan, connErr))
+        assertFalse(tracker.onTransportFailure(autoLan, connErr))
+
+        // 超过 5s 退避窗后允许第 2 次重探，并升级为 15s 退避窗
+        fakeNow += 4_000L
+        assertTrue(tracker.onTransportFailure(autoLan, connErr))
+
+        fakeNow += 10_000L
+        assertFalse(tracker.onTransportFailure(autoLan, connErr))
+        assertFalse(tracker.onTransportFailure(autoLan, connErr))
+        fakeNow += 6_000L
+        assertTrue(tracker.onTransportFailure(autoLan, connErr))
+
+        // 5. 主动取消的请求不计入故障
+        tracker.reset()
+        assertFalse(tracker.onTransportFailure(autoLan, java.io.IOException("Canceled"), callCanceled = true))
+        assertFalse(tracker.onTransportFailure(autoLan, java.io.IOException("Canceled"), callCanceled = true))
+    }
 }
