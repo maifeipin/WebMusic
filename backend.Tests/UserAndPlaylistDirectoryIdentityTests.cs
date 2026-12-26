@@ -222,4 +222,53 @@ public class UserAndPlaylistDirectoryIdentityTests
         Assert.Equal(11, hydrated[1].GetProperty("Id").GetInt32());
         Assert.Equal("music/Pop", hydrated[1].GetProperty("parentPath").GetString());
     }
+
+    [Fact]
+    public async Task GetSongsByIds_SupportsOver1000IdsInExactOrder_ForLegacyAndBatchedClients()
+    {
+        using var db = CreateDb();
+        db.Users.Add(new User { Id = 1, Username = "tester", PasswordHash = "x", Role = "User" });
+        db.ScanSources.Add(new ScanSource { Id = 10, Name = "MusicNAS", Path = "DataSync/music", UserId = 1 });
+
+        const int totalSeeded = 1050;
+        var files = new List<MediaFile>(totalSeeded);
+        for (var i = 1; i <= totalSeeded; i++)
+        {
+            files.Add(new MediaFile
+            {
+                Id = i,
+                ScanSourceId = 10,
+                Title = $"Song {i}",
+                Artist = "Artist",
+                Album = "Album",
+                FilePath = $"music/Album/song_{i}.flac",
+                ParentPath = "music/Album",
+                Duration = TimeSpan.FromSeconds(180),
+                MediaType = "audio"
+            });
+        }
+        db.MediaFiles.AddRange(files);
+        await db.SaveChangesAsync();
+
+        var mediaController = new MediaController(
+            db,
+            new Mock<ISmbService>().Object,
+            new PathResolver(),
+            new DataManagementService(db, NullLogger<DataManagementService>.Instance),
+            new Mock<IShareAccessService>().Object,
+            episodeOrderCache: new DirectoryEpisodeOrderCache(new MemoryCache(new MemoryCacheOptions())))
+        {
+            ControllerContext = CreateUserContext(1)
+        };
+
+        // Request 1,000 IDs in descending order so track #800 sits at index 799 (ID 201)
+        var requestedIds = Enumerable.Range(1, 1000).Reverse().ToList();
+        var res = await mediaController.GetSongsByIds(requestedIds);
+        var arr = SerializeOk(res.Result!);
+
+        Assert.Equal(1000, arr.GetArrayLength());
+        Assert.Equal(1000, arr[0].GetProperty("Id").GetInt32());
+        Assert.Equal(requestedIds[799], arr[799].GetProperty("Id").GetInt32());
+        Assert.Equal(1, arr[999].GetProperty("Id").GetInt32());
+    }
 }

@@ -740,44 +740,50 @@ public class MediaController : ControllerBase
     {
         if (ids == null || ids.Count == 0) return Ok(new List<object>());
 
-        var boundedIds = ids.Count > 500 ? ids.Take(500).ToList() : ids;
+        // Keep each SQL IN(...) clause bounded to 500 items while still honoring legacy clients
+        // that send >500 IDs in a single request (e.g. Web queue restore / 1,000-song batch play).
+        // Modern clients batch at 500 per request; legacy clients stay compatible up to 5,000 IDs.
+        const int DbBatchSize = 500;
+        const int MaxLegacyTotalIds = 5000;
+        var effectiveIds = ids.Count > MaxLegacyTotalIds ? ids.Take(MaxLegacyTotalIds).ToList() : ids;
+        var distinctIds = effectiveIds.Distinct().ToList();
         var (_, allowedSourceIds) = await GetAccessibleSourcesAsync();
 
-        var songs = await _context.MediaFiles
-            .Where(m => boundedIds.Contains(m.Id) && !m.IsDeleted)
-            .Where(m => allowedSourceIds.Contains(m.ScanSourceId))
-            .Select(m => new
-            {
-                m.Id,
-                m.ScanSourceId,
-                m.ParentPath,
-                m.Title,
-                m.Artist,
-                m.Album,
-                m.Genre,
-                duration = m.Duration.TotalSeconds,
-                totalSeconds = m.Duration.TotalSeconds,
-                m.Year,
-                m.FilePath,
-                m.CoverArt,
-                m.SizeBytes,
-                m.FileHash,
-                m.Container,
-                m.AudioCodec,
-                m.BitrateKbps,
-                m.SampleRateHz,
-                m.BitDepth,
-                m.Channels
-            })
-            .ToListAsync();
-
-        var byId = songs.ToDictionary(s => s.Id);
-        var orderedSongs = new List<object>(boundedIds.Count);
-        foreach (var id in boundedIds)
+        var byId = new Dictionary<int, object>(distinctIds.Count);
+        for (var offset = 0; offset < distinctIds.Count; offset += DbBatchSize)
         {
-            if (byId.TryGetValue(id, out var s))
+            var chunk = distinctIds.GetRange(offset, Math.Min(DbBatchSize, distinctIds.Count - offset));
+            var songs = await _context.MediaFiles
+                .Where(m => chunk.Contains(m.Id) && !m.IsDeleted)
+                .Where(m => allowedSourceIds.Contains(m.ScanSourceId))
+                .Select(m => new
+                {
+                    m.Id,
+                    m.ScanSourceId,
+                    m.ParentPath,
+                    m.Title,
+                    m.Artist,
+                    m.Album,
+                    m.Genre,
+                    duration = m.Duration.TotalSeconds,
+                    totalSeconds = m.Duration.TotalSeconds,
+                    m.Year,
+                    m.FilePath,
+                    m.CoverArt,
+                    m.SizeBytes,
+                    m.FileHash,
+                    m.Container,
+                    m.AudioCodec,
+                    m.BitrateKbps,
+                    m.SampleRateHz,
+                    m.BitDepth,
+                    m.Channels
+                })
+                .ToListAsync();
+
+            foreach (var s in songs)
             {
-                orderedSongs.Add(new
+                byId[s.Id] = new
                 {
                     s.Id,
                     s.ScanSourceId,
@@ -800,7 +806,16 @@ public class MediaController : ControllerBase
                     s.BitDepth,
                     s.Channels,
                     mediaType = MediaFileFilter.GetMediaType(s.FilePath)
-                });
+                };
+            }
+        }
+
+        var orderedSongs = new List<object>(effectiveIds.Count);
+        foreach (var id in effectiveIds)
+        {
+            if (byId.TryGetValue(id, out var item))
+            {
+                orderedSongs.Add(item);
             }
         }
 
