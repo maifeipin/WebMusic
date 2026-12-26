@@ -125,10 +125,15 @@ class TvRemoteSeekController {
     }
 
     /**
-     * 松键一次性提交最终位置并退出预览态；若当前未处于预览态返回 null。
+     * 松键一次性提交最终位置并退出预览态；若当前未处于预览态或系统下发了 FLAG_CANCELED（例如长按期间按 HOME），
+     * 立即丢弃预览并返回 null，绝不产生残留 Seek。
      */
-    fun onKeyUp(nowMs: Long): Long? {
+    fun onKeyUp(nowMs: Long, isCanceled: Boolean = false): Long? {
         if (!state.isActive) return null
+        if (isCanceled) {
+            resetInternal()
+            return null
+        }
         val holdMs = (nowMs - pressStartMs).coerceAtLeast(0L)
         if (holdMs >= LONG_PRESS_THRESHOLD_MS) {
             onHoldTick(nowMs)

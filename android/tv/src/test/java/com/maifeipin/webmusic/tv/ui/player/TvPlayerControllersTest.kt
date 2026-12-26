@@ -76,6 +76,13 @@ class TvPlayerControllersTest {
         ctrl.cancel()
         assertFalse(ctrl.state.isActive)
         assertNull("窗口失焦取消后松键不得提交 Seek", ctrl.onKeyUp(nowMs = 200L))
+
+        // 模拟长按方向键期间按 HOME：Android InputDispatcher 在窗口失焦前先下发 FLAG_CANCELED KeyUp，必须丢弃不得提交 Seek
+        ctrl.onKeyDown(TvSeekDirection.FORWARD, currentPositionMs = 10_000L, durationMs = 600_000L, nowMs = 1_000L)
+        ctrl.onHoldTick(nowMs = 2_500L)
+        assertTrue(ctrl.state.isActive)
+        assertNull("FLAG_CANCELED KeyUp 必须丢弃预览绝不提交残留 Seek", ctrl.onKeyUp(nowMs = 2_600L, isCanceled = true))
+        assertFalse(ctrl.state.isActive)
     }
 
     @Test

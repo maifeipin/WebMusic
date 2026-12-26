@@ -41,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -61,10 +62,13 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.maifeipin.webmusic.core.network.ActiveRouteKind
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.SmartNetworkRouter
@@ -195,7 +199,20 @@ private fun TvVideoPlayerOverlayRoot(
         }
     }
 
-    // 窗口失焦或切集时立即取消未提交 Seek 预览与解锁计时，防止残留松键误操作
+    // 窗口失焦、Activity 进入后台（如长按期间按 HOME）或切集时立即取消未提交 Seek 预览与解锁计时，绝不产生残留 Seek
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                seekController.cancel()
+                seekPreview = TvSeekPreviewState()
+                lockController.reset()
+                okHoldProgress = OkHoldUnlockProgress()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     LaunchedEffect(windowInfo.isWindowFocused, core.song.id) {
         if (!windowInfo.isWindowFocused) {
             seekController.cancel()
@@ -355,6 +372,8 @@ private fun TvVideoPlayerOverlayRoot(
                 val nativeCode = event.nativeKeyEvent.keyCode
                 val isDown = event.type == KeyEventType.KeyDown
                 val isUp = event.type == KeyEventType.KeyUp
+                val isCanceled = event.nativeKeyEvent.isCanceled ||
+                    (event.nativeKeyEvent.flags and AndroidKeyEvent.FLAG_CANCELED) != 0
                 val now = SystemClock.elapsedRealtime()
 
                 // 错误恢复态交由错误面板按钮与 BackHandler 处理
@@ -484,7 +503,7 @@ private fun TvVideoPlayerOverlayRoot(
                             nowMs = now
                         )
                     } else if (isUp) {
-                        val committed = seekController.onKeyUp(now)
+                        val committed = seekController.onKeyUp(now, isCanceled = isCanceled)
                         seekPreview = TvSeekPreviewState()
                         if (committed != null) {
                             core.seekTo(committed)
@@ -845,12 +864,15 @@ private fun TvPlayerBottomHud(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    DisposableEffect(Unit) {
+        onDispose { onQuickBarFocusChanged(false) }
+    }
     Box(
         modifier = modifier
             .fillMaxWidth()
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.90f))
+                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f), Color.Black.copy(alpha = 0.94f))
                 )
             )
             .padding(horizontal = 32.dp, vertical = 20.dp)
@@ -1048,7 +1070,7 @@ private fun TvVideoProgressBarSlot(
                 } else {
                     "左右键 ±10s / 长按加速 · 下键选集 · 菜单键设置"
                 },
-                style = typography.subtitle.copy(color = TvColors.TextMuted),
+                style = typography.subtitle.copy(color = Color.White.copy(alpha = 0.85f)),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 16.dp)
