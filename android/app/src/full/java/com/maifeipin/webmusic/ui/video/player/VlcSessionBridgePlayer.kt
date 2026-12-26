@@ -1,9 +1,13 @@
 package com.maifeipin.webmusic.ui.video.player
 
+import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.FlagSet
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ForwardingTimeline
 import java.util.concurrent.CopyOnWriteArraySet
@@ -76,17 +80,34 @@ internal class VlcSessionBridgePlayer(
         }
     }
 
+    @OptIn(UnstableApi::class)
     private fun notifyListeners(notifyTimeline: Boolean) {
         val state = playbackState
         val playing = isPlaying
         val timeline = currentTimeline
+        val currentErr = playerError
+        val eventFlags = FlagSet.Builder()
+            .add(Player.EVENT_PLAYBACK_STATE_CHANGED)
+            .add(Player.EVENT_PLAY_WHEN_READY_CHANGED)
+            .add(Player.EVENT_IS_PLAYING_CHANGED)
+            .apply {
+                if (notifyTimeline) {
+                    add(Player.EVENT_PLAYER_ERROR)
+                    add(Player.EVENT_TIMELINE_CHANGED)
+                    add(Player.EVENT_AVAILABLE_COMMANDS_CHANGED)
+                }
+            }
+            .build()
+        val events = Player.Events(eventFlags)
         for (listener in bridgeListeners) {
             if (notifyTimeline) {
+                listener.onPlayerErrorChanged(currentErr)
                 listener.onTimelineChanged(timeline, Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE)
             }
             listener.onPlaybackStateChanged(state)
             listener.onPlayWhenReadyChanged(playing, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
             listener.onIsPlayingChanged(playing)
+            listener.onEvents(this, events)
         }
     }
 
@@ -117,6 +138,11 @@ internal class VlcSessionBridgePlayer(
     override fun isCommandAvailable(command: Int): Boolean {
         if (!vlcMode) return super.isCommandAvailable(command)
         return availableCommands.contains(command)
+    }
+
+    override fun getPlayerError(): PlaybackException? {
+        if (vlcMode) return null
+        return super.getPlayerError()
     }
 
     override fun getPlaybackState(): Int {
