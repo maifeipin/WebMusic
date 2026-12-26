@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.maifeipin.webmusic.core.directory.DirectoryBrowserStateStore
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.TokenManager
 import com.maifeipin.webmusic.core.player.DisplayWatchStatus
@@ -39,8 +40,13 @@ import com.maifeipin.webmusic.ui.components.EmptyStateView
 import com.maifeipin.webmusic.ui.components.ErrorRetryView
 import com.maifeipin.webmusic.ui.components.InlineErrorBanner
 import com.maifeipin.webmusic.ui.components.LoadingStateView
+import com.maifeipin.webmusic.ui.directory.DirectoryBrowserViewModel
+import com.maifeipin.webmusic.ui.directory.DirectoryContentViewMode
 import com.maifeipin.webmusic.ui.directory.DirectoryListItem
+import com.maifeipin.webmusic.ui.directory.DirectoryLocateRequest
+import com.maifeipin.webmusic.ui.directory.DirectoryMediaFilter
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
+import com.maifeipin.webmusic.ui.directory.MobileDirectoryBrowserScreen
 import com.maifeipin.webmusic.ui.theme.DarkBackground
 import com.maifeipin.webmusic.ui.theme.DarkSurface
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
@@ -53,20 +59,48 @@ import com.maifeipin.webmusic.ui.theme.GreenPrimary
 @Composable
 fun VideoTabContainer(
     viewModel: VideoViewModel,
+    directoryBrowserViewModel: DirectoryBrowserViewModel? = null,
     tokenManager: TokenManager,
     favoriteSongIds: Set<Int>,
+    currentSongId: Int? = null,
+    isAudioPlaying: Boolean = false,
     offlineRefreshTrigger: Int,
     downloadStates: Map<String, Float>,
+    updatedCoverUrls: Map<Int, String> = emptyMap(),
     onPlayVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit,
     onRestartVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit,
+    onPlayUnifiedDirectoryAudioQueue: (
+        ref: DirectoryRef,
+        recursive: Boolean,
+        sortDescending: Boolean,
+        searchQuery: String,
+        seedSongs: List<MediaFileDto>,
+        startSongId: Int?
+    ) -> Unit = { _, _, _, _, _, _ -> },
     onToggleFavorite: (Int) -> Unit,
     onAddToPlaylist: (MediaFileDto) -> Unit,
     onStartDownload: (MediaFileDto) -> Unit,
-    onEditTags: (MediaFileDto) -> Unit
+    onCancelDownload: (MediaFileDto) -> Unit = {},
+    onEditTags: (MediaFileDto) -> Unit,
+    onOpenAudioMore: (MediaFileDto) -> Unit = {}
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+
+    // 手机视频目录独立会话（与音乐目录 SCOPE_MOBILE_MUSIC 严格隔离，来回切换互不覆盖）
+    val videoDirSession = remember(directoryBrowserViewModel) {
+        directoryBrowserViewModel?.sessionFor(
+            scopeId = DirectoryBrowserStateStore.SCOPE_MOBILE_VIDEO,
+            defaultFilter = DirectoryMediaFilter.ALL,
+            defaultViewMode = DirectoryContentViewMode.LIST,
+            autoSelectDefaultSource = false
+        )
+    }
+    // 从全库搜索/最近观看定位进入统一目录浏览器时记录返回锚点，按返回键无损恢复原搜索快照
+    var pendingSearchReturnSnapshot by remember { mutableStateOf<VideoSearchSnapshot?>(null) }
+    var searchReturnEntryKey by remember { mutableStateOf<String?>(null) }
+    var pendingReturnToRecent by remember { mutableStateOf(false) }
 
     // 列表滚动状态提升至容器级，进出目录与切换子标签均保留位置
     val homeDirListState = rememberLazyListState()
@@ -92,7 +126,7 @@ fun VideoTabContainer(
         }
     }
 
-    // 系统返回键：按访问历史逐级退回（从搜索进目录 -> 返回直接恢复搜索结果）
+    // 系统返回键：按访问历史逐级退回（兼容旧 VideoNavStack 路径）
     BackHandler(enabled = viewModel.navStack.canPop) {
         viewModel.popBack()
     }
@@ -101,6 +135,62 @@ fun VideoTabContainer(
     var pinnedToRename by remember { mutableStateOf<PinnedVideoDirectory?>(null) }
     var actionTargetVideo by remember { mutableStateOf<MediaFileDto?>(null) }
     var actionTargetFromRecent by remember { mutableStateOf<VideoWatchRecord?>(null) }
+
+    fun openVideoParentInUnifiedBrowser(mv: MediaFileDto, searchSnap: VideoSearchSnapshot?) {
+        val sess = videoDirSession
+        if (sess == null) {
+            viewModel.openVideoParentDirectory(mv, searchSnapshot = searchSnap)
+            return
+        }
+        val rawDir = mv.parentPath?.takeIf { it.isNotBlank() }
+            ?: com.maifeipin.webmusic.core.player.VideoEpisodeSorter.parentDirectoryOf(mv.filePath)
+            ?: ""
+        val norm = DirectoryRef.normalizeDirPath(rawDir)
+        val ref = DirectoryRef(
+            sourceId = mv.scanSourceId,
+            path = norm,
+            displayName = if (norm.isEmpty()) "根目录" else DirectoryRef.leafNameOf(norm),
+            parentPath = norm.substringBeforeLast('/', "").ifEmpty { null }
+        )
+        pendingSearchReturnSnapshot = searchSnap
+        pendingReturnToRecent = false
+        searchReturnEntryKey = ref.stableKey
+        viewModel.selectHomeTab(VideoHomeTab.DIRECTORY)
+        sess.revealAndSelectDirectory(
+            DirectoryLocateRequest(
+                targetRef = ref,
+                highlightMediaId = mv.id,
+                mediaFilter = DirectoryMediaFilter.ALL
+            )
+        )
+    }
+
+    fun openRecentDirInUnifiedBrowser(rec: VideoWatchRecord) {
+        val dir = rec.contextPath?.takeIf { it.isNotBlank() } ?: rec.parentPath
+        if (dir.isNullOrBlank()) return
+        val ref = DirectoryRef(
+            sourceId = rec.contextSourceId ?: rec.scanSourceId,
+            path = dir,
+            displayName = rec.contextDisplayName ?: DirectoryRef.leafNameOf(dir)
+        )
+        val sess = videoDirSession
+        if (sess == null) {
+            viewModel.openDirectory(ref = ref, highlightMediaId = rec.mediaId, initialRecursive = rec.contextRecursive)
+            return
+        }
+        pendingSearchReturnSnapshot = null
+        pendingReturnToRecent = true
+        searchReturnEntryKey = ref.stableKey
+        viewModel.selectHomeTab(VideoHomeTab.DIRECTORY)
+        sess.revealAndSelectDirectory(
+            DirectoryLocateRequest(
+                targetRef = ref,
+                highlightMediaId = rec.mediaId,
+                mediaFilter = DirectoryMediaFilter.ALL,
+                initialRecursive = rec.contextRecursive
+            )
+        )
+    }
 
     when (val route = viewModel.navStack.current) {
         is VideoRoute.Directory -> {
@@ -128,76 +218,151 @@ fun VideoTabContainer(
                     .fillMaxSize()
                     .background(DarkBackground)
             ) {
-                // 视频首页精简分段栏：[ 目录 | 列表 | 最近 ]
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    VideoSegmentPill(
-                        label = "目录",
-                        selected = route.tab == VideoHomeTab.DIRECTORY,
-                        onClick = { viewModel.selectHomeTab(VideoHomeTab.DIRECTORY) }
-                    )
-                    VideoSegmentPill(
-                        label = if (viewModel.totalVideos > 0) "列表 (${viewModel.totalVideos})" else "列表",
-                        selected = route.tab == VideoHomeTab.LIST,
-                        onClick = { viewModel.selectHomeTab(VideoHomeTab.LIST) }
-                    )
-                    VideoSegmentPill(
-                        label = if (viewModel.watchRecords.isNotEmpty()) "最近 (${viewModel.watchRecords.size})" else "最近",
-                        selected = route.tab == VideoHomeTab.RECENT,
-                        onClick = { viewModel.selectHomeTab(VideoHomeTab.RECENT) }
-                    )
-                    Spacer(modifier = Modifier.weight(1f))
-                    if (route.tab == VideoHomeTab.DIRECTORY) {
-                        IconButton(
-                            onClick = { viewModel.selectHomeTab(VideoHomeTab.LIST) },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = "搜索视频",
-                                tint = Color.LightGray,
-                                modifier = Modifier.size(20.dp)
-                            )
+                // 仅在目录根总览态或非目录子页时展示 [目录 | 列表 | 最近] 顶部胶囊，钻入深层目录时沉浸全屏浏览
+                val isInUnifiedSubdir = route.tab == VideoHomeTab.DIRECTORY && videoDirSession?.uiState?.selectedRef != null
+                if (!isInUnifiedSubdir) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        VideoSegmentPill(
+                            label = "目录",
+                            selected = route.tab == VideoHomeTab.DIRECTORY,
+                            onClick = { viewModel.selectHomeTab(VideoHomeTab.DIRECTORY) }
+                        )
+                        VideoSegmentPill(
+                            label = if (viewModel.totalVideos > 0) "列表 (${viewModel.totalVideos})" else "列表",
+                            selected = route.tab == VideoHomeTab.LIST,
+                            onClick = { viewModel.selectHomeTab(VideoHomeTab.LIST) }
+                        )
+                        VideoSegmentPill(
+                            label = if (viewModel.watchRecords.isNotEmpty()) "最近 (${viewModel.watchRecords.size})" else "最近",
+                            selected = route.tab == VideoHomeTab.RECENT,
+                            onClick = { viewModel.selectHomeTab(VideoHomeTab.RECENT) }
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        if (route.tab == VideoHomeTab.DIRECTORY) {
+                            IconButton(
+                                onClick = { viewModel.selectHomeTab(VideoHomeTab.LIST) },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = "搜索视频",
+                                    tint = Color.LightGray,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
 
                 when (route.tab) {
                     VideoHomeTab.DIRECTORY -> {
-                        VideoDirectoryHomeTab(
-                            viewModel = viewModel,
-                            activeServerUrl = tokenManager.activeServerUrl,
-                            listState = homeDirListState,
-                            onResumeRecord = { rec, dynamicNext ->
-                                val ctx = rec.toPlaybackContext()
-                                val targetSong = dynamicNext ?: rec.toMediaFileDto()
-                                if (dynamicNext == null && rec.status == PersistedWatchStatus.COMPLETED) {
-                                    onRestartVideo(targetSong, ctx, listOf(targetSong))
-                                } else {
-                                    onPlayVideo(targetSong, ctx, listOf(targetSong))
-                                }
-                            },
-                            onOpenPinned = { pinned ->
-                                viewModel.openDirectory(pinned.toDirectoryRef())
-                            },
-                            onPinnedMore = { pinned -> pinnedForMenu = pinned },
-                            onOpenRootSource = { node ->
-                                val ref = DirectoryRef(
-                                    sourceId = node.sourceId,
-                                    path = "",
-                                    displayName = node.name,
-                                    parentPath = null,
-                                    sourceName = node.name
-                                )
-                                viewModel.openDirectory(ref)
-                            },
-                            onViewAllRecent = { viewModel.selectHomeTab(VideoHomeTab.RECENT) }
-                        )
+                        if (videoDirSession != null && directoryBrowserViewModel != null) {
+                            MobileDirectoryBrowserScreen(
+                                session = videoDirSession,
+                                directoryBrowserViewModel = directoryBrowserViewModel,
+                                videoViewModel = viewModel,
+                                tokenManager = tokenManager,
+                                favoriteSongIds = favoriteSongIds,
+                                currentSongId = currentSongId,
+                                isAudioPlaying = isAudioPlaying,
+                                offlineRefreshTrigger = offlineRefreshTrigger,
+                                downloadStates = downloadStates,
+                                updatedCoverUrls = updatedCoverUrls,
+                                rootListState = homeDirListState,
+                                rootHeaderContent = if (viewModel.continueWatchingCards.isNotEmpty()) {
+                                    {
+                                        ContinueWatchingRow(
+                                            records = viewModel.continueWatchingCards,
+                                            nextUpByMediaId = viewModel.continueWatchingNextUp,
+                                            activeServerUrl = tokenManager.activeServerUrl,
+                                            onResumeRecord = { rec, dynamicNext ->
+                                                val ctx = rec.toPlaybackContext()
+                                                val targetSong = dynamicNext ?: rec.toMediaFileDto()
+                                                if (dynamicNext == null && rec.status == PersistedWatchStatus.COMPLETED) {
+                                                    onRestartVideo(targetSong, ctx, listOf(targetSong))
+                                                } else {
+                                                    onPlayVideo(targetSong, ctx, listOf(targetSong))
+                                                }
+                                            },
+                                            onViewAllClick = { viewModel.selectHomeTab(VideoHomeTab.RECENT) },
+                                            modifier = Modifier.padding(bottom = 10.dp)
+                                        )
+                                    }
+                                } else null,
+                                externalBackIntercept = {
+                                    val snap = pendingSearchReturnSnapshot
+                                    val atEntry = searchReturnEntryKey == null || videoDirSession.uiState.selectedNodeKey == searchReturnEntryKey
+                                    when {
+                                        snap != null && atEntry -> {
+                                            pendingSearchReturnSnapshot = null
+                                            searchReturnEntryKey = null
+                                            viewModel.selectHomeTab(VideoHomeTab.LIST)
+                                            viewModel.listSearchQuery = snap.query
+                                            viewModel.selectedCategory = snap.selectedCategory
+                                            viewModel.selectedQuality = snap.selectedQuality
+                                            viewModel.selectedFormat = snap.selectedFormat
+                                            viewModel.listSortDescending = snap.sortDescending
+                                            true
+                                        }
+                                        pendingReturnToRecent && atEntry -> {
+                                            pendingReturnToRecent = false
+                                            searchReturnEntryKey = null
+                                            viewModel.selectHomeTab(VideoHomeTab.RECENT)
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                },
+                                onJumpToGlobalSearch = { query ->
+                                    viewModel.jumpFromDirectorySearchToGlobalSearch(query)
+                                },
+                                onPlayVideo = onPlayVideo,
+                                onRestartVideo = onRestartVideo,
+                                onPlayUnifiedDirectoryAudioQueue = onPlayUnifiedDirectoryAudioQueue,
+                                onToggleFavorite = onToggleFavorite,
+                                onAddToPlaylist = onAddToPlaylist,
+                                onStartDownload = onStartDownload,
+                                onCancelDownload = onCancelDownload,
+                                onEditTags = onEditTags,
+                                onOpenAudioMore = onOpenAudioMore
+                            )
+                        } else {
+                            VideoDirectoryHomeTab(
+                                viewModel = viewModel,
+                                activeServerUrl = tokenManager.activeServerUrl,
+                                listState = homeDirListState,
+                                onResumeRecord = { rec, dynamicNext ->
+                                    val ctx = rec.toPlaybackContext()
+                                    val targetSong = dynamicNext ?: rec.toMediaFileDto()
+                                    if (dynamicNext == null && rec.status == PersistedWatchStatus.COMPLETED) {
+                                        onRestartVideo(targetSong, ctx, listOf(targetSong))
+                                    } else {
+                                        onPlayVideo(targetSong, ctx, listOf(targetSong))
+                                    }
+                                },
+                                onOpenPinned = { pinned ->
+                                    viewModel.openDirectory(pinned.toDirectoryRef())
+                                },
+                                onPinnedMore = { pinned -> pinnedForMenu = pinned },
+                                onOpenRootSource = { node ->
+                                    val ref = DirectoryRef(
+                                        sourceId = node.sourceId,
+                                        path = "",
+                                        displayName = node.name,
+                                        parentPath = null,
+                                        sourceName = node.name
+                                    )
+                                    viewModel.openDirectory(ref)
+                                },
+                                onViewAllRecent = { viewModel.selectHomeTab(VideoHomeTab.RECENT) }
+                            )
+                        }
                     }
 
                     VideoHomeTab.LIST -> {
@@ -225,7 +390,7 @@ fun VideoTabContainer(
                                     firstVisibleItemIndex = homeVideoListState.firstVisibleItemIndex,
                                     firstVisibleItemScrollOffset = homeVideoListState.firstVisibleItemScrollOffset
                                 )
-                                viewModel.openVideoParentDirectory(mv, searchSnapshot = snap)
+                                openVideoParentInUnifiedBrowser(mv, snap)
                             },
                             onMoreClick = { mv ->
                                 actionTargetFromRecent = null
@@ -252,18 +417,7 @@ fun VideoTabContainer(
                                 }
                             },
                             onOpenDirectory = { rec ->
-                                val dir = rec.contextPath?.takeIf { it.isNotBlank() } ?: rec.parentPath
-                                if (!dir.isNullOrBlank()) {
-                                    viewModel.openDirectory(
-                                        ref = DirectoryRef(
-                                            sourceId = rec.contextSourceId ?: rec.scanSourceId,
-                                            path = dir,
-                                            displayName = rec.contextDisplayName ?: DirectoryRef.leafNameOf(dir)
-                                        ),
-                                        highlightMediaId = rec.mediaId,
-                                        initialRecursive = rec.contextRecursive
-                                    )
-                                }
+                                openRecentDirInUnifiedBrowser(rec)
                             },
                             onMoreClick = { rec ->
                                 actionTargetFromRecent = rec
@@ -393,19 +547,7 @@ fun VideoTabContainer(
             onOpenDirectory = if (hasDir) {
                 {
                     if (actionTargetFromRecent != null) {
-                        val rec = actionTargetFromRecent!!
-                        val dir = rec.contextPath?.takeIf { it.isNotBlank() } ?: rec.parentPath
-                        if (!dir.isNullOrBlank()) {
-                            viewModel.openDirectory(
-                                ref = DirectoryRef(
-                                    sourceId = rec.contextSourceId ?: rec.scanSourceId,
-                                    path = dir,
-                                    displayName = rec.contextDisplayName ?: DirectoryRef.leafNameOf(dir)
-                                ),
-                                highlightMediaId = rec.mediaId,
-                                initialRecursive = rec.contextRecursive
-                            )
-                        }
+                        openRecentDirInUnifiedBrowser(actionTargetFromRecent!!)
                     } else {
                         val snap = VideoSearchSnapshot(
                             query = viewModel.listSearchQuery,
@@ -416,7 +558,7 @@ fun VideoTabContainer(
                             firstVisibleItemIndex = homeVideoListState.firstVisibleItemIndex,
                             firstVisibleItemScrollOffset = homeVideoListState.firstVisibleItemScrollOffset
                         )
-                        viewModel.openVideoParentDirectory(target, searchSnapshot = snap)
+                        openVideoParentInUnifiedBrowser(target, snap)
                     }
                 }
             } else null,

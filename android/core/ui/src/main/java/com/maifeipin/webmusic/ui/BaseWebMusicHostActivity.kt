@@ -81,7 +81,10 @@ import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoPlaybackSource
 import com.maifeipin.webmusic.core.player.VideoProgressStore
+import com.maifeipin.webmusic.core.directory.DirectoryBrowserStateStore
 import com.maifeipin.webmusic.ui.directory.DirectoryBrowserViewModel
+import com.maifeipin.webmusic.ui.directory.DirectoryContentViewMode
+import com.maifeipin.webmusic.ui.directory.DirectoryMediaFilter
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import com.maifeipin.webmusic.ui.video.VideoTabContainer
 import com.maifeipin.webmusic.ui.video.VideoViewModel
@@ -1994,6 +1997,8 @@ fun MainAppScreen(
                         MusicSubTab.DIRECTORY -> {
                             MusicDirectoryScreen(
                                 viewModel = musicDirectoryViewModel,
+                                directoryBrowserViewModel = directoryBrowserViewModel,
+                                videoViewModel = videoViewModel,
                                 tokenManager = tokenManager,
                                 favoriteSongIds = favoriteSongIds,
                                 currentSongId = currentSongDto?.id,
@@ -2005,7 +2010,31 @@ fun MainAppScreen(
                                     dirState.songs.forEach { knownSongDetails[it.id] = it }
                                     onPlayDirectoryQueue(dirState, startSongId)
                                 },
+                                onPlayUnifiedDirectoryAudioQueue = { ref, rec, desc, q, seeds, startId ->
+                                    seeds.forEach { knownSongDetails[it.id] = it }
+                                    onPlayUnifiedDirectoryAudioQueue(ref, rec, desc, q, seeds, startId)
+                                },
+                                onPlayVideo = { mv, ctx, candidates ->
+                                    if (isPlaying) onPlayPauseClick()
+                                    openVideo(
+                                        song = mv,
+                                        candidates = candidates,
+                                        playbackContext = ctx,
+                                        startFromBeginning = false
+                                    )
+                                },
+                                onRestartVideo = { mv, ctx, candidates ->
+                                    if (isPlaying) onPlayPauseClick()
+                                    openVideo(
+                                        song = mv,
+                                        candidates = candidates,
+                                        playbackContext = ctx,
+                                        startFromBeginning = true
+                                    )
+                                },
                                 onToggleFavorite = { toggleFavorite(it) },
+                                onAddToPlaylist = { songToAddToPlaylist = it },
+                                onStartDownload = { startDownload(it) },
                                 onCancelDownload = { song ->
                                     OfflineDownloadManager.cancelDownload(
                                         tokenManager.serverUrl,
@@ -2013,6 +2042,7 @@ fun MainAppScreen(
                                         song.id
                                     )
                                 },
+                                onEditTags = { videoToEditTags = it },
                                 onOpenSongMore = { actionSheetSong = it }
                             )
                         }
@@ -2055,10 +2085,14 @@ fun MainAppScreen(
                 RootTab.VIDEO -> {
                     VideoTabContainer(
                         viewModel = videoViewModel,
+                        directoryBrowserViewModel = directoryBrowserViewModel,
                         tokenManager = tokenManager,
                         favoriteSongIds = favoriteSongIds,
+                        currentSongId = currentSongDto?.id,
+                        isAudioPlaying = isPlaying,
                         offlineRefreshTrigger = offlineRefreshTrigger,
                         downloadStates = downloadStates,
+                        updatedCoverUrls = updatedCoverUrls,
                         onPlayVideo = { mv, ctx, candidates ->
                             if (isPlaying) onPlayPauseClick()
                             openVideo(
@@ -2077,10 +2111,22 @@ fun MainAppScreen(
                                 startFromBeginning = true
                             )
                         },
+                        onPlayUnifiedDirectoryAudioQueue = { ref, rec, desc, q, seeds, startId ->
+                            seeds.forEach { knownSongDetails[it.id] = it }
+                            onPlayUnifiedDirectoryAudioQueue(ref, rec, desc, q, seeds, startId)
+                        },
                         onToggleFavorite = { toggleFavorite(it) },
                         onAddToPlaylist = { songToAddToPlaylist = it },
                         onStartDownload = { startDownload(it) },
-                        onEditTags = { videoToEditTags = it }
+                        onCancelDownload = { song ->
+                            OfflineDownloadManager.cancelDownload(
+                                tokenManager.serverUrl,
+                                tokenManager.username,
+                                song.id
+                            )
+                        },
+                        onEditTags = { videoToEditTags = it },
+                        onOpenAudioMore = { actionSheetSong = it }
                     )
                 }
 
@@ -2201,7 +2247,16 @@ fun MainAppScreen(
                 {
                     selectRootTab(RootTab.MUSIC)
                     selectMusicSubTab(MusicSubTab.DIRECTORY)
-                    musicDirectoryViewModel.openSongParentDirectory(target)
+                    if (directoryBrowserViewModel != null) {
+                        directoryBrowserViewModel.sessionFor(
+                            scopeId = DirectoryBrowserStateStore.SCOPE_MOBILE_MUSIC,
+                            defaultFilter = DirectoryMediaFilter.AUDIO,
+                            defaultViewMode = DirectoryContentViewMode.LIST,
+                            autoSelectDefaultSource = false
+                        ).openMediaParentDirectory(target, mediaFilter = DirectoryMediaFilter.AUDIO)
+                    } else {
+                        musicDirectoryViewModel.openSongParentDirectory(target)
+                    }
                 }
             } else null,
             onShowDetails = {

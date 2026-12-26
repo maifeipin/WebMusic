@@ -25,9 +25,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.maifeipin.webmusic.core.directory.DirectoryBrowserStateStore
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.TokenManager
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
+import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.storage.OfflineDownloadManager
 import com.maifeipin.webmusic.ui.components.AudioRowTrailingActions
 import com.maifeipin.webmusic.ui.components.CompactMediaBadges
@@ -37,11 +39,16 @@ import com.maifeipin.webmusic.ui.components.InlineErrorBanner
 import com.maifeipin.webmusic.ui.components.LoadingStateView
 import com.maifeipin.webmusic.ui.components.MediaCover
 import com.maifeipin.webmusic.ui.directory.DirectoryBreadcrumb
+import com.maifeipin.webmusic.ui.directory.DirectoryBrowserViewModel
+import com.maifeipin.webmusic.ui.directory.DirectoryContentViewMode
 import com.maifeipin.webmusic.ui.directory.DirectoryListItem
+import com.maifeipin.webmusic.ui.directory.DirectoryMediaFilter
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
+import com.maifeipin.webmusic.ui.directory.MobileDirectoryBrowserScreen
 import com.maifeipin.webmusic.ui.theme.DarkBackground
 import com.maifeipin.webmusic.ui.theme.DarkSurface
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
+import com.maifeipin.webmusic.ui.video.VideoViewModel
 
 /**
  * 音频目录浏览页（阶段 2）：
@@ -50,6 +57,8 @@ import com.maifeipin.webmusic.ui.theme.GreenPrimary
 @Composable
 fun MusicDirectoryScreen(
     viewModel: MusicDirectoryViewModel,
+    directoryBrowserViewModel: DirectoryBrowserViewModel? = null,
+    videoViewModel: VideoViewModel? = null,
     tokenManager: TokenManager,
     favoriteSongIds: Set<Int>,
     currentSongId: Int?,
@@ -58,10 +67,56 @@ fun MusicDirectoryScreen(
     downloadStates: Map<String, Float>,
     updatedCoverUrls: Map<Int, String>,
     onPlayDirectoryQueue: (AudioDirectoryViewState, Int?) -> Unit,
+    onPlayUnifiedDirectoryAudioQueue: (
+        ref: DirectoryRef,
+        recursive: Boolean,
+        sortDescending: Boolean,
+        searchQuery: String,
+        seedSongs: List<MediaFileDto>,
+        startSongId: Int?
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    onPlayVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit = { _, _, _ -> },
+    onRestartVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit = { _, _, _ -> },
     onToggleFavorite: (Int) -> Unit,
+    onAddToPlaylist: (MediaFileDto) -> Unit = {},
+    onStartDownload: (MediaFileDto) -> Unit = {},
     onCancelDownload: (MediaFileDto) -> Unit,
+    onEditTags: (MediaFileDto) -> Unit = {},
     onOpenSongMore: (MediaFileDto) -> Unit
 ) {
+    // 阶段 3.1E-4C：接入统一 NAS 目录浏览器，使用 SCOPE_MOBILE_MUSIC 独立状态（与视频目录 SCOPE_MOBILE_VIDEO 互不串目录）
+    if (directoryBrowserViewModel != null && videoViewModel != null) {
+        val musicDirSession = remember(directoryBrowserViewModel) {
+            directoryBrowserViewModel.sessionFor(
+                scopeId = DirectoryBrowserStateStore.SCOPE_MOBILE_MUSIC,
+                defaultFilter = DirectoryMediaFilter.AUDIO,
+                defaultViewMode = DirectoryContentViewMode.LIST,
+                autoSelectDefaultSource = false
+            )
+        }
+        MobileDirectoryBrowserScreen(
+            session = musicDirSession,
+            directoryBrowserViewModel = directoryBrowserViewModel,
+            videoViewModel = videoViewModel,
+            tokenManager = tokenManager,
+            favoriteSongIds = favoriteSongIds,
+            currentSongId = currentSongId,
+            isAudioPlaying = isPlaying,
+            offlineRefreshTrigger = offlineRefreshTrigger,
+            downloadStates = downloadStates,
+            updatedCoverUrls = updatedCoverUrls,
+            onPlayVideo = onPlayVideo,
+            onRestartVideo = onRestartVideo,
+            onPlayUnifiedDirectoryAudioQueue = onPlayUnifiedDirectoryAudioQueue,
+            onToggleFavorite = onToggleFavorite,
+            onAddToPlaylist = onAddToPlaylist,
+            onStartDownload = onStartDownload,
+            onCancelDownload = onCancelDownload,
+            onEditTags = onEditTags,
+            onOpenAudioMore = onOpenSongMore
+        )
+        return
+    }
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
