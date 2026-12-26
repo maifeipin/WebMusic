@@ -59,28 +59,28 @@ jobs:
       - name: Test and Build Mobile Debug APKs (Full + Lite)
         working-directory: android
         run: |
-          ./gradlew testMobileFullDebugUnitTest testMobileLiteDebugUnitTest assembleMobileFullDebug assembleMobileLiteDebug --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
-          ./gradlew :app:dependencies --configuration mobileLiteDebugRuntimeClasspath --no-daemon > /tmp/mobile-lite-debug-deps.txt
+          ./gradlew :core:model:testDebugUnitTest :core:network:testDebugUnitTest :core:database:testDebugUnitTest :core:playback:testDebugUnitTest :core:video:testDebugUnitTest :core:video-vlc:testDebugUnitTest :core:media:testDebugUnitTest :core:ui:testDebugUnitTest :app:testFullDebugUnitTest :app:testLiteDebugUnitTest :app:assembleFullDebug :app:assembleLiteDebug --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
+          ./gradlew :app:dependencies --configuration liteDebugRuntimeClasspath --no-daemon > /tmp/mobile-lite-debug-deps.txt
 
       - name: Verify Mobile Lite Debug APK 3-Layer Purity
         run: |
           python3 scripts/verify_lite_apk_purity.py \
-            --lite-apk android/app/build/outputs/apk/mobileLite/debug/app-mobile-lite-debug.apk \
-            --full-apk android/app/build/outputs/apk/mobileFull/debug/app-mobile-full-debug.apk \
+            --lite-apk android/app/build/outputs/apk/lite/debug/app-lite-debug.apk \
+            --full-apk android/app/build/outputs/apk/full/debug/app-full-debug.apk \
             --deps-file /tmp/mobile-lite-debug-deps.txt
 
       - name: Upload Debug Full APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-debug-apk
-          path: android/app/build/outputs/apk/mobileFull/debug/app-mobile-full-debug.apk
+          path: android/app/build/outputs/apk/full/debug/app-full-debug.apk
           retention-days: 7
 
       - name: Upload Debug Lite APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-debug-lite-apk
-          path: android/app/build/outputs/apk/mobileLite/debug/app-mobile-lite-debug.apk
+          path: android/app/build/outputs/apk/lite/debug/app-lite-debug.apk
           retention-days: 7
 
       - name: Publish persistent debug updates (Mobile Full + Lite)
@@ -88,13 +88,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/mobileFull/debug/app-mobile-full-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/full/debug/app-full-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug
           tag="android-debug-$APP_CODE"
           gh release create "$tag" "build_apk/debug/webmusic-debug-$APP_CODE.apk" --title "Android debug $APP_CODE (Full)" --notes "Internal debug build (Mobile Full). Source: $GITHUB_SHA" --prerelease
           gh release view android-debug-latest >/dev/null 2>&1 || gh release create android-debug-latest --title "Android debug update feed" --notes "Internal testing channel (Mobile Full)" --prerelease
           gh release upload android-debug-latest build_apk/debug/update.json --clobber
 
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/mobileLite/debug/app-mobile-lite-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug-lite
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/lite/debug/app-lite-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug-lite
           tag_lite="android-debug-lite-$APP_CODE"
           gh release create "$tag_lite" "build_apk/debug-lite/webmusic-debug-lite-$APP_CODE.apk" --title "Android debug-lite $APP_CODE (Lite)" --notes "Internal debug build (Mobile Lite, no LibVLC). Source: $GITHUB_SHA" --prerelease
           gh release view android-debug-lite-latest >/dev/null 2>&1 || gh release create android-debug-lite-latest --title "Android debug-lite update feed" --notes "Internal testing channel (Mobile Lite)" --prerelease
@@ -142,16 +142,16 @@ jobs:
           trap 'rm -f "$KEYSTORE_PATH"' EXIT
           printf '%s' "$WEBMUSIC_RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
           export WEBMUSIC_RELEASE_STORE_FILE="$KEYSTORE_PATH"
-          ./gradlew testMobileFullReleaseUnitTest testMobileLiteReleaseUnitTest assembleMobileFullRelease assembleMobileLiteRelease --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
-          ./gradlew :app:dependencies --configuration mobileLiteReleaseRuntimeClasspath --no-daemon > /tmp/mobile-lite-release-deps.txt
+          ./gradlew :core:model:testReleaseUnitTest :core:network:testReleaseUnitTest :core:database:testReleaseUnitTest :core:playback:testReleaseUnitTest :core:video:testReleaseUnitTest :core:video-vlc:testReleaseUnitTest :core:media:testReleaseUnitTest :core:ui:testReleaseUnitTest :app:testFullReleaseUnitTest :app:testLiteReleaseUnitTest :app:assembleFullRelease :app:assembleLiteRelease --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
+          ./gradlew :app:dependencies --configuration liteReleaseRuntimeClasspath --no-daemon > /tmp/mobile-lite-release-deps.txt
           echo "RELEASE_BUILT=true" >> "$GITHUB_ENV"
 
       - name: Verify Mobile Lite Release APK 3-Layer Purity
         if: env.RELEASE_BUILT == 'true'
         run: |
           python3 scripts/verify_lite_apk_purity.py \
-            --lite-apk android/app/build/outputs/apk/mobileLite/release/app-mobile-lite-release.apk \
-            --full-apk android/app/build/outputs/apk/mobileFull/release/app-mobile-full-release.apk \
+            --lite-apk android/app/build/outputs/apk/lite/release/app-lite-release.apk \
+            --full-apk android/app/build/outputs/apk/full/release/app-full-release.apk \
             --deps-file /tmp/mobile-lite-release-deps.txt
 
       - name: Upload Release Full APK Artifact
@@ -159,7 +159,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-release-apk
-          path: android/app/build/outputs/apk/mobileFull/release/app-mobile-full-release.apk
+          path: android/app/build/outputs/apk/full/release/app-full-release.apk
           retention-days: 14
 
       - name: Upload Release Lite APK Artifact
@@ -167,7 +167,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-release-lite-apk
-          path: android/app/build/outputs/apk/mobileLite/release/app-mobile-lite-release.apk
+          path: android/app/build/outputs/apk/lite/release/app-lite-release.apk
           retention-days: 14
 
       - name: Publish persistent release updates (Mobile Full + Lite)
@@ -175,13 +175,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/mobileFull/release/app-mobile-full-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/full/release/app-full-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release
           tag="android-release-$APP_CODE"
           gh release create "$tag" "build_apk/release/webmusic-release-$APP_CODE.apk" --title "Android release $APP_CODE (Full)" --notes "Signed release build (Mobile Full, with LibVLC). Source: $GITHUB_SHA"
           gh release view android-release-latest >/dev/null 2>&1 || gh release create android-release-latest --title "Android release update feed" --notes "Signed release channel (Mobile Full)"
           gh release upload android-release-latest build_apk/release/update.json --clobber
 
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/mobileLite/release/app-mobile-lite-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release-lite
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/lite/release/app-lite-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release-lite
           tag_lite="android-release-lite-$APP_CODE"
           gh release create "$tag_lite" "build_apk/release-lite/webmusic-release-lite-$APP_CODE.apk" --title "Android release-lite $APP_CODE (Lite)" --notes "Signed release build (Mobile Lite, Media3 + FFmpeg audio, no LibVLC). Source: $GITHUB_SHA"
           gh release view android-release-lite-latest >/dev/null 2>&1 || gh release create android-release-lite-latest --title "Android release-lite update feed" --notes "Signed release channel (Mobile Lite)"

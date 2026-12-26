@@ -57,28 +57,28 @@ jobs:
       - name: Test and Build TV Debug APKs (Full + Lite)
         working-directory: android
         run: |
-          ./gradlew testTvFullDebugUnitTest testTvLiteDebugUnitTest assembleTvFullDebug assembleTvLiteDebug --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
-          ./gradlew :app:dependencies --configuration tvLiteDebugRuntimeClasspath --no-daemon > /tmp/tv-lite-debug-deps.txt
+          ./gradlew :core:model:testDebugUnitTest :core:network:testDebugUnitTest :core:database:testDebugUnitTest :core:playback:testDebugUnitTest :core:video:testDebugUnitTest :core:video-vlc:testDebugUnitTest :core:media:testDebugUnitTest :core:ui:testDebugUnitTest :tv:testFullDebugUnitTest :tv:testLiteDebugUnitTest :tv:assembleFullDebug :tv:assembleLiteDebug --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
+          ./gradlew :tv:dependencies --configuration liteDebugRuntimeClasspath --no-daemon > /tmp/tv-lite-debug-deps.txt
 
       - name: Verify TV Lite Debug APK 3-Layer Purity
         run: |
           python3 scripts/verify_lite_apk_purity.py \
-            --lite-apk android/app/build/outputs/apk/tvLite/debug/app-tv-lite-debug.apk \
-            --full-apk android/app/build/outputs/apk/tvFull/debug/app-tv-full-debug.apk \
+            --lite-apk android/tv/build/outputs/apk/lite/debug/tv-lite-debug.apk \
+            --full-apk android/tv/build/outputs/apk/full/debug/tv-full-debug.apk \
             --deps-file /tmp/tv-lite-debug-deps.txt
 
       - name: Upload TV Debug Full APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-tv-debug-apk
-          path: android/app/build/outputs/apk/tvFull/debug/app-tv-full-debug.apk
+          path: android/tv/build/outputs/apk/full/debug/tv-full-debug.apk
           retention-days: 7
 
       - name: Upload TV Debug Lite APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-tv-debug-lite-apk
-          path: android/app/build/outputs/apk/tvLite/debug/app-tv-lite-debug.apk
+          path: android/tv/build/outputs/apk/lite/debug/tv-lite-debug.apk
           retention-days: 7
 
       - name: Publish persistent TV debug releases (Full + Lite)
@@ -86,13 +86,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/tvFull/debug/app-tv-full-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug-tv
+          python3 scripts/create_android_update_manifest.py --apk android/tv/build/outputs/apk/full/debug/tv-full-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug-tv
           tag="android-debug-tv-$APP_CODE"
           gh release create "$tag" "build_apk/debug-tv/webmusic-debug-tv-$APP_CODE.apk" --title "Android TV debug $APP_CODE (Full)" --notes "Internal TV debug build (Full, QR login). Source: $GITHUB_SHA" --prerelease
           gh release view android-debug-tv-latest >/dev/null 2>&1 || gh release create android-debug-tv-latest --title "Android TV debug update feed" --notes "Internal TV testing channel (Full)" --prerelease
           gh release upload android-debug-tv-latest build_apk/debug-tv/update.json --clobber
 
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/tvLite/debug/app-tv-lite-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug-tv-lite
+          python3 scripts/create_android_update_manifest.py --apk android/tv/build/outputs/apk/lite/debug/tv-lite-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug-tv-lite
           tag_lite="android-debug-tv-lite-$APP_CODE"
           gh release create "$tag_lite" "build_apk/debug-tv-lite/webmusic-debug-tv-lite-$APP_CODE.apk" --title "Android TV debug-lite $APP_CODE (Lite)" --notes "Internal TV debug build (Lite, QR login, no LibVLC). Source: $GITHUB_SHA" --prerelease
           gh release view android-debug-tv-lite-latest >/dev/null 2>&1 || gh release create android-debug-tv-lite-latest --title "Android TV debug-lite update feed" --notes "Internal TV testing channel (Lite)" --prerelease
@@ -140,16 +140,16 @@ jobs:
           trap 'rm -f "$KEYSTORE_PATH"' EXIT
           printf '%s' "$WEBMUSIC_RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
           export WEBMUSIC_RELEASE_STORE_FILE="$KEYSTORE_PATH"
-          ./gradlew testTvFullReleaseUnitTest testTvLiteReleaseUnitTest assembleTvFullRelease assembleTvLiteRelease --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
-          ./gradlew :app:dependencies --configuration tvLiteReleaseRuntimeClasspath --no-daemon > /tmp/tv-lite-release-deps.txt
+          ./gradlew :core:model:testReleaseUnitTest :core:network:testReleaseUnitTest :core:database:testReleaseUnitTest :core:playback:testReleaseUnitTest :core:video:testReleaseUnitTest :core:video-vlc:testReleaseUnitTest :core:media:testReleaseUnitTest :core:ui:testReleaseUnitTest :tv:testFullReleaseUnitTest :tv:testLiteReleaseUnitTest :tv:assembleFullRelease :tv:assembleLiteRelease --no-daemon --stacktrace -PappVersionCode="$APP_CODE" -PappVersionName="1.1.$APP_CODE"
+          ./gradlew :tv:dependencies --configuration liteReleaseRuntimeClasspath --no-daemon > /tmp/tv-lite-release-deps.txt
           echo "RELEASE_BUILT=true" >> "$GITHUB_ENV"
 
       - name: Verify TV Lite Release APK 3-Layer Purity
         if: env.RELEASE_BUILT == 'true'
         run: |
           python3 scripts/verify_lite_apk_purity.py \
-            --lite-apk android/app/build/outputs/apk/tvLite/release/app-tv-lite-release.apk \
-            --full-apk android/app/build/outputs/apk/tvFull/release/app-tv-full-release.apk \
+            --lite-apk android/tv/build/outputs/apk/lite/release/tv-lite-release.apk \
+            --full-apk android/tv/build/outputs/apk/full/release/tv-full-release.apk \
             --deps-file /tmp/tv-lite-release-deps.txt
 
       - name: Upload TV Release Full APK Artifact
@@ -157,7 +157,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-tv-release-apk
-          path: android/app/build/outputs/apk/tvFull/release/app-tv-full-release.apk
+          path: android/tv/build/outputs/apk/full/release/tv-full-release.apk
           retention-days: 14
 
       - name: Upload TV Release Lite APK Artifact
@@ -165,7 +165,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: webmusic-tv-release-lite-apk
-          path: android/app/build/outputs/apk/tvLite/release/app-tv-lite-release.apk
+          path: android/tv/build/outputs/apk/lite/release/tv-lite-release.apk
           retention-days: 14
 
       - name: Publish persistent TV release updates (Full + Lite)
@@ -174,14 +174,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # TV Full release channel: release-tv -> com.maifeipin.webmusic.tv
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/tvFull/release/app-tv-full-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release-tv
+          python3 scripts/create_android_update_manifest.py --apk android/tv/build/outputs/apk/full/release/tv-full-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release-tv
           tag="android-release-tv-$APP_CODE"
           gh release create "$tag" "build_apk/release-tv/webmusic-release-tv-$APP_CODE.apk" --title "Android TV release $APP_CODE (Full)" --notes "Signed Android TV release build (Full, QR login + LibVLC). Source: $GITHUB_SHA"
           gh release view android-release-tv-latest >/dev/null 2>&1 || gh release create android-release-tv-latest --title "Android TV release update feed" --notes "Signed Android TV release channel (Full)"
           gh release upload android-release-tv-latest build_apk/release-tv/update.json --clobber
 
           # TV Lite release channel: release-tv-lite -> com.maifeipin.webmusic.tv
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/tvLite/release/app-tv-lite-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release-tv-lite
+          python3 scripts/create_android_update_manifest.py --apk android/tv/build/outputs/apk/lite/release/tv-lite-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release-tv-lite
           tag_lite="android-release-tv-lite-$APP_CODE"
           gh release create "$tag_lite" "build_apk/release-tv-lite/webmusic-release-tv-lite-$APP_CODE.apk" --title "Android TV release-lite $APP_CODE (Lite)" --notes "Signed Android TV release build (Lite, QR login + Media3 + FFmpeg audio, no LibVLC). Source: $GITHUB_SHA"
           gh release view android-release-tv-lite-latest >/dev/null 2>&1 || gh release create android-release-tv-lite-latest --title "Android TV release-lite update feed" --notes "Signed Android TV release channel (Lite)"
