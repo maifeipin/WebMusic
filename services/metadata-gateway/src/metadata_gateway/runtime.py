@@ -25,8 +25,13 @@ from metadata_gateway.core.security import (
     raise_error,
 )
 from metadata_gateway.core.singleflight import SingleFlight
+from metadata_gateway.providers.imdb_tsv import ImdbTsvSyncer
+from metadata_gateway.providers.tmdb import TmdbProvider
+from metadata_gateway.providers.wikidata import WikidataMappingProvider
 from metadata_gateway.storage.cache_repo import CacheRepository
 from metadata_gateway.storage.db import SQLiteDatabase
+from metadata_gateway.storage.imdb_repo import ImdbRatingsRepository
+from metadata_gateway.storage.mapping_repo import IdMappingRepository
 
 
 class GatewayRuntime:
@@ -52,12 +57,14 @@ class GatewayRuntime:
         self.image_limiter = SlidingWindowRateLimiter(settings.image_proxy_rate_limit_per_minute)
         self.refresh_limiter = SlidingWindowRateLimiter(settings.refresh_rate_limit_per_minute)
 
-        # Plugged in during 3.3C-3 / 3.3C-4 / 3.3C-5
-        self.imdb_repo: Any = None
-        self.mapping_repo: Any = None
-        self.tmdb_provider: Any = None
-        self.imdb_syncer: Any = None
-        self.wikidata_provider: Any = None
+        # Repositories & core providers (3.3C-3)
+        self.imdb_repo = ImdbRatingsRepository(self.db)
+        self.mapping_repo = IdMappingRepository(self.db)
+        self.tmdb_provider = TmdbProvider(settings)
+        self.imdb_syncer = ImdbTsvSyncer(settings, self.db, self.imdb_repo)
+        self.wikidata_provider = WikidataMappingProvider(settings, self.db, self.mapping_repo)
+
+        # Plugged in during 3.3C-4 / 3.3C-5
         self.douban_provider: Any = None
         self.video_service: Any = None
         self.image_proxy: Any = None
@@ -71,6 +78,14 @@ class GatewayRuntime:
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         self.settings.image_cache_dir.mkdir(parents=True, exist_ok=True)
         await self.db.initialize()
+
+        if self.settings.wikidata_auto_import_on_startup and self.settings.wikidata_seed_path.exists():
+            if await self.mapping_repo.count_all() == 0:
+                await self.wikidata_provider.import_seed_file()
+
+        if self.settings.imdb_auto_sync_on_startup:
+            self.spawn_background(self.imdb_syncer.periodic_loop())
+
         self._initialized = True
 
     async def shutdown(self) -> None:
