@@ -260,6 +260,7 @@ builder.Services.AddHttpClient(OidcProviderClient.HttpClientName, client =>
     });
 builder.Services.AddScoped<IOidcSessionService, OidcSessionService>();
 builder.Services.AddSingleton<IOidcProviderClient, OidcProviderClient>();
+builder.Services.AddSingleton<IDeviceAuthService, DeviceAuthService>();
 builder.Services.AddScoped<IStreamTicketService, StreamTicketService>();
 builder.Services.AddHostedService<OidcCleanupHostedService>();
 

@@ -55,10 +55,12 @@ public sealed class OidcCsrfMiddleware
             return;
         }
 
-        // Android PKCE start/exchange endpoints enforce their own strict checks in AuthController
+        // Android PKCE & TV device-code start/poll endpoints enforce their own strict checks in AuthController
         // (no Cookie, no Authorization, Origin absent or PublicOrigin).
         if (string.Equals(path, "/api/auth/oidc/android/start", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(path, "/api/auth/oidc/android/exchange", StringComparison.OrdinalIgnoreCase))
+            string.Equals(path, "/api/auth/oidc/android/exchange", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, "/api/auth/device/start", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(path, "/api/auth/device/poll", StringComparison.OrdinalIgnoreCase))
         {
             await _next(context);
             return;

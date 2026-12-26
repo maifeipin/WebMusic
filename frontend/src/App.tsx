@@ -2,6 +2,7 @@ import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-route
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { PlayerProvider } from './context/PlayerContext';
 import Login from './pages/Login';
+import TvLoginPage from './pages/TvLoginPage';
 import Dashboard from './pages/Dashboard';
 import Library from './pages/Library';
 import CatalogPage from './pages/CatalogPage';
@@ -77,6 +78,7 @@ function App() {
             <Routes>
               {/* Public routes */}
               <Route path="/login" element={<Login />} />
+              <Route path="/tv-login" element={<TvLoginPage />} />
               <Route path="/share/:token" element={<SharedPlaylistPage />} />
 
               {/* Protected routes */}

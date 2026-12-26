@@ -27,6 +27,7 @@ public class AuthController : ControllerBase
     private readonly IOptionsMonitor<OidcAuthSettings> _oidcSettingsMonitor;
     private readonly IOidcSessionService _oidcSessionService;
     private readonly IOidcProviderClient _oidcProviderClient;
+    private readonly IDeviceAuthService _deviceAuthService;
     private readonly ILogger<AuthController> _logger;
 
     public AuthController(
@@ -36,6 +37,7 @@ public class AuthController : ControllerBase
         IOptionsMonitor<OidcAuthSettings> oidcSettingsMonitor,
         IOidcSessionService oidcSessionService,
         IOidcProviderClient oidcProviderClient,
+        IDeviceAuthService deviceAuthService,
         ILogger<AuthController> logger)
     {
         _context = context;
@@ -44,6 +46,7 @@ public class AuthController : ControllerBase
         _oidcSettingsMonitor = oidcSettingsMonitor;
         _oidcSessionService = oidcSessionService;
         _oidcProviderClient = oidcProviderClient;
+        _deviceAuthService = deviceAuthService;
         _logger = logger;
     }
 
@@ -385,6 +388,291 @@ public class AuthController : ControllerBase
     }
 
     // =========================================================================
+    // TV / Browserless Device QR & Login-Code Authorization (reuses Pocket ID)
+    // =========================================================================
+
+    [AllowAnonymous]
+    [HttpPost("device/start")]
+    [RequestSizeLimit(2048)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public IActionResult DeviceAuthStart([FromBody] DeviceAuthStartRequest? request)
+    {
+        if (!ValidateAndroidEndpointGuards())
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Forbidden." });
+        }
+
+        if (!TryConsumeRateLimit("device_auth_start", 15))
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = "请求过于频繁，请稍后再试。" });
+        }
+
+        var clientIp = HttpContext.Connection.RemoteIpAddress?.ToString();
+        var started = _deviceAuthService.Start(request?.DeviceName, clientIp);
+        if (started == null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "当前等待授权设备过多，请稍后重试。" });
+        }
+
+        var publicOrigin = ResolvePublicOrigin();
+        var verificationUrl = $"{publicOrigin}/tv-login";
+        var verificationUrlComplete = $"{verificationUrl}?code={Uri.EscapeDataString(started.UserCode)}";
+
+        return Ok(new
+        {
+            deviceCode = started.DeviceCode,
+            userCode = started.UserCode,
+            verificationUrl,
+            verificationUrlComplete,
+            expiresInSeconds = started.ExpiresInSeconds,
+            intervalSeconds = started.IntervalSeconds,
+            expiresAtEpochSec = new DateTimeOffset(started.ExpiresAtUtc).ToUnixTimeSeconds()
+        });
+    }
+
+    [AllowAnonymous]
+    [HttpPost("device/poll")]
+    [RequestSizeLimit(2048)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> DeviceAuthPoll([FromBody] DeviceAuthPollRequest? request, CancellationToken ct = default)
+    {
+        if (!ValidateAndroidEndpointGuards())
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Forbidden." });
+        }
+
+        if (!TryConsumeRateLimit("device_auth_poll", 45))
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { status = "slow_down", message = "轮询过于频繁。" });
+        }
+
+        if (request == null || string.IsNullOrWhiteSpace(request.DeviceCode))
+        {
+            return BadRequest(new { status = "not_found", message = "Missing deviceCode." });
+        }
+
+        var poll = _deviceAuthService.Poll(request.DeviceCode);
+        if (poll.Status != DeviceAuthStatus.Approved || poll.Approver == null)
+        {
+            return Ok(new
+            {
+                status = ToDeviceStatusString(poll.Status),
+                remainingSeconds = poll.RemainingSeconds,
+                intervalSeconds = poll.IntervalSeconds
+            });
+        }
+
+        var approver = poll.Approver;
+        if (OidcSettings.Enabled)
+        {
+            if (!approver.IsOidcSession || string.IsNullOrWhiteSpace(approver.Sub) || string.IsNullOrWhiteSpace(approver.Issuer))
+            {
+                return Ok(new { status = "denied", message = "Invalid approver session." });
+            }
+
+            var adminUser = await ResolveLocalAdminUserAsync(ct);
+            if (adminUser == null)
+            {
+                _logger.LogError("Local admin user '{Username}' not found during TV device auth poll.", OidcSettings.LocalAdminUsername);
+                return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Server configuration error." });
+            }
+
+            var created = await _oidcSessionService.CreateSessionAsync(
+                "android",
+                adminUser,
+                approver.Sub,
+                approver.Issuer,
+                approver.IdpSid,
+                approver.IdTokenIatUtc ?? DateTime.UtcNow,
+                approver.AuthTimeUtc,
+                ct);
+
+            if (created.Status != SessionCreationStatus.Created || created.Session == null)
+            {
+                _logger.LogWarning("TV device auth session creation blocked by active revocation tombstone.");
+                return Ok(new { status = "denied", message = "授权会话已吊销，请重新登录。" });
+            }
+
+            var expiresAtUtc = created.Session.Session.ExpiresAtUtc;
+            return Ok(new
+            {
+                status = "approved",
+                token = created.Session.RawToken,
+                username = adminUser.Username,
+                role = "Admin",
+                expiresAt = expiresAtUtc,
+                expiresAtEpochSec = new DateTimeOffset(expiresAtUtc).ToUnixTimeSeconds()
+            });
+        }
+        else
+        {
+            var user = await _context.Users.FindAsync(new object[] { approver.LocalUserId }, ct);
+            if (user == null)
+            {
+                return Ok(new { status = "denied", message = "Approver user not found." });
+            }
+
+            var jwt = GenerateJwtToken(user);
+            var expiresAtUtc = DateTime.UtcNow.AddDays(30);
+            return Ok(new
+            {
+                status = "approved",
+                token = jwt,
+                username = user.Username,
+                role = user.Role,
+                expiresAt = expiresAtUtc,
+                expiresAtEpochSec = new DateTimeOffset(expiresAtUtc).ToUnixTimeSeconds()
+            });
+        }
+    }
+
+    [Authorize(Roles = "Admin")]
+    [HttpGet("device/info")]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public IActionResult DeviceAuthInfo([FromQuery] string? code)
+    {
+        if (!TryConsumeRateLimit("device_auth_info", 30))
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = "查询过于频繁，请稍后再试。" });
+        }
+
+        var info = _deviceAuthService.GetInfoByUserCode(code);
+        if (info == null)
+        {
+            return NotFound(new { status = "not_found", message = "登录码无效或已过期，请刷新电视端二维码后重试。" });
+        }
+
+        return Ok(new
+        {
+            userCode = info.UserCode,
+            deviceName = info.DeviceName,
+            clientIp = info.ClientIp,
+            status = ToDeviceStatusString(info.Status),
+            remainingSeconds = info.RemainingSeconds,
+            expiresAtEpochSec = new DateTimeOffset(info.ExpiresAtUtc).ToUnixTimeSeconds()
+        });
+    }
+
+    [Authorize(Roles = "Admin")]
+    [HttpPost("device/approve")]
+    [RequestSizeLimit(1024)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public async Task<IActionResult> DeviceAuthApprove([FromBody] DeviceAuthDecisionRequest? request, CancellationToken ct = default)
+    {
+        if (!TryConsumeRateLimit("device_auth_decision", 20))
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = "操作过于频繁，请稍后再试。" });
+        }
+
+        if (request == null || string.IsNullOrWhiteSpace(request.Code))
+        {
+            return BadRequest(new { message = "请输入电视端显示的 8 位登录码。" });
+        }
+
+        DeviceApproverInfo approver;
+        if (OidcSettings.Enabled)
+        {
+            var authType = User.FindFirst(WebMusicAuthSchemes.ClaimAuthType)?.Value;
+            var sessionHash = User.FindFirst(WebMusicAuthSchemes.ClaimSessionHash)?.Value;
+            if ((authType != "oidc_web" && authType != "oidc_android") || string.IsNullOrWhiteSpace(sessionHash))
+            {
+                return Unauthorized(new { message = "请先使用 Pocket ID (Passkey) 完成身份验证。" });
+            }
+
+            var liveSession = await _oidcSessionService.ValidateSessionByHashAsync(sessionHash, ct);
+            if (liveSession == null)
+            {
+                return Unauthorized(new { message = "当前登录会话已失效，请重新使用 Pocket ID 登录。" });
+            }
+
+            approver = new DeviceApproverInfo(
+                LocalUserId: liveSession.LocalUserId,
+                Username: liveSession.Username,
+                Sub: liveSession.Sub,
+                Issuer: liveSession.Issuer,
+                IdpSid: liveSession.IdpSid,
+                IdTokenIatUtc: liveSession.IdTokenIatUtc,
+                AuthTimeUtc: liveSession.AuthTimeUtc,
+                IsOidcSession: true);
+        }
+        else
+        {
+            var userIdStr = User.FindFirst("sub")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (string.IsNullOrWhiteSpace(userIdStr) || !int.TryParse(userIdStr, out var userId))
+            {
+                return Unauthorized();
+            }
+            var user = await _context.Users.FindAsync(new object[] { userId }, ct);
+            if (user == null) return Unauthorized();
+
+            approver = new DeviceApproverInfo(
+                LocalUserId: user.Id,
+                Username: user.Username,
+                Sub: null,
+                Issuer: null,
+                IdpSid: null,
+                IdTokenIatUtc: null,
+                AuthTimeUtc: null,
+                IsOidcSession: false);
+        }
+
+        var result = _deviceAuthService.Approve(request.Code, approver);
+        return result switch
+        {
+            DeviceAuthStatus.Approved => Ok(new { ok = true, status = "approved" }),
+            DeviceAuthStatus.Expired => StatusCode(StatusCodes.Status410Gone, new { status = "expired", message = "登录码已过期，请刷新电视端二维码。" }),
+            DeviceAuthStatus.Denied => Conflict(new { status = "denied", message = "该登录请求已被拒绝。" }),
+            DeviceAuthStatus.Consumed => Conflict(new { status = "consumed", message = "该登录码已被使用。" }),
+            _ => NotFound(new { status = "not_found", message = "登录码无效或已过期。" })
+        };
+    }
+
+    [Authorize(Roles = "Admin")]
+    [HttpPost("device/deny")]
+    [RequestSizeLimit(1024)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    public IActionResult DeviceAuthDeny([FromBody] DeviceAuthDecisionRequest? request)
+    {
+        if (!TryConsumeRateLimit("device_auth_decision", 20))
+        {
+            return StatusCode(StatusCodes.Status429TooManyRequests, new { message = "操作过于频繁，请稍后再试。" });
+        }
+
+        if (request == null || string.IsNullOrWhiteSpace(request.Code))
+        {
+            return BadRequest(new { message = "缺少登录码。" });
+        }
+
+        var result = _deviceAuthService.Deny(request.Code);
+        return result switch
+        {
+            DeviceAuthStatus.Denied => Ok(new { ok = true, status = "denied" }),
+            DeviceAuthStatus.Expired => StatusCode(StatusCodes.Status410Gone, new { status = "expired", message = "登录码已过期。" }),
+            DeviceAuthStatus.Consumed => Conflict(new { status = "consumed", message = "该登录码已被使用。" }),
+            _ => NotFound(new { status = "not_found", message = "登录码无效或已过期。" })
+        };
+    }
+
+    private string ResolvePublicOrigin()
+    {
+        if (!string.IsNullOrWhiteSpace(OidcSettings.NormalizedPublicOrigin))
+        {
+            return OidcSettings.NormalizedPublicOrigin;
+        }
+        return $"{Request.Scheme}://{Request.Host}".TrimEnd('/');
+    }
+
+    private static string ToDeviceStatusString(DeviceAuthStatus status) => status switch
+    {
+        DeviceAuthStatus.Pending => "pending",
+        DeviceAuthStatus.Approved => "approved",
+        DeviceAuthStatus.Denied => "denied",
+        DeviceAuthStatus.Expired => "expired",
+        DeviceAuthStatus.Consumed => "consumed",
+        _ => "not_found"
+    };
+
+    // =========================================================================
     // OIDC Back-Channel Logout (OP -> RP)
     // =========================================================================
 
@@ -695,7 +983,7 @@ public class AuthController : ControllerBase
         return true;
     }
 
-    private bool TryConsumeRateLimit(string bucket)
+    private bool TryConsumeRateLimit(string bucket, int maxPerMinute = OidcStartRateLimitPerMinute)
     {
         var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
         var key = $"rl:{bucket}:{ip}";
@@ -705,7 +993,7 @@ public class AuthController : ControllerBase
             return 0;
         });
 
-        if (count >= OidcStartRateLimitPerMinute)
+        if (count >= maxPerMinute)
         {
             return false;
         }
@@ -853,4 +1141,19 @@ public class AndroidOidcExchangeRequest
     public required string Code { get; set; }
     public required string State { get; set; }
     public required string CodeVerifier { get; set; }
+}
+
+public class DeviceAuthStartRequest
+{
+    public string? DeviceName { get; set; }
+}
+
+public class DeviceAuthPollRequest
+{
+    public required string DeviceCode { get; set; }
+}
+
+public class DeviceAuthDecisionRequest
+{
+    public required string Code { get; set; }
 }

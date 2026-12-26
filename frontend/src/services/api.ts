@@ -300,4 +300,23 @@ export const cleanupDuplicates = (ids: number[]) => api.post<{ successCount: num
 
 export const getStorageStats = () => api.get('/media/stats');
 
+// TV / Browserless Device QR & Login-Code Authorization
+export interface DeviceAuthInfo {
+    userCode: string;
+    deviceName: string;
+    clientIp?: string | null;
+    status: 'pending' | 'approved' | 'denied' | 'expired' | 'consumed' | 'not_found';
+    remainingSeconds: number;
+    expiresAtEpochSec: number;
+}
+
+export const getDeviceAuthInfo = (code: string) =>
+    api.get<DeviceAuthInfo>('/auth/device/info', { params: { code } }).then(r => r.data);
+
+export const approveDeviceAuth = (code: string) =>
+    api.post<{ ok: boolean; status: string }>('/auth/device/approve', { code }).then(r => r.data);
+
+export const denyDeviceAuth = (code: string) =>
+    api.post<{ ok: boolean; status: string }>('/auth/device/deny', { code }).then(r => r.data);
+
 export default api;
