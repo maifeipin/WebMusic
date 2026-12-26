@@ -1,0 +1,73 @@
+{
+  "scenario": "图片代理获取（白名单防盗链透传 + 磁盘缓存 + ETag 304 + 非白名单 SSRF 拦截）",
+  "cases": [
+    {
+      "name": "success_binary_stream",
+      "request": {
+        "method": "GET",
+        "path": "/v1/images/proxy",
+        "query": {
+          "url": "https://img9.doubanio.com/view/photo/s_ratio_poster/public/p2614988097.jpg"
+        },
+        "headers": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "image/jpeg",
+          "ETag": "\"sha256:9f86d081884c7d659a2feaa0c55ad015\"",
+          "Cache-Control": "public, max-age=7776000",
+          "X-Cache-Status": "MISS",
+          "X-Image-Width": "1080",
+          "X-Image-Height": "1600",
+          "X-Image-Source-Host": "img9.doubanio.com"
+        },
+        "bodyNote": "Raw binary image stream (never Base64 encoded)."
+      }
+    },
+    {
+      "name": "etag_not_modified",
+      "request": {
+        "method": "GET",
+        "path": "/v1/images/proxy",
+        "query": {
+          "url": "https://img9.doubanio.com/view/photo/s_ratio_poster/public/p2614988097.jpg"
+        },
+        "headers": {
+          "If-None-Match": "\"sha256:9f86d081884c7d659a2feaa0c55ad015\""
+        }
+      },
+      "response": {
+        "status": 304,
+        "headers": {
+          "ETag": "\"sha256:9f86d081884c7d659a2feaa0c55ad015\"",
+          "X-Cache-Status": "HIT"
+        }
+      }
+    },
+    {
+      "name": "blocked_non_allowlisted_ssrf",
+      "request": {
+        "method": "GET",
+        "path": "/v1/images/proxy",
+        "query": {
+          "url": "http://127.0.0.1:5080/internal-secret.jpg"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "IMAGE_URL_FORBIDDEN",
+            "message": "Only HTTPS URLs on allowlisted hosts are permitted.",
+            "details": {
+              "scheme": "http",
+              "host": "127.0.0.1"
+            }
+          },
+          "meta": null
+        }
+      }
+    }
+  ]
+}

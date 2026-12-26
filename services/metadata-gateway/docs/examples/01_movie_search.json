@@ -1,0 +1,80 @@
+{
+  "scenario": "电影搜索（《星际穿越》，仅查 TMDB + 本地 IMDb + 本地 Wikidata，不访问豆瓣详情页）",
+  "request": {
+    "method": "GET",
+    "path": "/v1/videos/search",
+    "query": {
+      "query": "星际穿越",
+      "year": 2014,
+      "mediaType": "movie",
+      "limit": 5,
+      "lang": "zh-CN"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "query": "星际穿越",
+      "year": 2014,
+      "mediaType": "movie",
+      "total": 1,
+      "items": [
+        {
+          "mediaType": "movie",
+          "workType": "movie",
+          "tmdbId": 157336,
+          "imdbId": "tt0816692",
+          "doubanId": "1889243",
+          "title": "星际穿越",
+          "originalTitle": "Interstellar",
+          "releaseYear": 2014,
+          "runtimeMinutes": null,
+          "episodeCount": null,
+          "overview": "近未来的地球黄沙遍野，小麦、秋葵等基础农作物相继因枯萎病灭绝，人类不再像从前那样仰望星空，放纵想象力和灵感的迸发，而是每日在沙尘暴的肆虐下倒数着所剩不多的光景。",
+          "posterUrl": "https://image.tmdb.org/t/p/w500/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg",
+          "posterProxyUrl": "/v1/images/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw500%2FgEU2QniE6E77NI6lCU6MxlNBvIx.jpg",
+          "backdropUrl": "https://image.tmdb.org/t/p/w780/xJHokMbljvjADYdit5fK5VQsXEG.jpg",
+          "backdropProxyUrl": "/v1/images/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw780%2FxJHokMbljvjADYdit5fK5VQsXEG.jpg",
+          "ratings": [
+            {
+              "provider": "imdb",
+              "score": 8.7,
+              "maxScore": 10.0,
+              "voteCount": 2250000,
+              "seasonNumber": null,
+              "episodeNumber": null,
+              "updatedAt": 1798349400,
+              "observedAt": "2026-12-27T05:30:00Z",
+              "status": "ok"
+            },
+            {
+              "provider": "tmdb",
+              "score": 8.4,
+              "maxScore": 10.0,
+              "voteCount": 36200,
+              "seasonNumber": null,
+              "episodeNumber": null,
+              "updatedAt": 1798349400,
+              "observedAt": "2026-12-27T05:30:00Z",
+              "status": "ok"
+            }
+          ],
+          "popularity": 195.4
+        }
+      ],
+      "meta": {
+        "fetchedAt": "2026-12-27T05:30:00Z",
+        "cacheHit": false,
+        "stale": false,
+        "degraded": false,
+        "providersUsed": [
+          "tmdb",
+          "imdb_local",
+          "wikidata_local"
+        ],
+        "failedProviders": [],
+        "warnings": []
+      }
+    }
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "scenario": "多平台 ID 互转（IMDb -> TMDB + Douban，含来源、置信度、核验时间及季号）",
+  "request": {
+    "method": "GET",
+    "path": "/v1/videos/resolve",
+    "query": {
+      "imdbId": "tt0816692"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "found": true,
+      "mediaType": "movie",
+      "seasonNumber": null,
+      "episodeNumber": null,
+      "externalIds": {
+        "imdbId": "tt0816692",
+        "tmdbId": 157336,
+        "doubanId": "1889243",
+        "tvdbId": null
+      },
+      "canonicalUrls": {
+        "imdb": "https://www.imdb.com/title/tt0816692/",
+        "tmdb": "https://www.themoviedb.org/movie/157336",
+        "douban": "https://movie.douban.com/subject/1889243/"
+      },
+      "mappings": [
+        {
+          "targetProvider": "tmdb",
+          "externalId": "157336",
+          "mediaType": "movie",
+          "seasonNumber": null,
+          "episodeNumber": null,
+          "source": "tmdb_find",
+          "confidence": 1.0,
+          "verifiedAt": "2026-12-27T05:30:00Z"
+        },
+        {
+          "targetProvider": "douban",
+          "externalId": "1889243",
+          "mediaType": "movie",
+          "seasonNumber": null,
+          "episodeNumber": null,
+          "source": "wikidata_seed",
+          "confidence": 0.98,
+          "verifiedAt": "2026-12-27T05:30:00Z"
+        }
+      ],
+      "meta": {
+        "fetchedAt": "2026-12-27T05:30:00Z",
+        "cacheHit": true,
+        "stale": false,
+        "degraded": false,
+        "providersUsed": [
+          "wikidata_local",
+          "tmdb"
+        ],
+        "failedProviders": [],
+        "warnings": []
+      }
+    }
+  }
+}

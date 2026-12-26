@@ -1,0 +1,25 @@
+# Local virtual environments & Python artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# Runtime secrets & local environment files
+.env
+.env.local
+.env.*.local
+
+# Persistent runtime data (SQLite WAL & image disk cache)
+data/*
+!data/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.log

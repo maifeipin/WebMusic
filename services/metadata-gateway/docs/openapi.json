@@ -1,0 +1,2874 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "MediaMetadataGateway",
+    "description": "Standalone homelab media metadata HTTP + MCP gateway with SQLite WAL caching, TMDB v3, IMDb daily TSV, Wikidata ID resolution, pluggable Douban provider, and SSRF-safe disk-cached image proxy.",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Liveness & upstream overview",
+        "description": "Returns service liveness and summary status of TMDB, IMDb daily TSV, Wikidata seed, and Douban circuit breaker.",
+        "operationId": "get_health_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ready": {
+      "get": {
+        "tags": [
+          "Operations"
+        ],
+        "summary": "Readiness probe",
+        "description": "Verifies that SQLite WAL database and image cache directory are initialized and writable.",
+        "operationId": "get_ready_ready_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service is not ready (SQLite or storage unavailable).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/videos/search": {
+      "get": {
+        "tags": [
+          "Videos"
+        ],
+        "summary": "Search video candidates (TMDB + local IMDb + local Wikidata; never scrapes Douban)",
+        "operationId": "search_videos_v1_videos_search_get",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200,
+              "description": "Movie or TV title query in Chinese or English.",
+              "title": "Query"
+            },
+            "description": "Movie or TV title query in Chinese or English."
+          },
+          {
+            "name": "year",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 2100,
+                  "minimum": 1880
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional release year filter.",
+              "title": "Year"
+            },
+            "description": "Optional release year filter."
+          },
+          {
+            "name": "mediaType",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SearchMediaType",
+              "description": "Filter: any | movie | tv.",
+              "default": "any"
+            },
+            "description": "Filter: any | movie | tv."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 20,
+              "minimum": 1,
+              "description": "Maximum number of candidates to return.",
+              "default": 5,
+              "title": "Limit"
+            },
+            "description": "Maximum number of candidates to return."
+          },
+          {
+            "name": "lang",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 16,
+              "description": "Preferred metadata language.",
+              "default": "zh-CN",
+              "title": "Lang"
+            },
+            "description": "Preferred metadata language."
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Bypass fresh cache and force upstream search (rate-limited).",
+              "default": false,
+              "title": "Refresh"
+            },
+            "description": "Bypass fresh cache and force upstream search (rate-limited)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VideoSearchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Gateway"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Gateway Timeout"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/videos/resolve": {
+      "get": {
+        "tags": [
+          "Videos"
+        ],
+        "summary": "Resolve cross-platform external IDs (IMDb <-> TMDB <-> Douban)",
+        "operationId": "resolve_video_ids_v1_videos_resolve_get",
+        "parameters": [
+          {
+            "name": "imdbId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "IMDb ID, e.g. tt0816692.",
+              "title": "Imdbid"
+            },
+            "description": "IMDb ID, e.g. tt0816692."
+          },
+          {
+            "name": "tmdbId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "TMDB numeric ID (requires mediaType).",
+              "title": "Tmdbid"
+            },
+            "description": "TMDB numeric ID (requires mediaType)."
+          },
+          {
+            "name": "doubanId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Douban subject ID.",
+              "title": "Doubanid"
+            },
+            "description": "Douban subject ID."
+          },
+          {
+            "name": "mediaType",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MediaType"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "movie | tv (required if tmdbId is set).",
+              "title": "Mediatype"
+            },
+            "description": "movie | tv (required if tmdbId is set)."
+          },
+          {
+            "name": "seasonNumber",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "null=whole work, 0=Specials, 1..N=Season N.",
+              "title": "Seasonnumber"
+            },
+            "description": "null=whole work, 0=Specials, 1..N=Season N."
+          },
+          {
+            "name": "episodeNumber",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Reserved for episode-level mappings.",
+              "title": "Episodenumber"
+            },
+            "description": "Reserved for episode-level mappings."
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Force upstream re-resolution (rate-limited).",
+              "default": false,
+              "title": "Refresh"
+            },
+            "description": "Force upstream re-resolution (rate-limited)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VideoResolveResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/videos/metadata": {
+      "get": {
+        "tags": [
+          "Videos"
+        ],
+        "summary": "Get full video or single-season metadata with multi-platform ratings & artwork",
+        "operationId": "get_video_metadata_v1_videos_metadata_get",
+        "parameters": [
+          {
+            "name": "imdbId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "IMDb ID, e.g. tt0816692.",
+              "title": "Imdbid"
+            },
+            "description": "IMDb ID, e.g. tt0816692."
+          },
+          {
+            "name": "tmdbId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "TMDB numeric ID (requires mediaType).",
+              "title": "Tmdbid"
+            },
+            "description": "TMDB numeric ID (requires mediaType)."
+          },
+          {
+            "name": "doubanId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Douban subject ID.",
+              "title": "Doubanid"
+            },
+            "description": "Douban subject ID."
+          },
+          {
+            "name": "mediaType",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MediaType"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "movie | tv (required if tmdbId is set).",
+              "title": "Mediatype"
+            },
+            "description": "movie | tv (required if tmdbId is set)."
+          },
+          {
+            "name": "seasonNumber",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "null=whole work, 0=Specials, 1..N=Season N.",
+              "title": "Seasonnumber"
+            },
+            "description": "null=whole work, 0=Specials, 1..N=Season N."
+          },
+          {
+            "name": "episodeNumber",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Reserved for future single-episode detail.",
+              "title": "Episodenumber"
+            },
+            "description": "Reserved for future single-episode detail."
+          },
+          {
+            "name": "lang",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 16,
+              "description": "Preferred metadata language.",
+              "default": "zh-CN",
+              "title": "Lang"
+            },
+            "description": "Preferred metadata language."
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Force refresh from upstream (rate-limited; never overwrites valid cache with degraded failure).",
+              "default": false,
+              "title": "Refresh"
+            },
+            "description": "Force refresh from upstream (rate-limited; never overwrites valid cache with degraded failure)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VideoMetadataResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Gateway"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Gateway Timeout"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/videos/ratings/batch": {
+      "post": {
+        "tags": [
+          "Videos"
+        ],
+        "summary": "Batch query or refresh multi-platform ratings (local IMDb + cached/queued Douban & TMDB)",
+        "operationId": "batch_video_ratings_v1_videos_ratings_batch_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VideoRatingsBatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VideoRatingsBatchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too Many Requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/images/proxy": {
+      "get": {
+        "tags": [
+          "Images"
+        ],
+        "summary": "SSRF-safe allowlisted image proxy with persistent disk cache, ETag, and format verification",
+        "operationId": "proxy_image_v1_images_proxy_get",
+        "parameters": [
+          {
+            "name": "url",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 10,
+              "maxLength": 2048,
+              "description": "HTTPS image URL on an allowlisted upstream host.",
+              "title": "Url"
+            },
+            "description": "HTTPS image URL on an allowlisted upstream host."
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Force re-fetch from upstream (falls back to valid disk cache on error).",
+              "default": false,
+              "title": "Refresh"
+            },
+            "description": "Force re-fetch from upstream (falls back to valid disk cache on error)."
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-None-Match"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Validated raw binary image stream with ETag & cache headers.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "image/jpeg": {},
+              "image/png": {},
+              "image/webp": {}
+            }
+          },
+          "304": {
+            "description": "Not Modified (ETag matched If-None-Match)."
+          },
+          "400": {
+            "description": "URL blocked by HTTPS/host allowlist or anti-SSRF rules.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "429": {
+            "description": "Image proxy rate limit exceeded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Upstream returned non-image, fake/tiny payload, or unreadable image.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Upstream image download timed out.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/admin/stats": {
+      "get": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Operational metrics, provider health, cache hit rate, latency P95, and disk usage (Admin API Key required)",
+        "operationId": "get_admin_stats_v1_admin_stats_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminStatsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/admin/sync/imdb": {
+      "post": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Trigger IMDb daily ratings TSV dataset synchronization (Admin API Key required)",
+        "operationId": "trigger_imdb_sync_v1_admin_sync_imdb_post",
+        "parameters": [
+          {
+            "name": "background",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Run synchronization asynchronously in background.",
+              "default": true,
+              "title": "Background"
+            },
+            "description": "Run synchronization asynchronously in background."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSyncResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/admin/sync/wikidata": {
+      "post": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Import/reload Wikidata offline ID mapping seed into SQLite (Admin API Key required)",
+        "operationId": "trigger_wikidata_sync_v1_admin_sync_wikidata_post",
+        "parameters": [
+          {
+            "name": "background",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Run import asynchronously in background.",
+              "default": false,
+              "title": "Background"
+            },
+            "description": "Run import asynchronously in background."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSyncResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AdminStatsResponse": {
+        "properties": {
+          "service": {
+            "type": "string",
+            "title": "Service",
+            "default": "MediaMetadataGateway"
+          },
+          "version": {
+            "type": "string",
+            "title": "Version"
+          },
+          "uptimeSeconds": {
+            "type": "number",
+            "title": "Uptimeseconds"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderStatusSnapshot"
+            },
+            "type": "array",
+            "title": "Providers"
+          },
+          "requestsTotal": {
+            "type": "integer",
+            "title": "Requeststotal",
+            "default": 0
+          },
+          "requestsByRoute": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Requestsbyroute"
+          },
+          "cacheHits": {
+            "type": "integer",
+            "title": "Cachehits",
+            "default": 0
+          },
+          "cacheMisses": {
+            "type": "integer",
+            "title": "Cachemisses",
+            "default": 0
+          },
+          "cacheHitRate": {
+            "type": "number",
+            "title": "Cachehitrate",
+            "default": 0.0
+          },
+          "avgLatencyMs": {
+            "type": "number",
+            "title": "Avglatencyms",
+            "default": 0.0
+          },
+          "p95LatencyMs": {
+            "type": "number",
+            "title": "P95Latencyms",
+            "default": 0.0
+          },
+          "imdbTsvRows": {
+            "type": "integer",
+            "title": "Imdbtsvrows",
+            "default": 0
+          },
+          "imdbLastSyncAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Imdblastsyncat"
+          },
+          "imdbSyncInProgress": {
+            "type": "boolean",
+            "title": "Imdbsyncinprogress",
+            "default": false
+          },
+          "wikidataMappingRows": {
+            "type": "integer",
+            "title": "Wikidatamappingrows",
+            "default": 0
+          },
+          "doubanProvider": {
+            "type": "string",
+            "title": "Doubanprovider",
+            "default": "direct"
+          },
+          "doubanCircuitOpen": {
+            "type": "boolean",
+            "title": "Doubancircuitopen",
+            "default": false
+          },
+          "imageCacheFiles": {
+            "type": "integer",
+            "title": "Imagecachefiles",
+            "default": 0
+          },
+          "imageCacheBytes": {
+            "type": "integer",
+            "title": "Imagecachebytes",
+            "default": 0
+          },
+          "imageCacheMaxBytes": {
+            "type": "integer",
+            "title": "Imagecachemaxbytes",
+            "default": 0
+          },
+          "sqliteDbBytes": {
+            "type": "integer",
+            "title": "Sqlitedbbytes",
+            "default": 0
+          },
+          "sqliteWalBytes": {
+            "type": "integer",
+            "title": "Sqlitewalbytes",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "version",
+          "uptimeSeconds"
+        ],
+        "title": "AdminStatsResponse",
+        "description": "Operational telemetry snapshot for GET /v1/admin/stats."
+      },
+      "AdminSyncResponse": {
+        "properties": {
+          "dataset": {
+            "type": "string",
+            "enum": [
+              "imdb",
+              "wikidata"
+            ],
+            "title": "Dataset"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "started",
+              "completed",
+              "already_running",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "rowsAffected": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rowsaffected"
+          },
+          "durationMs": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Durationms"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dataset",
+          "status"
+        ],
+        "title": "AdminSyncResponse",
+        "description": "Response returned by POST /v1/admin/sync/imdb and POST /v1/admin/sync/wikidata."
+      },
+      "ArtworkItem": {
+        "properties": {
+          "imageType": {
+            "$ref": "#/components/schemas/MediaImageType"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "description": "Origin provider: tmdb | douban | imdb."
+          },
+          "url": {
+            "type": "string",
+            "title": "Url",
+            "description": "Original upstream HTTPS URL."
+          },
+          "proxyUrl": {
+            "type": "string",
+            "title": "Proxyurl",
+            "description": "Gateway safe image proxy URL (/v1/images/proxy?url=...)."
+          },
+          "width": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Width"
+          },
+          "height": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Height"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          }
+        },
+        "type": "object",
+        "required": [
+          "imageType",
+          "source",
+          "url",
+          "proxyUrl"
+        ],
+        "title": "ArtworkItem",
+        "description": "Metadata for a single artwork asset (poster, backdrop, logo, thumbnail)."
+      },
+      "ErrorDetail": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code",
+            "description": "Stable machine-readable error code."
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "description": "Human-readable error description."
+          },
+          "details": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Details",
+            "description": "Optional structured diagnostic details."
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "message"
+        ],
+        "title": "ErrorDetail",
+        "description": "Machine-readable error payload."
+      },
+      "ErrorResponse": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          },
+          "meta": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResponseMeta"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "title": "ErrorResponse",
+        "description": "Standard error envelope returned on 4xx/5xx responses."
+      },
+      "ExternalIds": {
+        "properties": {
+          "imdbId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Imdbid",
+            "description": "IMDb title identifier (e.g. tt0816692)."
+          },
+          "tmdbId": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdbid",
+            "description": "TMDB numeric ID (disambiguated by mediaType)."
+          },
+          "doubanId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doubanid",
+            "description": "Douban subject ID (whole work or specific season)."
+          },
+          "tvdbId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tvdbid",
+            "description": "Optional TVDB identifier."
+          }
+        },
+        "type": "object",
+        "title": "ExternalIds",
+        "description": "Cross-platform external identifiers for a work or season."
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "HealthResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "degraded"
+            ],
+            "title": "Status",
+            "default": "ok"
+          },
+          "service": {
+            "type": "string",
+            "title": "Service",
+            "default": "MediaMetadataGateway"
+          },
+          "version": {
+            "type": "string",
+            "title": "Version"
+          },
+          "tmdbConfigured": {
+            "type": "boolean",
+            "title": "Tmdbconfigured"
+          },
+          "imdbTsvRows": {
+            "type": "integer",
+            "title": "Imdbtsvrows",
+            "default": 0
+          },
+          "imdbLastSyncAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Imdblastsyncat"
+          },
+          "wikidataRows": {
+            "type": "integer",
+            "title": "Wikidatarows",
+            "default": 0
+          },
+          "doubanProvider": {
+            "type": "string",
+            "title": "Doubanprovider",
+            "default": "direct"
+          },
+          "doubanCircuitOpen": {
+            "type": "boolean",
+            "title": "Doubancircuitopen",
+            "default": false
+          },
+          "uptimeSeconds": {
+            "type": "number",
+            "title": "Uptimeseconds",
+            "default": 0.0
+          }
+        },
+        "type": "object",
+        "required": [
+          "version",
+          "tmdbConfigured"
+        ],
+        "title": "HealthResponse",
+        "description": "Liveness and high-level upstream health response for GET /health."
+      },
+      "IdMappingEvidence": {
+        "properties": {
+          "targetProvider": {
+            "type": "string",
+            "enum": [
+              "imdb",
+              "tmdb",
+              "douban",
+              "tvdb"
+            ],
+            "title": "Targetprovider"
+          },
+          "externalId": {
+            "type": "string",
+            "title": "Externalid"
+          },
+          "mediaType": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MediaType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasonNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seasonnumber",
+            "description": "null=whole work, 0=Specials, 1..N=Season N."
+          },
+          "episodeNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodenumber",
+            "description": "Reserved for future episode-level mappings."
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "description": "Provenance: wikidata_seed | tmdb_find | tmdb_external_ids | douban_direct | douban_ptgen | cache."
+          },
+          "confidence": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Confidence"
+          },
+          "verifiedAt": {
+            "type": "string",
+            "title": "Verifiedat",
+            "description": "ISO-8601 UTC verification timestamp."
+          }
+        },
+        "type": "object",
+        "required": [
+          "targetProvider",
+          "externalId",
+          "source",
+          "confidence",
+          "verifiedAt"
+        ],
+        "title": "IdMappingEvidence",
+        "description": "Single verified cross-platform ID mapping record with provenance."
+      },
+      "MediaImageType": {
+        "type": "string",
+        "enum": [
+          "poster",
+          "backdrop",
+          "thumbnail",
+          "folder",
+          "album",
+          "logo"
+        ],
+        "title": "MediaImageType",
+        "description": "Unified artwork usage contract aligned across MediaMetadataGateway and clients."
+      },
+      "MediaRating": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "title": "Provider",
+            "description": "Rating source identifier: douban | imdb | tmdb."
+          },
+          "score": {
+            "type": "number",
+            "maximum": 10.0,
+            "minimum": 0.0,
+            "title": "Score",
+            "description": "Numeric score on maxScore scale."
+          },
+          "maxScore": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "title": "Maxscore",
+            "description": "Maximum possible score (10.0).",
+            "default": 10.0
+          },
+          "voteCount": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Votecount",
+            "description": "Total number of user ratings/votes."
+          },
+          "seasonNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seasonnumber",
+            "description": "null=whole work, 0=Specials, 1..N=season number."
+          },
+          "episodeNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodenumber",
+            "description": "Reserved for episode-level ratings."
+          },
+          "updatedAt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updatedat",
+            "description": "Unix timestamp in seconds when rating was observed."
+          },
+          "observedAt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observedat",
+            "description": "ISO-8601 UTC timestamp when rating was observed."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "stale",
+              "unavailable"
+            ],
+            "title": "Status",
+            "default": "ok"
+          }
+        },
+        "type": "object",
+        "required": [
+          "provider",
+          "score"
+        ],
+        "title": "MediaRating",
+        "description": "Structured multi-platform rating entry."
+      },
+      "MediaType": {
+        "type": "string",
+        "enum": [
+          "movie",
+          "tv"
+        ],
+        "title": "MediaType",
+        "description": "Canonical upstream media kind used to disambiguate TMDB movie vs tv IDs."
+      },
+      "ProviderStatusSnapshot": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": true
+          },
+          "configured": {
+            "type": "boolean",
+            "title": "Configured",
+            "default": true
+          },
+          "healthy": {
+            "type": "boolean",
+            "title": "Healthy",
+            "default": true
+          },
+          "circuitOpen": {
+            "type": "boolean",
+            "title": "Circuitopen",
+            "default": false
+          },
+          "consecutiveFailures": {
+            "type": "integer",
+            "title": "Consecutivefailures",
+            "default": 0
+          },
+          "lastError": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lasterror"
+          },
+          "details": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Details"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "ProviderStatusSnapshot",
+        "description": "Health and circuit-breaker snapshot for an upstream provider or dataset."
+      },
+      "ReadyResponse": {
+        "properties": {
+          "ready": {
+            "type": "boolean",
+            "title": "Ready"
+          },
+          "checks": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Checks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ready",
+          "checks"
+        ],
+        "title": "ReadyResponse",
+        "description": "Readiness probe response for GET /ready."
+      },
+      "ResponseMeta": {
+        "properties": {
+          "fetchedAt": {
+            "type": "string",
+            "title": "Fetchedat",
+            "description": "ISO-8601 UTC timestamp when payload was fetched or assembled."
+          },
+          "cacheHit": {
+            "type": "boolean",
+            "title": "Cachehit",
+            "description": "Whether this response was served from local SQLite cache.",
+            "default": false
+          },
+          "stale": {
+            "type": "boolean",
+            "title": "Stale",
+            "description": "True when returning stale cached data after upstream failure.",
+            "default": false
+          },
+          "degraded": {
+            "type": "boolean",
+            "title": "Degraded",
+            "description": "True when one or more upstream providers failed or were circuit-broken.",
+            "default": false
+          },
+          "providersUsed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Providersused",
+            "description": "Providers that contributed data to this response."
+          },
+          "failedProviders": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Failedproviders",
+            "description": "Providers that failed or were skipped due to outage/circuit breaker."
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings",
+            "description": "Machine-readable diagnostic warnings."
+          }
+        },
+        "type": "object",
+        "title": "ResponseMeta",
+        "description": "Standard provenance, cache, and degradation metadata attached to gateway responses."
+      },
+      "SearchMediaType": {
+        "type": "string",
+        "enum": [
+          "any",
+          "movie",
+          "tv"
+        ],
+        "title": "SearchMediaType",
+        "description": "Allowed mediaType filter on GET /v1/videos/search."
+      },
+      "SeasonDetail": {
+        "properties": {
+          "seasonNumber": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Seasonnumber",
+            "description": "0=Specials, 1..N=regular season number."
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "releaseYear": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Releaseyear"
+          },
+          "airDate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Airdate"
+          },
+          "episodeCount": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodecount"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          },
+          "doubanId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doubanid"
+          },
+          "posterUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Posterurl"
+          },
+          "posterProxyUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Posterproxyurl"
+          },
+          "ratings": {
+            "items": {
+              "$ref": "#/components/schemas/MediaRating"
+            },
+            "type": "array",
+            "title": "Ratings"
+          }
+        },
+        "type": "object",
+        "required": [
+          "seasonNumber"
+        ],
+        "title": "SeasonDetail",
+        "description": "Detailed single-season payload returned when seasonNumber != null (0 for Specials, 1..N for seasons)."
+      },
+      "SeasonSummary": {
+        "properties": {
+          "seasonNumber": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Seasonnumber",
+            "description": "0=Specials, 1..N=regular season number."
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "releaseYear": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Releaseyear"
+          },
+          "airDate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Airdate"
+          },
+          "episodeCount": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodecount"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          },
+          "doubanId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doubanid"
+          },
+          "posterUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Posterurl"
+          },
+          "posterProxyUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Posterproxyurl"
+          }
+        },
+        "type": "object",
+        "required": [
+          "seasonNumber"
+        ],
+        "title": "SeasonSummary",
+        "description": "Compact season entry included in whole-series VideoMetadataResponse.seasons."
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "VideoMetadataResponse": {
+        "properties": {
+          "workType": {
+            "$ref": "#/components/schemas/WorkType"
+          },
+          "mediaType": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "seasonNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seasonnumber",
+            "description": "null=whole work, 0=Specials, 1..N=Season N."
+          },
+          "episodeNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodenumber",
+            "description": "Reserved for future single-episode detail."
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "originalTitle": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Originaltitle"
+          },
+          "releaseYear": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Releaseyear"
+          },
+          "releaseDate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Releasedate"
+          },
+          "runtimeMinutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runtimeminutes"
+          },
+          "seasonCount": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seasoncount"
+          },
+          "episodeCount": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodecount"
+          },
+          "genres": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Genres"
+          },
+          "countries": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Countries"
+          },
+          "languages": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Languages"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary"
+          },
+          "directors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Directors"
+          },
+          "actors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Actors"
+          },
+          "externalIds": {
+            "$ref": "#/components/schemas/ExternalIds"
+          },
+          "canonicalUrls": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Canonicalurls"
+          },
+          "ratings": {
+            "items": {
+              "$ref": "#/components/schemas/MediaRating"
+            },
+            "type": "array",
+            "title": "Ratings"
+          },
+          "artworks": {
+            "items": {
+              "$ref": "#/components/schemas/ArtworkItem"
+            },
+            "type": "array",
+            "title": "Artworks"
+          },
+          "seasons": {
+            "items": {
+              "$ref": "#/components/schemas/SeasonSummary"
+            },
+            "type": "array",
+            "title": "Seasons"
+          },
+          "seasonDetail": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SeasonDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ResponseMeta"
+          }
+        },
+        "type": "object",
+        "required": [
+          "workType",
+          "mediaType",
+          "title",
+          "externalIds",
+          "meta"
+        ],
+        "title": "VideoMetadataResponse",
+        "description": "Full metadata response for GET /v1/videos/metadata (movie, whole TV series, or single season)."
+      },
+      "VideoRatingBatchItemRequest": {
+        "properties": {
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key",
+            "description": "Opaque caller correlation key (echoed back unchanged)."
+          },
+          "imdbId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Imdbid"
+          },
+          "tmdbId": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdbid"
+          },
+          "doubanId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doubanid"
+          },
+          "mediaType": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MediaType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasonNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seasonnumber",
+            "description": "null=whole work, 0=Specials, 1..N=Season N."
+          },
+          "episodeNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodenumber",
+            "description": "Reserved for future episode ratings."
+          }
+        },
+        "type": "object",
+        "title": "VideoRatingBatchItemRequest",
+        "description": "Single lookup descriptor inside POST /v1/videos/ratings/batch."
+      },
+      "VideoRatingBatchItemResponse": {
+        "properties": {
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key"
+          },
+          "imdbId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Imdbid"
+          },
+          "tmdbId": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdbid"
+          },
+          "doubanId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doubanid"
+          },
+          "mediaType": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MediaType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasonNumber": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seasonnumber"
+          },
+          "episodeNumber": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodenumber"
+          },
+          "ratings": {
+            "items": {
+              "$ref": "#/components/schemas/MediaRating"
+            },
+            "type": "array",
+            "title": "Ratings"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ResponseMeta"
+          }
+        },
+        "type": "object",
+        "required": [
+          "meta"
+        ],
+        "title": "VideoRatingBatchItemResponse",
+        "description": "Single item result inside POST /v1/videos/ratings/batch."
+      },
+      "VideoRatingsBatchRequest": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/VideoRatingBatchItemRequest"
+            },
+            "type": "array",
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Items"
+          },
+          "includeDouban": {
+            "type": "boolean",
+            "title": "Includedouban",
+            "description": "Whether to include Douban rating lookup/refresh.",
+            "default": true
+          },
+          "includeTmdb": {
+            "type": "boolean",
+            "title": "Includetmdb",
+            "description": "Whether to include TMDB rating lookup/refresh.",
+            "default": true
+          },
+          "refresh": {
+            "type": "boolean",
+            "title": "Refresh",
+            "description": "Force refresh remote ratings bypassing fresh cache (rate-limited).",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "VideoRatingsBatchRequest",
+        "description": "Request body for POST /v1/videos/ratings/batch."
+      },
+      "VideoRatingsBatchResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/VideoRatingBatchItemResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ResponseMeta"
+          }
+        },
+        "type": "object",
+        "required": [
+          "meta"
+        ],
+        "title": "VideoRatingsBatchResponse",
+        "description": "Response envelope for POST /v1/videos/ratings/batch."
+      },
+      "VideoResolveResponse": {
+        "properties": {
+          "found": {
+            "type": "boolean",
+            "title": "Found"
+          },
+          "mediaType": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MediaType"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasonNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seasonnumber",
+            "description": "null=whole work, 0=Specials, 1..N=Season N."
+          },
+          "episodeNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodenumber",
+            "description": "Reserved for future episode-level resolution."
+          },
+          "externalIds": {
+            "$ref": "#/components/schemas/ExternalIds"
+          },
+          "canonicalUrls": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Canonicalurls"
+          },
+          "mappings": {
+            "items": {
+              "$ref": "#/components/schemas/IdMappingEvidence"
+            },
+            "type": "array",
+            "title": "Mappings"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ResponseMeta"
+          }
+        },
+        "type": "object",
+        "required": [
+          "found",
+          "externalIds",
+          "meta"
+        ],
+        "title": "VideoResolveResponse",
+        "description": "Response envelope for GET /v1/videos/resolve."
+      },
+      "VideoSearchCandidate": {
+        "properties": {
+          "mediaType": {
+            "$ref": "#/components/schemas/MediaType"
+          },
+          "workType": {
+            "$ref": "#/components/schemas/WorkType"
+          },
+          "tmdbId": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tmdbid"
+          },
+          "imdbId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Imdbid"
+          },
+          "doubanId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doubanid"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "originalTitle": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Originaltitle"
+          },
+          "releaseYear": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Releaseyear"
+          },
+          "runtimeMinutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runtimeminutes"
+          },
+          "episodeCount": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Episodecount"
+          },
+          "overview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overview"
+          },
+          "posterUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Posterurl"
+          },
+          "posterProxyUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Posterproxyurl"
+          },
+          "backdropUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backdropurl"
+          },
+          "backdropProxyUrl": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backdropproxyurl"
+          },
+          "ratings": {
+            "items": {
+              "$ref": "#/components/schemas/MediaRating"
+            },
+            "type": "array",
+            "title": "Ratings"
+          },
+          "popularity": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Popularity"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mediaType",
+          "workType",
+          "title"
+        ],
+        "title": "VideoSearchCandidate",
+        "description": "Single candidate returned by GET /v1/videos/search (never triggers Douban detail scraping)."
+      },
+      "VideoSearchResponse": {
+        "properties": {
+          "query": {
+            "type": "string",
+            "title": "Query"
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "mediaType": {
+            "$ref": "#/components/schemas/SearchMediaType"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/VideoSearchCandidate"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ResponseMeta"
+          }
+        },
+        "type": "object",
+        "required": [
+          "query",
+          "mediaType",
+          "total",
+          "meta"
+        ],
+        "title": "VideoSearchResponse",
+        "description": "Response envelope for GET /v1/videos/search."
+      },
+      "WorkType": {
+        "type": "string",
+        "enum": [
+          "movie",
+          "tv",
+          "documentary",
+          "anime"
+        ],
+        "title": "WorkType",
+        "description": "High-level work classification aligned with consumer poster walls."
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Operations",
+      "description": "Liveness and readiness probes."
+    },
+    {
+      "name": "Videos",
+      "description": "Video search, cross-platform ID resolution, full/season metadata, and batch ratings."
+    },
+    {
+      "name": "Images",
+      "description": "SSRF-safe allowlisted image proxy with ETag and disk cache."
+    },
+    {
+      "name": "Admin",
+      "description": "Protected operational metrics and dataset synchronization endpoints."
+    }
+  ]
+}

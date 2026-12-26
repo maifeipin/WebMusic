@@ -1,0 +1,77 @@
+{
+  "scenario": "查询无结果（1. 无法识别的 DJ MV 搜索返回空集与 6h 负缓存；2. 查无此片 ID 详情返回 404）",
+  "cases": [
+    {
+      "name": "search_unrecognized_dj_mv",
+      "request": {
+        "method": "GET",
+        "path": "/v1/videos/search",
+        "query": {
+          "query": "DJ超重低音车载串烧现场版2024",
+          "mediaType": "any",
+          "limit": 5
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "query": "DJ超重低音车载串烧现场版2024",
+          "year": null,
+          "mediaType": "any",
+          "total": 0,
+          "items": [],
+          "meta": {
+            "fetchedAt": "2026-12-27T05:30:00Z",
+            "cacheHit": false,
+            "stale": false,
+            "degraded": false,
+            "providersUsed": [
+              "tmdb"
+            ],
+            "failedProviders": [],
+            "warnings": [
+              "no_results"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "metadata_not_found",
+      "request": {
+        "method": "GET",
+        "path": "/v1/videos/metadata",
+        "query": {
+          "imdbId": "tt99999999"
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "NOT_FOUND",
+            "message": "No video metadata found for the supplied identifiers.",
+            "details": {
+              "imdbId": "tt99999999"
+            }
+          },
+          "meta": {
+            "fetchedAt": "2026-12-27T05:30:00Z",
+            "cacheHit": false,
+            "stale": false,
+            "degraded": false,
+            "providersUsed": [
+              "tmdb",
+              "imdb_local",
+              "wikidata_local"
+            ],
+            "failedProviders": [],
+            "warnings": [
+              "no_results"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
