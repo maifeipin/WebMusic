@@ -192,9 +192,9 @@ private fun TvVideoPlayerOverlayRoot(
         bumpInteraction()
     }
 
-    // 防御性保护：任何路径打开设置/选集/诊断抽屉时立即取消自动连播倒计时，杜绝操作中后台突然切集
-    LaunchedEffect(activeDrawer) {
-        if (activeDrawer != TvPlayerDrawer.NONE && core.countdownState != null) {
+    // 防御性保护：同时监听抽屉状态与倒计时会话代际，同时覆盖「倒计时中打开抽屉」与「先打开抽屉、随后影片完播」两种时序
+    LaunchedEffect(activeDrawer, core.countdownState?.sessionId) {
+        if (TvPlayerHudMath.shouldCancelCountdownForDrawer(activeDrawer, core.countdownState != null)) {
             core.cancelCountdown()
         }
     }

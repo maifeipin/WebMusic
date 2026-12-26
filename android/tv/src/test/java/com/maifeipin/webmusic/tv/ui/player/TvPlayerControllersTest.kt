@@ -199,5 +199,12 @@ class TvPlayerControllersTest {
         assertEquals("未知", TvPlayerHudMath.formatDecoderOrUnknown("   "))
         assertEquals("未知", TvPlayerHudMath.formatDroppedFramesOrUnknown(isDroppedFramesKnown = false, droppedFrames = 0L))
         assertEquals("0", TvPlayerHudMath.formatDroppedFramesOrUnknown(isDroppedFramesKnown = true, droppedFrames = 0L))
+
+        // 抽屉与倒计时双向时序保护（覆盖「先打开抽屉、随后影片完播」与「倒计时中打开抽屉」）
+        assertTrue(TvPlayerHudMath.shouldCancelCountdownForDrawer(TvPlayerDrawer.SETTINGS, hasActiveCountdown = true))
+        assertTrue(TvPlayerHudMath.shouldCancelCountdownForDrawer(TvPlayerDrawer.EPISODES, hasActiveCountdown = true))
+        assertTrue(TvPlayerHudMath.shouldCancelCountdownForDrawer(TvPlayerDrawer.DIAGNOSTICS, hasActiveCountdown = true))
+        assertFalse(TvPlayerHudMath.shouldCancelCountdownForDrawer(TvPlayerDrawer.NONE, hasActiveCountdown = true))
+        assertFalse(TvPlayerHudMath.shouldCancelCountdownForDrawer(TvPlayerDrawer.SETTINGS, hasActiveCountdown = false))
     }
 }

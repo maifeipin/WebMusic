@@ -44,6 +44,15 @@ object TvPlayerHudMath {
     }
 
     /**
+     * 无论是「倒计时期间打开抽屉」还是「先打开设置/选集/诊断抽屉、随后影片自然完播」，
+     * 只要任意抽屉处于打开状态且存在活跃倒计时，均必须立即取消自动连播倒计时，防止后台突然切集。
+     */
+    fun shouldCancelCountdownForDrawer(
+        activeDrawer: TvPlayerDrawer,
+        hasActiveCountdown: Boolean
+    ): Boolean = activeDrawer != TvPlayerDrawer.NONE && hasActiveCountdown
+
+    /**
      * 计算预计播放结束时间（结合当前倍速）。
      */
     fun formatEstimatedFinishTime(

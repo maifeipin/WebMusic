@@ -1021,7 +1021,8 @@ fun VideoPlayerCoreHost(
             unifiedProgressFlow.value = unifiedProgressFlow.value.copy(positionMs = 0L)
         },
         playNextFromCountdownNow = {
-            val target = completionCoordinator.consumePlayNow() ?: latestNextEpisode
+            // 严格依赖协调器原子消费，移除 ?: latestNextEpisode 回退，杜绝最后一秒并发/连点触发重复切集
+            val target = completionCoordinator.consumePlayNow()
             countdownState = null
             if (target != null) {
                 latestOnSelectEpisode?.invoke(target)

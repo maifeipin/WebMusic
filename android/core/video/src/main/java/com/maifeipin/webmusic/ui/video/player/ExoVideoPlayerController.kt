@@ -38,6 +38,41 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.io.IOException
 
+/**
+ * 绑定在 Media3 [MediaItem.LocalConfiguration.tag] 上的不可变播放会话身份：
+ * 确保 `Player.STATE_ENDED` 回调严格校验真正触发完播的 MediaItem 来源，
+ * 杜绝切集或切核期间旧媒体异步事件误读可变成员变量而误标新剧集完播。
+ */
+data class ExoPlaybackSessionTag(
+    val sessionId: Long,
+    val mediaId: Int,
+    val launchNonce: Int
+)
+
+/**
+ * ExoPlayer 控制器层事件来源校验器（纯 Kotlin 可测）：
+ * 仅当触发 `STATE_ENDED` 的 MediaItem 携带的不可变 [ExoPlaybackSessionTag]
+ * 与当前活跃 `(expectedSessionId, expectedMediaId, expectedLaunchNonce)` 完全一致时才允许放行。
+ */
+internal object ExoSessionIdentityGuard {
+    fun verifyEndedSource(
+        sourceTag: Any?,
+        expectedSessionId: Long,
+        expectedMediaId: Int,
+        expectedLaunchNonce: Int
+    ): ExoPlaybackSessionTag? {
+        val tag = sourceTag as? ExoPlaybackSessionTag ?: return null
+        if (tag.sessionId <= 0L || tag.mediaId <= 0 || tag.launchNonce <= 0) return null
+        if (tag.sessionId != expectedSessionId ||
+            tag.mediaId != expectedMediaId ||
+            tag.launchNonce != expectedLaunchNonce
+        ) {
+            return null
+        }
+        return tag
+    }
+}
+
 data class ExoRuntimeTelemetry(
     val videoDecoderName: String? = null,
     val audioDecoderName: String? = null,
@@ -434,7 +469,21 @@ class ExoVideoPlayerController(
                     )
                 }
             } else if (playbackState == Player.STATE_ENDED) {
-                onPlaybackEnded(activeSessionId, activeSongId, activeLaunchNonce, currentDurationMs())
+                val verified = ExoSessionIdentityGuard.verifyEndedSource(
+                    sourceTag = exoPlayer.currentMediaItem?.localConfiguration?.tag,
+                    expectedSessionId = activeSessionId,
+                    expectedMediaId = activeSongId,
+                    expectedLaunchNonce = activeLaunchNonce
+                )
+                if (verified != null) {
+                    onPlaybackEnded(verified.sessionId, verified.mediaId, verified.launchNonce, currentDurationMs())
+                } else {
+                    Log.d(
+                        VIDEO_PERF_TAG,
+                        "engine=EXO event=ignored-unverified-ended tag=${exoPlayer.currentMediaItem?.localConfiguration?.tag} " +
+                            "expected=($activeSessionId,$activeSongId,$activeLaunchNonce)"
+                    )
+                }
             }
             refreshProgress()
         }
@@ -551,12 +600,18 @@ class ExoVideoPlayerController(
         _progress.value = VideoProgressSnapshot(positionMs = startPosMs, durationMs = 0L, bufferedPositionMs = 0L)
 
         val metadata = buildMediaMetadata(request.song)
+        val sessionTag = ExoPlaybackSessionTag(
+            sessionId = request.sessionId,
+            mediaId = request.song.id,
+            launchNonce = request.launchNonce
+        )
         val localPath = request.localFilePath
         if (!localPath.isNullOrEmpty()) {
             val uri = MediaImportFilter.toPlayableUri(localPath)
             val mediaItem = MediaItem.Builder()
                 .setUri(uri)
-                .setMediaId("video_${request.song.id}")
+                .setMediaId("video_${request.song.id}_${request.sessionId}_${request.launchNonce}")
+                .setTag(sessionTag)
                 .setMediaMetadata(metadata)
                 .build()
             exoPlayer.setMediaItem(mediaItem, startPosMs)
@@ -578,7 +633,8 @@ class ExoVideoPlayerController(
             val cacheKey = "video_${request.storageServerUrl.trimEnd('/')}_${request.song.id}_${request.song.contentVersion ?: request.song.fileHash ?: ""}"
             val mediaItem = MediaItem.Builder()
                 .setUri(Uri.parse(streamUrl))
-                .setMediaId("video_${request.song.id}")
+                .setMediaId("video_${request.song.id}_${request.sessionId}_${request.launchNonce}")
+                .setTag(sessionTag)
                 .setCustomCacheKey(cacheKey)
                 .setMediaMetadata(metadata)
                 .build()
