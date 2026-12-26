@@ -13,6 +13,7 @@ android {
         targetSdk = 34
         versionCode = providers.gradleProperty("appVersionCode").orElse("3").get().toInt()
         versionName = providers.gradleProperty("appVersionName").orElse("1.1.1").get()
+        buildConfigField("boolean", "IS_TV", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -24,17 +25,8 @@ android {
         }
     }
 
-    flavorDimensions += listOf("device", "engine")
+    flavorDimensions += listOf("engine")
     productFlavors {
-        create("mobile") {
-            dimension = "device"
-            buildConfigField("boolean", "IS_TV", "false")
-        }
-        create("tv") {
-            dimension = "device"
-            applicationIdSuffix = ".tv"
-            buildConfigField("boolean", "IS_TV", "true")
-        }
         create("lite") {
             dimension = "engine"
             buildConfigField("String", "PLAYER_FLAVOR", "\"lite\"")
@@ -106,7 +98,6 @@ android {
 
     buildFeatures {
         compose = true
-        // 应用内更新需要读取 BuildConfig.VERSION_CODE / VERSION_NAME 与 DEBUG 标记
         buildConfig = true
     }
 
@@ -119,7 +110,6 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
-            // 保留所有架构动态库并使用未压缩对齐
             useLegacyPackaging = false
         }
     }
@@ -128,31 +118,11 @@ android {
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
     testImplementation("junit:junit:4.13.2")
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
-    implementation(libs.androidx.lifecycle.viewmodel.ktx)
-    implementation(libs.androidx.activity.compose)
-    implementation(libs.androidx.fragment.ktx)
-    implementation(libs.androidx.browser)
-    implementation(platform(libs.androidx.compose.bom))
-    implementation(libs.androidx.ui)
-    implementation(libs.androidx.ui.graphics)
-    implementation(libs.androidx.ui.tooling.preview)
-    implementation(libs.androidx.material3)
-    implementation(libs.androidx.material.icons.extended)
 
-    // 共享核心模块（分层无环，零 flavor 扩散）
-    implementation(project(":core:model"))
-    implementation(project(":core:network"))
-    implementation(project(":core:database"))
-    implementation(project(":core:playback"))
-    implementation(project(":core:video"))
-    implementation(project(":core:media"))
+    // 共享核心与过渡 UI 层（与 :tv 共用全部业务与播放核心）
+    implementation(project(":core:ui"))
     // LibVLC 仅经独立 :core:video-vlc 编入 Full 变体，Lite 变体彻底零依赖、零原生库、零 DEX 引用
     "fullImplementation"(project(":core:video-vlc"))
-
-    // UI 与网络辅助
-    implementation(libs.coil.compose)
 
     debugImplementation(libs.androidx.ui.tooling)
 }

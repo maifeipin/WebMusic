@@ -21,6 +21,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "WebMusic"
 include(":app")
+include(":tv")
 include(":core:model")
 include(":core:network")
 include(":core:database")
@@ -28,3 +29,4 @@ include(":core:playback")
 include(":core:video")
 include(":core:video-vlc")
 include(":core:media")
+include(":core:ui")
