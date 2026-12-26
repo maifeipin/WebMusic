@@ -35,6 +35,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,6 +53,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.maifeipin.webmusic.core.network.ActiveRouteKind
+import com.maifeipin.webmusic.core.network.NetworkRouteMode
 import com.maifeipin.webmusic.core.runtime.AppRuntime
 import com.maifeipin.webmusic.core.update.AppUpdateManager
 import com.maifeipin.webmusic.tv.ui.auth.TvServerConfigDialog
@@ -282,10 +285,16 @@ fun TvSettingsScreen(
             }
         }
 
-        // ==================== 2. NAS 网络与连接状态 ====================
+        // ==================== 2. NAS 网络连接与智能选路（支持自动 / 强制局域网 / Tailscale / 强制公网测试） ====================
         item(key = "network_section") {
-            val isDirect = host.auth.networkLinkMode == NetworkLinkMode.INTRANET_DIRECT
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val resolvedRoute by host.auth.resolvedRouteFlow.collectAsState()
+            val routeColor = when (resolvedRoute.activeKind) {
+                ActiveRouteKind.LAN_DIRECT -> TvColors.AccentGreen
+                ActiveRouteKind.TAILSCALE -> Color(0xFFBA68C8)
+                ActiveRouteKind.PUBLIC_HTTPS -> TvColors.LinkPublicBlue
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -293,54 +302,145 @@ fun TvSettingsScreen(
                     Icon(
                         imageVector = Icons.Default.Wifi,
                         contentDescription = null,
-                        tint = if (isDirect) TvColors.AccentGreen else TvColors.LinkPublicBlue,
+                        tint = routeColor,
                         modifier = Modifier.size(26.dp)
                     )
-                    Text(text = "NAS 网络与账号连接", style = typography.sectionTitle)
+                    Text(text = "网络连接与内网直连", style = typography.sectionTitle)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (resolvedRoute.isProbing) "正在探测..." else resolvedRoute.formatDiagnosticSummary(),
+                        style = typography.badge.copy(color = routeColor)
+                    )
                 }
 
-                TvFocusListRow(
-                    onClick = { showServerDialog = true },
-                    modifier = Modifier.focusProperties { left = leftRailFocusRequester }
+                // 四档模式显式开关（方便随时切换强制公网 HTTPS 做域名公网对照测试）
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    NetworkRouteMode.values().forEachIndexed { idx, modeOption ->
+                        val isSelected = host.auth.routeMode == modeOption
+                        TvFocusButton(
+                            text = modeOption.shortLabel,
+                            selected = isSelected,
+                            onClick = {
+                                host.auth.setNetworkRouteMode(modeOption)
+                                Toast.makeText(
+                                    context,
+                                    "连接模式已切换：${modeOption.label}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusProperties {
+                                    if (idx == 0) left = leftRailFocusRequester
+                                }
+                        )
+                    }
+                }
+
+                // 当前生效链路、延迟与三路地址明细卡
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = TvColors.Surface,
+                    border = BorderStroke(1.dp, routeColor.copy(alpha = 0.45f))
                 ) {
                     Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier.padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isDirect) TvColors.AccentGreen else TvColors.LinkPublicBlue)
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(routeColor)
+                                )
+                                Text(
+                                    text = "当前连接：${resolvedRoute.activeKind.label}",
+                                    style = typography.cardTitle.copy(color = routeColor)
+                                )
+                            }
                             Text(
-                                text = "当前链路：${host.auth.networkLinkMode.detailLabel}",
+                                text = "响应延迟：${resolvedRoute.latencyMs?.let { "${it} ms" } ?: "待检测"}",
                                 style = typography.cardTitle
                             )
                         }
+
                         Text(
-                            text = "当前数据地址：${host.auth.activeServerUrl}",
+                            text = "公网地址：${host.auth.serverUrl}  ·  局域网地址：${host.auth.lanAddress.ifBlank { "未配置" }}  ·  Tailscale：${host.auth.intranetUrl}",
                             style = typography.subtitle,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "当前账号：${host.auth.username ?: "未登录"} · 认证地址：${host.auth.serverUrl}",
+                            text = "当前账号：${host.auth.username ?: "未登录"} · 选路模式：${host.auth.routeMode.label}",
                             style = typography.subtitle.copy(color = TvColors.TextMuted),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+
+                        if (resolvedRoute.probeDetails.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier.padding(top = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                resolvedRoute.probeDetails.forEach { p ->
+                                    Text(
+                                        text = "${if (p.reachable) "✓" else "✗"} ${p.kind.shortLabel} (${p.targetDisplay})：${p.detail}",
+                                        style = typography.badge.copy(
+                                            color = if (p.reachable) TvColors.AccentGreen else TvColors.TextMuted
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
                     }
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Icon(
-                        imageVector = Icons.Default.Dns,
-                        contentDescription = null,
-                        tint = TvColors.AccentGreen,
-                        modifier = Modifier.size(26.dp)
+                }
+
+                // [ 测试连接 / 重新检测 ] + [ 编辑地址 ]
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    TvFocusButton(
+                        text = if (resolvedRoute.isProbing) "正在检测..." else "测试连接 / 重新检测",
+                        isPrimary = true,
+                        enabled = !resolvedRoute.isProbing,
+                        onClick = {
+                            host.auth.reprobeNetwork { r ->
+                                Toast.makeText(
+                                    context,
+                                    "检测完成：${r.formatDiagnosticSummary()}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        },
+                        modifier = Modifier.focusProperties { left = leftRailFocusRequester }
+                    )
+                    TvFocusButton(
+                        text = "编辑公网 / 局域网 / Tailscale 地址",
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Dns,
+                                contentDescription = null,
+                                tint = TvColors.TextPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        },
+                        onClick = { showServerDialog = true }
                     )
                 }
             }

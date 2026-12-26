@@ -67,6 +67,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.maifeipin.webmusic.core.runtime.AppRuntime
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.network.SmartNetworkRouter
 import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
@@ -1517,8 +1518,22 @@ fun VideoPlayerDialog(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
+                    val resolvedNetRoute by SmartNetworkRouter.currentRoute.collectAsState()
+                    val bufferedAheadLabel = if (activeCap.hasBufferedPosition) {
+                        val aheadMs = (exoPlayer.bufferedPosition - exoPlayer.currentPosition).coerceAtLeast(0L)
+                        "前向缓冲 %.1fs".format(aheadMs / 1000.0)
+                    } else {
+                        "仅加载态"
+                    }
                     Text(
-                        text = "音频解码：$aDecText • 缓冲轨 ${if (activeCap.hasBufferedPosition) "真实位置" else "仅加载态"}",
+                        text = "网络链路：${if (!localFilePath.isNullOrEmpty()) "本机离线文件" else resolvedNetRoute.formatDiagnosticSummary()}",
+                        color = Color(0xFF81C784),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "音频解码：$aDecText • 缓冲：$bufferedAheadLabel",
                         color = Color.LightGray,
                         fontSize = 11.sp,
                         maxLines = 2,

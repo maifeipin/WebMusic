@@ -5,14 +5,18 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Intent
 import android.os.Build
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import com.maifeipin.webmusic.core.network.SmartNetworkRouter
 import com.maifeipin.webmusic.core.network.TailscaleVpnGuard
+import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.runtime.AppBuildInfo
 import com.maifeipin.webmusic.core.runtime.AppNavigationProvider
 import com.maifeipin.webmusic.core.runtime.AppRuntime
 import com.maifeipin.webmusic.ui.MainActivity
 import com.maifeipin.webmusic.ui.video.player.VideoEngineBootstrap
 
-class WebMusicApplication : Application() {
+class WebMusicApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
@@ -35,7 +39,15 @@ class WebMusicApplication : Application() {
         )
         VideoEngineBootstrap.register()
         TailscaleVpnGuard.init(this)
+        SmartNetworkRouter.init(this)
         createNotificationChannel()
+    }
+
+    override fun newImageLoader(): ImageLoader {
+        return ImageLoader.Builder(this)
+            .okHttpClient { WebMusicNetwork.createCoverClient() }
+            .crossfade(true)
+            .build()
     }
 
     private fun createNotificationChannel() {

@@ -329,11 +329,23 @@ object WebMusicNetwork {
         }
         return OkHttpClient.Builder()
             .proxy(java.net.Proxy.NO_PROXY)
+            .dns(SmartNetworkRouter.createDns())
             .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
             .addInterceptor(StaticAuthInterceptor(token))
             .addInterceptor(logging)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /** 供 Coil 专辑与视频封面加载器共享的 OkHttpClient（复用智能局域网 DNS 与 Tailscale VPN 绑定）。 */
+    fun createCoverClient(): OkHttpClient {
+        return OkHttpClient.Builder()
+            .proxy(java.net.Proxy.NO_PROXY)
+            .dns(SmartNetworkRouter.createDns())
+            .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
             .build()
     }
 
@@ -346,6 +358,7 @@ object WebMusicNetwork {
         }
         return OkHttpClient.Builder()
             .proxy(java.net.Proxy.NO_PROXY)
+            .dns(SmartNetworkRouter.createDns())
             .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
             .addInterceptor(AuthInterceptor(tokenManager))
             .addInterceptor(logging)
@@ -377,6 +390,8 @@ object WebMusicNetwork {
             redactHeader("Cookie")
         }
         val client = OkHttpClient.Builder()
+            .proxy(java.net.Proxy.NO_PROXY)
+            .dns(SmartNetworkRouter.createDns())
             .addInterceptor(logging)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)

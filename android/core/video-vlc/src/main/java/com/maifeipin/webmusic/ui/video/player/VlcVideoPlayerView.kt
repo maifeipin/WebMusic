@@ -46,7 +46,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.maifeipin.webmusic.core.network.LocalTlsStreamProxy
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.network.SmartNetworkRouter
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoProgressStore
 import com.maifeipin.webmusic.core.player.VideoWatchRepository
@@ -120,7 +122,14 @@ internal fun VlcVideoPlayerView(
         val resolved = resolveScopedStreamUrl(serverUrl, song.id, token)
         ticketCostMs = SystemClock.elapsedRealtime() - t0
         resolved.onSuccess { url ->
-            remoteTicketUrl = url
+            val route = SmartNetworkRouter.currentRoute.value
+            val effectiveUrl = LocalTlsStreamProxy.wrapIfNeeded(url)
+            Log.i(
+                VIDEO_PERF_TAG,
+                "engine=LIBVLC event=stream-url-resolved song=${song.id} route=${route.activeKind} " +
+                    "lanIp=${route.lanDnsOverrideIp} relay=${effectiveUrl != url} ticketMs=$ticketCostMs"
+            )
+            remoteTicketUrl = effectiveUrl
         }.onFailure { err ->
             Log.e(VIDEO_PLAYER_TAG, "Failed to obtain stream ticket for LibVLC song=${song.id}", err)
             isBufferingLocal = false

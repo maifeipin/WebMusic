@@ -54,6 +54,7 @@ import com.maifeipin.webmusic.core.auth.QrCodeBitmapGenerator
 import com.maifeipin.webmusic.core.network.DeviceAuthPollRequest
 import com.maifeipin.webmusic.core.network.DeviceAuthStartRequest
 import com.maifeipin.webmusic.core.network.DeviceAuthStartResponse
+import com.maifeipin.webmusic.core.network.NetworkRouteMode
 import com.maifeipin.webmusic.core.network.TokenManager
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.update.AppUpdateManager
@@ -439,7 +440,7 @@ fun TvQrLoginScreen(
 }
 
 /**
- * TV 遥控器友好型服务器与内网直连配置弹窗（供扫码登录页与设置页复用）。
+ * TV 遥控器友好型服务器与智能内网直连配置弹窗（供扫码登录页与设置页复用）。
  */
 @Composable
 fun TvServerConfigDialog(
@@ -449,13 +450,14 @@ fun TvServerConfigDialog(
 ) {
     val typography = TvTheme.typography
     var serverInput by remember { mutableStateOf(authState.serverUrl) }
-    var useIntranet by remember { mutableStateOf(authState.useIntranet) }
-    var intranetInput by remember { mutableStateOf(authState.intranetUrl) }
+    var lanInput by remember { mutableStateOf(authState.lanAddress) }
+    var tailscaleInput by remember { mutableStateOf(authState.intranetUrl) }
+    var selectedMode by remember { mutableStateOf(authState.routeMode) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
-    val toggleFocus = remember { FocusRequester() }
+    val primaryFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
-        runCatching { toggleFocus.requestFocus() }
+        runCatching { primaryFocus.requestFocus() }
     }
 
     Dialog(
@@ -464,7 +466,7 @@ fun TvServerConfigDialog(
     ) {
         Surface(
             modifier = Modifier
-                .widthIn(min = 560.dp, max = 760.dp)
+                .widthIn(min = 600.dp, max = 820.dp)
                 .padding(24.dp),
             shape = RoundedCornerShape(20.dp),
             color = TvColors.SurfaceElevated,
@@ -473,9 +475,25 @@ fun TvServerConfigDialog(
         ) {
             Column(
                 modifier = Modifier.padding(28.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Text(text = "服务器与内网直连配置", style = typography.sectionTitle)
+                Text(text = "服务器与智能内网直连配置", style = typography.sectionTitle)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    NetworkRouteMode.values().forEachIndexed { idx, m ->
+                        TvFocusButton(
+                            text = m.shortLabel,
+                            selected = selectedMode == m,
+                            onClick = { selectedMode = m },
+                            modifier = Modifier
+                                .weight(1f)
+                                .then(if (idx == 0) Modifier.focusRequester(primaryFocus) else Modifier)
+                        )
+                    }
+                }
 
                 OutlinedTextField(
                     value = serverInput,
@@ -495,48 +513,41 @@ fun TvServerConfigDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                TvFocusListRow(
-                    onClick = { useIntranet = !useIntranet },
-                    selected = useIntranet,
-                    modifier = Modifier.focusRequester(toggleFocus)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "开启内网直连模式（Tailscale / 局域网）", style = typography.cardTitle)
-                        Text(
-                            text = "登录走公网 HTTPS，曲库、视频流与无损音频直连内网 NAS，显著降低延迟",
-                            style = typography.subtitle
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Switch(
-                        checked = useIntranet,
-                        onCheckedChange = null,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.Black,
-                            checkedTrackColor = TvColors.AccentGreen
-                        )
-                    )
-                }
+                OutlinedTextField(
+                    value = lanInput,
+                    onValueChange = {
+                        lanInput = it
+                        errorText = null
+                    },
+                    label = { Text("局域网直连 IP 或内网 HTTPS 域名（如 10.67.89.105）", style = typography.subtitle) },
+                    textStyle = typography.cardTitle,
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = TvColors.FocusBorder,
+                        unfocusedBorderColor = TvColors.SubtleBorder,
+                        focusedTextColor = TvColors.TextPrimary,
+                        unfocusedTextColor = TvColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
 
-                if (useIntranet) {
-                    OutlinedTextField(
-                        value = intranetInput,
-                        onValueChange = {
-                            intranetInput = it
-                            errorText = null
-                        },
-                        label = { Text("内网直连地址", style = typography.subtitle) },
-                        textStyle = typography.cardTitle,
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = TvColors.FocusBorder,
-                            unfocusedBorderColor = TvColors.SubtleBorder,
-                            focusedTextColor = TvColors.TextPrimary,
-                            unfocusedTextColor = TvColors.TextPrimary
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
+                OutlinedTextField(
+                    value = tailscaleInput,
+                    onValueChange = {
+                        tailscaleInput = it
+                        errorText = null
+                    },
+                    label = { Text("Tailscale VPN 地址（如 http://100.115.42.126:5080）", style = typography.subtitle) },
+                    textStyle = typography.cardTitle,
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = TvColors.FocusBorder,
+                        unfocusedBorderColor = TvColors.SubtleBorder,
+                        focusedTextColor = TvColors.TextPrimary,
+                        unfocusedTextColor = TvColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
 
                 if (errorText != null) {
                     Text(
@@ -553,19 +564,22 @@ fun TvServerConfigDialog(
                         text = "恢复默认",
                         onClick = {
                             serverInput = TokenManager.DEFAULT_PUBLIC_URL
-                            intranetInput = TokenManager.DEFAULT_INTRANET_URL
+                            lanInput = TokenManager.DEFAULT_LAN_ADDRESS
+                            tailscaleInput = TokenManager.DEFAULT_INTRANET_URL
+                            selectedMode = NetworkRouteMode.AUTO
                             errorText = null
                         }
                     )
                     TvFocusButton(text = "取消", onClick = onDismiss)
                     TvFocusButton(
-                        text = "保存配置",
+                        text = "保存并检测",
                         isPrimary = true,
                         onClick = {
-                            val err = authState.updateConnectionConfig(
+                            val err = authState.updateSmartNetworkConfig(
                                 newServerUrl = serverInput,
-                                newUseIntranet = useIntranet,
-                                newIntranetUrl = intranetInput
+                                newLanAddress = lanInput,
+                                newTailscaleUrl = tailscaleInput,
+                                newMode = selectedMode
                             )
                             if (err != null) {
                                 errorText = err

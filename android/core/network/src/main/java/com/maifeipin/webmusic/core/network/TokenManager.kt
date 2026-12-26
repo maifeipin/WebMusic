@@ -6,6 +6,8 @@ import android.content.SharedPreferences
 class TokenManager(context: Context) {
     companion object {
         const val DEFAULT_PUBLIC_URL = "https://music.maifeipin.com"
+        // 家庭局域网直连默认 IP（与公网同域名 CA TLS 443 分流，零明文凭据风险）
+        const val DEFAULT_LAN_ADDRESS = "10.67.89.105"
         // WireGuard-encrypted Tailscale CGNAT address for media backend (never default to plain LAN HTTP)
         const val DEFAULT_INTRANET_URL = "http://100.115.42.126:5080"
 
@@ -59,10 +61,49 @@ class TokenManager(context: Context) {
             prefs.edit().putString("server_url", normalized).apply()
         }
 
-    /** 是否启用 Tailscale 内网直连（仅允许 HTTPS 或 Tailscale 100.64.0.0/10 WireGuard 通道） */
+    /**
+     * 智能网络选路模式（AUTO / FORCE_LAN / FORCE_TAILSCALE / FORCE_PUBLIC）。
+     * 默认 AUTO：按 局域网直连 → Tailscale → 公网 HTTPS 自动探测，兼容存量配置。
+     */
+    var routeMode: NetworkRouteMode
+        get() {
+            val stored = prefs.getString("network_route_mode", null)
+            return if (stored != null) {
+                NetworkRouteMode.fromKey(stored)
+            } else {
+                NetworkRouteMode.AUTO
+            }
+        }
+        set(value) {
+            prefs.edit()
+                .putString("network_route_mode", value.storageKey)
+                .putBoolean("use_intranet", value == NetworkRouteMode.FORCE_TAILSCALE || value == NetworkRouteMode.FORCE_LAN)
+                .apply()
+        }
+
+    /** 局域网直连目标地址（支持私有 IPv4 走同域名 TLS 443 分流，或独立局域网 HTTPS 域名；拒绝普通明文 HTTP） */
+    var lanAddress: String
+        get() = prefs.getString("lan_address", DEFAULT_LAN_ADDRESS)?.trim() ?: DEFAULT_LAN_ADDRESS
+        set(value) {
+            val trimmed = value.trim().trimEnd('/')
+            if (trimmed.isEmpty() || SmartNetworkSelector.parseLanTarget(trimmed, serverUrl) != null) {
+                prefs.edit().putString("lan_address", trimmed).apply()
+            }
+        }
+
+    /** 兼容旧开关语义：反映当前是否偏好非公网直连（含自动模式已命中局域网/Tailscale 或手动强制模式） */
     var useIntranet: Boolean
-        get() = prefs.getBoolean("use_intranet", false)
-        set(value) = prefs.edit().putBoolean("use_intranet", value).apply()
+        get() {
+            val mode = routeMode
+            return when (mode) {
+                NetworkRouteMode.FORCE_PUBLIC -> false
+                NetworkRouteMode.FORCE_LAN, NetworkRouteMode.FORCE_TAILSCALE -> true
+                NetworkRouteMode.AUTO -> SmartNetworkRouter.currentRoute.value.activeKind != ActiveRouteKind.PUBLIC_HTTPS
+            }
+        }
+        set(value) {
+            routeMode = if (value) NetworkRouteMode.FORCE_TAILSCALE else NetworkRouteMode.AUTO
+        }
 
     /** Tailscale 内网直连地址（拒绝普通局域网明文 HTTP 承载管理员令牌） */
     var intranetUrl: String
@@ -79,24 +120,11 @@ class TokenManager(context: Context) {
 
     /**
      * 当前实际发起网络请求的基地址：
-     * - 若关闭内网模式，使用公网 HTTPS serverUrl；
-     * - 若内网地址为 HTTPS（如 Tailscale MagicDNS，形如 `https://<host>.ts.net`），直接使用；
-     * - 若内网地址为 HTTP CGNAT，必须实时验证 Android 活跃 VPN 接口拥有 100.64.0.0/10 地址及覆盖路由；
-     *   无法验证（例如处于运营商 CGNAT 且未开启 Tailscale VPN）时自动回退至公网 HTTPS。
+     * 委托 SmartNetworkRouter 统一路由（局域网 HTTPS 分流 / 独立内网 HTTPS / Tailscale VPN / 公网 HTTPS）。
+     * 注意：本地离线库、观看进度、缓存键的 serverHash 始终使用 canonical [serverUrl]，确保内外网切换零数据分裂。
      */
     val activeServerUrl: String
-        get() {
-            if (!useIntranet) return serverUrl
-            val candidate = intranetUrl
-            if (!PkceHelper.isTrustedIntranetUrl(candidate)) return serverUrl
-            if (candidate.startsWith("https://", ignoreCase = true)) return candidate
-            val host = TailscaleVpnGuard.extractHost(candidate) ?: return serverUrl
-            return if (TailscaleVpnGuard.isHostRoutedOverTailscaleVpn(host, appContext)) {
-                candidate
-            } else {
-                serverUrl
-            }
-        }
+        get() = SmartNetworkRouter.resolveActiveBaseUrl(this)
 
     fun isIntranetVpnCurrentlyVerified(): Boolean {
         val candidate = intranetUrl

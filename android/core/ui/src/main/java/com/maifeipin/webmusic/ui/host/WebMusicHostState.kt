@@ -18,12 +18,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.media3.common.MediaItem
 import com.maifeipin.webmusic.core.lyrics.LyricLine
+import com.maifeipin.webmusic.core.network.ActiveRouteKind
 import com.maifeipin.webmusic.core.network.FavoriteItem
 import com.maifeipin.webmusic.core.network.HistoryItem
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.network.NetworkRouteMode
 import com.maifeipin.webmusic.core.network.PkceHelper
 import com.maifeipin.webmusic.core.network.PlaylistSummaryDto
+import com.maifeipin.webmusic.core.network.ResolvedNetworkRoute
 import com.maifeipin.webmusic.core.network.SessionAuthEvents
+import com.maifeipin.webmusic.core.network.SmartNetworkRouter
+import com.maifeipin.webmusic.core.network.SmartNetworkSelector
 import com.maifeipin.webmusic.core.network.TokenManager
 import com.maifeipin.webmusic.core.network.UserMediaItem
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
@@ -48,6 +53,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -89,6 +95,12 @@ class HostAuthState(
     var serverUrl by mutableStateOf(tokenManager.serverUrl)
         private set
 
+    var routeMode by mutableStateOf(tokenManager.routeMode)
+        private set
+
+    var lanAddress by mutableStateOf(tokenManager.lanAddress)
+        private set
+
     var useIntranet by mutableStateOf(tokenManager.useIntranet)
         private set
 
@@ -101,20 +113,38 @@ class HostAuthState(
     var sessionRevision by mutableIntStateOf(0)
         private set
 
+    val resolvedRouteFlow: StateFlow<ResolvedNetworkRoute>
+        get() = SmartNetworkRouter.currentRoute
+
     val networkLinkMode: NetworkLinkMode
-        get() = if (useIntranet && intranetUrl.isNotBlank()) {
-            NetworkLinkMode.INTRANET_DIRECT
-        } else {
-            NetworkLinkMode.PUBLIC_HTTPS
+        get() = when (SmartNetworkRouter.currentRoute.value.activeKind) {
+            ActiveRouteKind.LAN_DIRECT, ActiveRouteKind.TAILSCALE -> NetworkLinkMode.INTRANET_DIRECT
+            ActiveRouteKind.PUBLIC_HTTPS -> NetworkLinkMode.PUBLIC_HTTPS
         }
 
     fun syncFromTokenManager() {
         isAuthenticated = tokenManager.token != null
         username = tokenManager.username
         serverUrl = tokenManager.serverUrl
+        routeMode = tokenManager.routeMode
+        lanAddress = tokenManager.lanAddress
         useIntranet = tokenManager.useIntranet
         intranetUrl = tokenManager.intranetUrl
         activeServerUrl = tokenManager.activeServerUrl
+    }
+
+    fun setNetworkRouteMode(mode: NetworkRouteMode) {
+        tokenManager.routeMode = mode
+        SmartNetworkRouter.onConfigChanged(context)
+        syncFromTokenManager()
+    }
+
+    fun reprobeNetwork(onDone: ((ResolvedNetworkRoute) -> Unit)? = null) {
+        scope.launch {
+            val res = SmartNetworkRouter.probeNow(context)
+            syncFromTokenManager()
+            onDone?.invoke(res)
+        }
     }
 
     fun applyTvQrLogin(token: String, user: String, expiresAtEpochSec: Long) {
@@ -127,13 +157,14 @@ class HostAuthState(
     }
 
     /**
-     * 更新服务器与内网直连配置（含与移动端一致的 HTTPS / 可信内网校验）。
+     * 更新智能选路配置（公网 HTTPS + 局域网 HTTPS/IP + Tailscale + 选路模式），保留严格凭据安全边界。
      * 返回 null 表示保存成功，否则返回中文错误提示。
      */
-    fun updateConnectionConfig(
+    fun updateSmartNetworkConfig(
         newServerUrl: String,
-        newUseIntranet: Boolean,
-        newIntranetUrl: String
+        newLanAddress: String,
+        newTailscaleUrl: String,
+        newMode: NetworkRouteMode
     ): String? {
         var finalServer = newServerUrl.trim()
         if (finalServer.isEmpty()) {
@@ -141,21 +172,43 @@ class HostAuthState(
         } else if (!finalServer.startsWith("http://") && !finalServer.startsWith("https://")) {
             finalServer = "https://$finalServer"
         }
-        val finalIntranet = TokenManager.normalizeIntranetUrl(newIntranetUrl)
+        val trimmedLan = newLanAddress.trim().trimEnd('/')
+        val finalTailscale = TokenManager.normalizeIntranetUrl(newTailscaleUrl)
+
         if (!PkceHelper.isAllowedPublicHttpsOrigin(finalServer)) {
-            return "服务器地址必须使用 HTTPS（如 https://music.maifeipin.com）"
+            return "公网服务器地址必须使用 HTTPS（如 https://music.maifeipin.com）"
         }
-        if (newUseIntranet && !PkceHelper.isTrustedIntranetUrl(finalIntranet)) {
-            return "内网直连仅允许 HTTPS 或 Tailscale (100.64.0.0/10) 地址，禁止普通局域网明文 HTTP"
+        if (trimmedLan.isNotEmpty() && SmartNetworkSelector.parseLanTarget(trimmedLan, finalServer) == null) {
+            return "局域网直连请填内网私有 IP（如 10.67.89.105，走同证书 HTTPS）或内网 HTTPS 域名，禁止明文 HTTP"
         }
+        if (newTailscaleUrl.trim().isNotEmpty() && !PkceHelper.isTrustedIntranetUrl(finalTailscale)) {
+            return "Tailscale 地址仅允许 HTTPS（https://*.ts.net）或 100.64.0.0/10 CGNAT 地址"
+        }
+
         tokenManager.serverUrl = finalServer
-        if (PkceHelper.isTrustedIntranetUrl(finalIntranet)) {
-            tokenManager.intranetUrl = finalIntranet
+        tokenManager.lanAddress = trimmedLan
+        if (PkceHelper.isTrustedIntranetUrl(finalTailscale)) {
+            tokenManager.intranetUrl = finalTailscale
         }
-        tokenManager.useIntranet = newUseIntranet
+        tokenManager.routeMode = newMode
+        SmartNetworkRouter.onConfigChanged(context)
         syncFromTokenManager()
         sessionRevision++
         return null
+    }
+
+    fun updateConnectionConfig(
+        newServerUrl: String,
+        newUseIntranet: Boolean,
+        newIntranetUrl: String
+    ): String? {
+        val nextMode = if (newUseIntranet) NetworkRouteMode.AUTO else NetworkRouteMode.FORCE_PUBLIC
+        return updateSmartNetworkConfig(
+            newServerUrl = newServerUrl,
+            newLanAddress = lanAddress,
+            newTailscaleUrl = newIntranetUrl,
+            newMode = nextMode
+        )
     }
 
     fun handleUnauthorized() {

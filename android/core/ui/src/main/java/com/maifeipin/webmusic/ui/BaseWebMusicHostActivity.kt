@@ -2890,8 +2890,11 @@ fun LoginSettingDialog(
     val settings = remember { AppSettings.getInstance(context) }
 
     var serverUrl by remember { mutableStateOf(tokenManager.serverUrl) }
+    var routeMode by remember { mutableStateOf(tokenManager.routeMode) }
+    var lanAddress by remember { mutableStateOf(tokenManager.lanAddress) }
     var useIntranet by remember { mutableStateOf(tokenManager.useIntranet) }
     var intranetUrl by remember { mutableStateOf(tokenManager.intranetUrl) }
+    val resolvedRoute by SmartNetworkRouter.currentRoute.collectAsState()
     var username by remember { mutableStateOf(tokenManager.username ?: "") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -3166,24 +3169,28 @@ fun LoginSettingDialog(
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Row(verticalAlignment = Alignment.CenterVertically) {
+                                        val linkDotColor = when (resolvedRoute.activeKind) {
+                                            ActiveRouteKind.LAN_DIRECT -> GreenPrimary
+                                            ActiveRouteKind.TAILSCALE -> Color(0xFFBA68C8)
+                                            ActiveRouteKind.PUBLIC_HTTPS -> Color(0xFF64B5F6)
+                                        }
                                         Box(
                                             modifier = Modifier
                                                 .size(6.dp)
                                                 .clip(CircleShape)
-                                                .background(if (useIntranet) GreenPrimary else Color(0xFF4CAF50))
+                                                .background(linkDotColor)
                                         )
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        if (useIntranet) {
-                                            Text(
-                                                text = "内网",
-                                                color = GreenPrimary,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                        }
                                         Text(
-                                            text = (if (useIntranet) intranetUrl else tokenManager.serverUrl)
+                                            text = resolvedRoute.activeKind.shortLabel +
+                                                (resolvedRoute.latencyMs?.let { " ${it}ms" } ?: ""),
+                                            color = linkDotColor,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = resolvedRoute.activeBaseUrl
                                                 .removePrefix("https://")
                                                 .removePrefix("http://"),
                                             color = Color.Gray,
@@ -3237,14 +3244,14 @@ fun LoginSettingDialog(
                         }
                     }
 
-                    // 2.15 内网直连加速设置卡片（绕过公网反代与 Nginx，保留登录态与离线库）
+                    // 2.15 智能网络选路与内网直连设置卡片（局域网 HTTPS 分流 → Tailscale → 公网 HTTPS，保留显式切换便于公网对照测试）
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                         color = DarkBackground,
                         border = BorderStroke(
                             1.dp,
-                            if (useIntranet) GreenPrimary.copy(alpha = 0.5f) else Color(0xFF2E2E2E)
+                            if (resolvedRoute.activeKind != ActiveRouteKind.PUBLIC_HTTPS) GreenPrimary.copy(alpha = 0.5f) else Color(0xFF2E2E2E)
                         )
                     ) {
                         Column(
@@ -3263,63 +3270,147 @@ fun LoginSettingDialog(
                                         Icon(
                                             imageVector = Icons.Default.Speed,
                                             contentDescription = null,
-                                            tint = if (useIntranet) GreenPrimary else Color(0xFF888888),
+                                            tint = GreenPrimary,
                                             modifier = Modifier.size(18.dp)
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = "内网直连模式",
+                                            text = "网络连接与内网直连",
                                             color = Color.White,
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 14.sp
                                         )
                                     }
                                     Spacer(modifier = Modifier.height(2.dp))
+                                    val activeColor = when (resolvedRoute.activeKind) {
+                                        ActiveRouteKind.LAN_DIRECT -> GreenPrimary
+                                        ActiveRouteKind.TAILSCALE -> Color(0xFFBA68C8)
+                                        ActiveRouteKind.PUBLIC_HTTPS -> Color(0xFF64B5F6)
+                                    }
                                     Text(
-                                        text = "优先推荐 Tailscale HTTPS (https://*.ts.net)；HTTP 仅在活跃 VPN 单播路由校验通过时生效，断开自动回退公网 HTTPS",
-                                        color = Color.Gray,
-                                        fontSize = 11.sp
+                                        text = "当前：${resolvedRoute.formatDiagnosticSummary()}${if (resolvedRoute.isProbing) " · 检测中..." else ""}",
+                                        color = activeColor,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
                                     )
                                 }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Switch(
-                                    checked = useIntranet,
-                                    onCheckedChange = { checked ->
-                                        val normalized = TokenManager.normalizeIntranetUrl(intranetUrl)
-                                        if (checked && !PkceHelper.isTrustedIntranetUrl(normalized)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val r = SmartNetworkRouter.probeNow(context)
                                             Toast.makeText(
                                                 context,
-                                                "内网直连仅允许 HTTPS 或 Tailscale (100.64.0.0/10) 地址",
-                                                Toast.LENGTH_LONG
-                                            ).show()
-                                        } else {
-                                            intranetUrl = normalized
-                                            if (PkceHelper.isTrustedIntranetUrl(normalized)) {
-                                                tokenManager.intranetUrl = normalized
-                                            }
-                                            useIntranet = checked
-                                            tokenManager.useIntranet = checked
-                                            Toast.makeText(
-                                                context,
-                                                if (checked) "已切换 Tailscale 直连: $normalized（当前播放列表需重新点播生效）" else "已切回公网 HTTPS 地址（当前播放列表需重新点播生效）",
+                                                "检测完成：${r.formatDiagnosticSummary()}",
                                                 Toast.LENGTH_SHORT
                                             ).show()
                                         }
                                     },
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = Color.Black,
-                                        checkedTrackColor = GreenPrimary
-                                    )
-                                )
+                                    enabled = !resolvedRoute.isProbing,
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = GreenPrimary),
+                                    border = BorderStroke(1.dp, GreenPrimary.copy(alpha = 0.5f)),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(if (resolvedRoute.isProbing) "检测中" else "测试连接", fontSize = 11.sp)
+                                }
                             }
+
+                            // 四档选路模式切换（支持随时切回强制公网 HTTPS 方便域名公网测试）
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(NetworkRouteMode.values().toList()) { modeOption ->
+                                    val selected = routeMode == modeOption
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = {
+                                            routeMode = modeOption
+                                            tokenManager.routeMode = modeOption
+                                            useIntranet = tokenManager.useIntranet
+                                            SmartNetworkRouter.onConfigChanged(context)
+                                            Toast.makeText(
+                                                context,
+                                                "连接模式已切换：${modeOption.label}",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        label = {
+                                            Text(
+                                                text = modeOption.shortLabel,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+
+                            // 局域网直连地址（私有 IP 走同域名 TLS 443 分流，或独立内网 HTTPS 域名；禁止明文 HTTP）
+                            OutlinedTextField(
+                                value = lanAddress,
+                                onValueChange = { lanAddress = it },
+                                label = { Text("局域网直连 IP / HTTPS 地址") },
+                                placeholder = {
+                                    Text(
+                                        TokenManager.DEFAULT_LAN_ADDRESS,
+                                        color = Color(0xFF666666),
+                                        fontSize = 13.sp
+                                    )
+                                },
+                                trailingIcon = {
+                                    if (lanAddress.trim().trimEnd('/') != TokenManager.DEFAULT_LAN_ADDRESS) {
+                                        TextButton(
+                                            onClick = {
+                                                lanAddress = TokenManager.DEFAULT_LAN_ADDRESS
+                                                tokenManager.lanAddress = TokenManager.DEFAULT_LAN_ADDRESS
+                                                SmartNetworkRouter.onConfigChanged(context)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("恢复默认", color = GreenPrimary, fontSize = 11.sp)
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = GreenPrimary,
+                                    unfocusedBorderColor = Color(0xFF2E2E2E),
+                                    focusedContainerColor = Color(0xFF1E1E1E),
+                                    unfocusedContainerColor = Color(0xFF161616),
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
+                                    cursorColor = GreenPrimary,
+                                    focusedLabelColor = GreenPrimary,
+                                    unfocusedLabelColor = Color(0xFF888888)
+                                ),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Done
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onDone = {
+                                        val cleaned = lanAddress.trim().trimEnd('/')
+                                        if (cleaned.isNotEmpty() && SmartNetworkSelector.parseLanTarget(cleaned, tokenManager.serverUrl) == null) {
+                                            Toast.makeText(
+                                                context,
+                                                "局域网直连仅允许私有 IP（如 10.67.89.105，走同证书 HTTPS）或内网 HTTPS 域名，禁止明文 HTTP",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            lanAddress = tokenManager.lanAddress
+                                        } else {
+                                            lanAddress = cleaned
+                                            tokenManager.lanAddress = cleaned
+                                            SmartNetworkRouter.onConfigChanged(context)
+                                            Toast.makeText(context, "局域网直连地址已保存，正在探测...", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            )
 
                             OutlinedTextField(
                                 value = intranetUrl,
-                                onValueChange = {
-                                    // 仅更新输入框；按键盘「完成」或拨动开关时才持久化，避免逐字切换生效地址
-                                    intranetUrl = it
-                                },
-                                label = { Text("内网 / Tailscale 地址") },
+                                onValueChange = { intranetUrl = it },
+                                label = { Text("Tailscale 直连地址") },
                                 placeholder = {
                                     Text(
                                         TokenManager.DEFAULT_INTRANET_URL,
@@ -3333,6 +3424,7 @@ fun LoginSettingDialog(
                                             onClick = {
                                                 intranetUrl = TokenManager.DEFAULT_INTRANET_URL
                                                 tokenManager.intranetUrl = TokenManager.DEFAULT_INTRANET_URL
+                                                SmartNetworkRouter.onConfigChanged(context)
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                         ) {
@@ -3363,19 +3455,34 @@ fun LoginSettingDialog(
                                         if (!PkceHelper.isTrustedIntranetUrl(normalized)) {
                                             Toast.makeText(
                                                 context,
-                                                "仅允许 HTTPS 或 Tailscale (100.64.0.0/10) 地址，未保存不安全的明文内网地址",
+                                                "Tailscale 仅允许 HTTPS 或 100.64.0.0/10 地址，未保存不安全的明文地址",
                                                 Toast.LENGTH_LONG
                                             ).show()
                                             intranetUrl = tokenManager.intranetUrl
                                         } else {
                                             intranetUrl = normalized
                                             tokenManager.intranetUrl = normalized
-                                            Toast.makeText(context, "Tailscale 直连地址已保存: $normalized", Toast.LENGTH_SHORT).show()
+                                            SmartNetworkRouter.onConfigChanged(context)
+                                            Toast.makeText(context, "Tailscale 地址已保存，正在探测...", Toast.LENGTH_SHORT).show()
                                         }
                                     }
                                 ),
                                 modifier = Modifier.fillMaxWidth()
                             )
+
+                            if (resolvedRoute.probeDetails.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    resolvedRoute.probeDetails.forEach { p ->
+                                        Text(
+                                            text = "${if (p.reachable) "●" else "○"} ${p.kind.shortLabel} (${p.targetDisplay}): ${p.detail}",
+                                            color = if (p.reachable) GreenPrimary.copy(alpha = 0.85f) else Color.Gray,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 

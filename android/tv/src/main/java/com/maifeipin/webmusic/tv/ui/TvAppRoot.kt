@@ -26,6 +26,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +43,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.maifeipin.webmusic.core.network.ActiveRouteKind
+import com.maifeipin.webmusic.core.network.ResolvedNetworkRoute
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.tv.ui.auth.TvQrLoginScreen
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusButton
@@ -255,9 +258,10 @@ private fun TvAuthenticatedShell(
                 }
                 .focusGroup()
         ) {
+            val resolvedRoute by host.auth.resolvedRouteFlow.collectAsState()
             TvTopHeaderBar(
                 title = selectedDestination.label,
-                networkLinkMode = host.auth.networkLinkMode,
+                resolvedRoute = resolvedRoute,
                 username = host.auth.username,
                 clockText = clockText
             )
@@ -302,12 +306,20 @@ private fun TvAuthenticatedShell(
 @Composable
 private fun TvTopHeaderBar(
     title: String,
-    networkLinkMode: NetworkLinkMode,
+    resolvedRoute: ResolvedNetworkRoute,
     username: String?,
     clockText: String
 ) {
     val typography = TvTheme.typography
-    val isDirect = networkLinkMode == NetworkLinkMode.INTRANET_DIRECT
+    val linkColor = when (resolvedRoute.activeKind) {
+        ActiveRouteKind.LAN_DIRECT -> TvColors.AccentGreen
+        ActiveRouteKind.TAILSCALE -> androidx.compose.ui.graphics.Color(0xFFBA68C8)
+        ActiveRouteKind.PUBLIC_HTTPS -> TvColors.LinkPublicBlue
+    }
+    val linkText = buildString {
+        append(resolvedRoute.activeKind.shortLabel)
+        resolvedRoute.latencyMs?.let { append(" ${it}ms") }
+    }
 
     Row(
         modifier = Modifier
@@ -322,7 +334,7 @@ private fun TvTopHeaderBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 简洁 NAS 连接形态徽章（不喧宾夺主）
+            // 简洁 NAS 连接形态与响应延迟徽章
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = TvColors.Surface,
@@ -337,13 +349,11 @@ private fun TvTopHeaderBar(
                         modifier = Modifier
                             .size(9.dp)
                             .clip(CircleShape)
-                            .background(if (isDirect) TvColors.AccentGreen else TvColors.LinkPublicBlue)
+                            .background(linkColor)
                     )
                     Text(
-                        text = networkLinkMode.shortLabel,
-                        style = typography.badge.copy(
-                            color = if (isDirect) TvColors.AccentGreen else TvColors.LinkPublicBlue
-                        )
+                        text = linkText,
+                        style = typography.badge.copy(color = linkColor)
                     )
                     if (!username.isNullOrBlank()) {
                         Text(
