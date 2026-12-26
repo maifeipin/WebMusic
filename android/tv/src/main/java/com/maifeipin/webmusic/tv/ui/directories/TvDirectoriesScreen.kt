@@ -50,9 +50,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.maifeipin.webmusic.core.directory.DirectoryBrowserStateStore
+import com.maifeipin.webmusic.core.directory.DiscoverStateStore
 import com.maifeipin.webmusic.core.network.ActiveRouteKind
+import com.maifeipin.webmusic.core.network.DiscoverFileItemDto
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.ResolvedNetworkRoute
+import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoSortMode
 import com.maifeipin.webmusic.tv.ui.components.TvActionChip
@@ -74,6 +77,7 @@ import com.maifeipin.webmusic.ui.directory.DirectorySortField
 import com.maifeipin.webmusic.ui.directory.DirectoryTreeNode
 import com.maifeipin.webmusic.ui.directory.VisibleTreeRow
 import com.maifeipin.webmusic.ui.directory.resolveBrowserVideoPlayback
+import com.maifeipin.webmusic.ui.discover.DiscoverLocation
 import com.maifeipin.webmusic.ui.host.WebMusicHostState
 import kotlinx.coroutines.launch
 
@@ -108,6 +112,7 @@ fun TvDirectoriesScreen(
     val scope = rememberCoroutineScope()
 
     val dirVm = host.library.directoryBrowserViewModel
+    val discoverVm = host.library.discoverViewModel
     val videoVm = host.library.videoViewModel
     val session = remember(dirVm) {
         dirVm.sessionFor(
@@ -117,8 +122,13 @@ fun TvDirectoriesScreen(
             autoSelectDefaultSource = true
         )
     }
+    val discoverSession = remember(discoverVm) {
+        discoverVm.sessionFor(DiscoverStateStore.SCOPE_TV_DISCOVER)
+    }
     val uiState = session.uiState
+    val discoverUiState = discoverSession.uiState
 
+    var browseMode by remember { mutableStateOf(TvDirectoryBrowseMode.LIBRARY) }
     var activeZone by remember { mutableStateOf(TvDirectoryFocusZone.TREE) }
     var activeOverlay by remember { mutableStateOf(TvDirectoryOverlay.NONE) }
     var zoneBeforeOverlay by remember { mutableStateOf(TvDirectoryFocusZone.TREE) }
@@ -126,16 +136,20 @@ fun TvDirectoriesScreen(
 
     var menuTreeNode by remember { mutableStateOf<DirectoryTreeNode?>(null) }
     var menuMedia by remember { mutableStateOf<MediaFileDto?>(null) }
+    var menuDiscoverItem by remember { mutableStateOf<DiscoverFileItemDto?>(null) }
     var pendingClearWatched by remember { mutableStateOf<List<MediaFileDto>?>(null) }
 
     val topNavBtnRequester = remember { FocusRequester() }
     val toolbarFirstRequester = remember { FocusRequester() }
+    val discoverToolbarFirstRequester = remember { FocusRequester() }
     val treeRegistry = rememberTvItemFocusRegistry()
     var treeFocusTrigger by remember { mutableLongStateOf(0L) }
     var pendingJumpNodeKey by remember { mutableStateOf<String?>(null) }
     var localContentRestoreToken by remember { mutableLongStateOf(0L) }
+    var localDiscoverRestoreToken by remember { mutableLongStateOf(0L) }
 
     val combinedContentRestoreToken = focusRestoreToken + localContentRestoreToken
+    val combinedDiscoverRestoreToken = focusRestoreToken + localDiscoverRestoreToken
     val isVideoPlayerActive = host.video.activeSong != null
 
     fun openOverlay(overlay: TvDirectoryOverlay) {
@@ -150,12 +164,41 @@ fun TvDirectoriesScreen(
         activeOverlay = TvDirectoryOverlay.NONE
         menuTreeNode = null
         menuMedia = null
+        menuDiscoverItem = null
         activeZone = prev
+        if (browseMode == TvDirectoryBrowseMode.DISCOVER) {
+            when (prev) {
+                TvDirectoryFocusZone.TOP_BAR -> runCatching { topNavBtnRequester.requestFocus() }
+                TvDirectoryFocusZone.CONTENT_TOOLBAR -> runCatching { discoverToolbarFirstRequester.requestFocus() }
+                else -> localDiscoverRestoreToken++
+            }
+            return
+        }
         when (prev) {
             TvDirectoryFocusZone.TREE -> treeFocusTrigger++
             TvDirectoryFocusZone.CONTENT_BODY -> localContentRestoreToken++
             TvDirectoryFocusZone.CONTENT_TOOLBAR -> runCatching { toolbarFirstRequester.requestFocus() }
             TvDirectoryFocusZone.TOP_BAR -> runCatching { topNavBtnRequester.requestFocus() }
+        }
+    }
+
+    fun switchBrowseMode(target: TvDirectoryBrowseMode) {
+        if (browseMode == target) return
+        browseMode = target
+        activeOverlay = TvDirectoryOverlay.NONE
+        if (target == TvDirectoryBrowseMode.DISCOVER) {
+            discoverVm.refreshPinned()
+            discoverSession.ensureInitialized()
+            activeZone = TvDirectoryFocusZone.CONTENT_BODY
+            localDiscoverRestoreToken++
+        } else {
+            if (uiState.treeCollapsed) {
+                activeZone = TvDirectoryFocusZone.CONTENT_BODY
+                localContentRestoreToken++
+            } else {
+                activeZone = TvDirectoryFocusZone.TREE
+                treeFocusTrigger++
+            }
         }
     }
 
@@ -191,6 +234,7 @@ fun TvDirectoriesScreen(
     LaunchedEffect(pendingLocateRequest, host.auth.isAuthenticated) {
         val req = pendingLocateRequest ?: return@LaunchedEffect
         if (!host.auth.isAuthenticated) return@LaunchedEffect
+        browseMode = TvDirectoryBrowseMode.LIBRARY
         session.cancelPendingPreview()
         suppressTreePreviewUntilMs = SystemClock.uptimeMillis() + 900L
         session.revealAndSelectDirectory(req)
@@ -220,8 +264,29 @@ fun TvDirectoriesScreen(
         }
     }
 
-    // 统一系统返回键（严格由 TvDirectoryFocusRules 状态机驱动）
+    // 统一系统返回键（严格由 TvDirectoryFocusRules 状态机驱动，目录/发现独立分层回退）
     BackHandler(enabled = !isVideoPlayerActive) {
+        if (browseMode == TvDirectoryBrowseMode.DISCOVER) {
+            when (
+                TvDirectoryFocusRules.onDiscoverBackPressed(
+                    activeOverlay = activeOverlay,
+                    canNavigateBackInDiscover = discoverSession.canNavigateBack
+                )
+            ) {
+                TvDirectoryKeyAction.DismissOverlay -> dismissOverlay()
+                TvDirectoryKeyAction.NavigateUpOneLevel -> {
+                    if (!discoverSession.navigateUpOrBack()) {
+                        openOverlay(TvDirectoryOverlay.NAV_RAIL)
+                    } else {
+                        activeZone = TvDirectoryFocusZone.CONTENT_BODY
+                        localDiscoverRestoreToken++
+                    }
+                }
+                TvDirectoryKeyAction.OpenNavRailOverlay -> openOverlay(TvDirectoryOverlay.NAV_RAIL)
+                else -> Unit
+            }
+            return@BackHandler
+        }
         val action = TvDirectoryFocusRules.onBackPressed(
             activeZone = activeZone,
             activeOverlay = activeOverlay,
@@ -315,8 +380,77 @@ fun TvDirectoriesScreen(
         }
     }
 
+    fun playDiscoveredVideo(item: DiscoverFileItemDto) {
+        activeZone = TvDirectoryFocusZone.CONTENT_BODY
+        scope.launch {
+            val res = discoverSession.prepareVideoPlaybackPlan(item)
+            res.onSuccess { plan ->
+                host.video.openDiscoveredVideoPlan(
+                    plan = plan,
+                    onResolveDeferred = { target -> discoverSession.resolveDeferredEpisode(target) },
+                    onPlaybackExited = { mediaId, playedSeconds ->
+                        discoverSession.notifyPlaybackExited(mediaId, playedSeconds)
+                    }
+                )
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    err.message ?: "无法播放该实时文件，请重试",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    fun playDiscoveredAudio(item: DiscoverFileItemDto) {
+        activeZone = TvDirectoryFocusZone.CONTENT_BODY
+        scope.launch {
+            val res = discoverSession.prepareAudioPlaybackSeed(item)
+            res.onSuccess { (songs, idx) ->
+                host.audio.onPlaySongFromList(songs, idx)
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    err.message ?: "无法播放该音频文件，请重试",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    fun locateDiscoveredItemInLibrary(item: DiscoverFileItemDto) {
+        val mediaId = item.mediaId ?: return
+        val normPath = DirectoryRef.normalizeDirPath(item.path)
+        val parentDir = normPath.substringBeforeLast('/', "")
+        val ref = DirectoryRef(
+            sourceId = item.sourceId,
+            path = parentDir,
+            displayName = if (parentDir.isEmpty()) discoverUiState.location.sourceName ?: "根目录" else DirectoryRef.leafNameOf(parentDir),
+            parentPath = parentDir.substringBeforeLast('/', "").ifEmpty { null }
+        )
+        browseMode = TvDirectoryBrowseMode.LIBRARY
+        session.cancelPendingPreview()
+        suppressTreePreviewUntilMs = SystemClock.uptimeMillis() + 900L
+        session.revealAndSelectDirectory(
+            DirectoryLocateRequest(
+                targetRef = ref,
+                highlightMediaId = mediaId,
+                mediaFilter = DirectoryMediaFilter.ALL
+            )
+        )
+        enterContentBody()
+    }
+
     val resolvedRoute by host.auth.resolvedRouteFlow.collectAsState()
     val isCurrentPinned = uiState.selectedRef?.let { dirVm.isPinned(it) } == true
+    val isCurrentDiscoverPinned = discoverVm.isPinned(discoverUiState.location)
+
+    val effectiveVideosForOptions = remember(uiState.videoFullPlaylist, uiState.contentItems) {
+        uiState.videoFullPlaylist.ifEmpty { uiState.contentItems.filter { it.isVideo() } }
+    }
+    val watchedVideosForOptions = remember(effectiveVideosForOptions, videoVm.watchRecordsById) {
+        effectiveVideosForOptions.filter { videoVm.watchRecordsById[it.id]?.status == PersistedWatchStatus.COMPLETED }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -328,173 +462,244 @@ fun TvDirectoriesScreen(
                 ),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // ==================== 顶部沉浸条：[☰ 导航] + 路径面包屑 + 状态/时钟 ====================
+            // ==================== 顶部沉浸条：[☰ 导航] + [目录 | 发现] + 面包屑 + 状态/时钟 ====================
             TvDirectoryTopBar(
+                browseMode = browseMode,
                 currentRef = uiState.selectedRef,
+                discoverLocation = discoverUiState.location,
                 resolvedRoute = resolvedRoute,
-                username = host.auth.username,
                 clockText = clockText,
                 navBtnFocusRequester = topNavBtnRequester,
                 onZoneEntered = { activeZone = TvDirectoryFocusZone.TOP_BAR },
                 onOpenNavOverlay = { openOverlay(TvDirectoryOverlay.NAV_RAIL) },
-                onClickBreadcrumb = { seg ->
+                onSwitchMode = { target -> switchBrowseMode(target) },
+                onClickLibraryBreadcrumb = { seg ->
                     session.selectDirectory(seg, pushToHistory = true, alsoExpandInTree = true)
                     enterContentBody()
                 },
-                onClickAllRoot = {
+                onClickLibraryAllRoot = {
                     focusTreeOn(uiState.roots.firstOrNull()?.nodeKey)
+                },
+                onClickDiscoverBreadcrumb = { loc ->
+                    discoverSession.openLocation(loc, pushHistory = true)
+                    activeZone = TvDirectoryFocusZone.CONTENT_BODY
+                    localDiscoverRestoreToken++
+                },
+                onClickDiscoverAllRoot = {
+                    discoverSession.openLocation(DiscoverLocation(), pushHistory = true)
+                    activeZone = TvDirectoryFocusZone.CONTENT_BODY
+                    localDiscoverRestoreToken++
                 }
             )
 
-            // ==================== 主双栏（或全宽收起态） ====================
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                if (!uiState.treeCollapsed) {
-                    TvDirectoryTreePane(
-                        uiState = uiState,
-                        treeRegistry = treeRegistry,
-                        topBarFocusRequester = topNavBtnRequester,
-                        treeFocusTrigger = treeFocusTrigger,
-                        pendingJumpNodeKey = pendingJumpNodeKey,
-                        onConsumedJumpNode = { pendingJumpNodeKey = null },
-                        onSelectFilter = { filter -> session.setMediaFilter(filter) },
-                        onRetryRoots = { session.refreshAll() },
-                        onRowFocused = { row ->
-                            focusedTreeRow = row
-                            // 280ms 防抖预览：绝不提前加载播放队列、绝不抢焦点、绝不覆写正式历史；
-                            // 同时在右侧子目录钻取/加载保护期内屏蔽 Compose 焦点逃逸引发的误预览
-                            if (TvDirectoryFocusRules.shouldScheduleTreePreview(
-                                    isContentLoading = uiState.isContentLoading,
-                                    activeOverlay = activeOverlay,
-                                    nowMs = SystemClock.uptimeMillis(),
-                                    suppressPreviewUntilMs = suppressTreePreviewUntilMs
-                                )
-                            ) {
-                                session.scheduleFocusPreview(row.node, delayMs = 280L)
-                            }
-                        },
-                        onRowConfirm = { row ->
-                            session.selectDirectory(row.node.ref, pushToHistory = true, alsoExpandInTree = true)
-                            enterContentBody()
-                        },
-                        onRowRightKey = { row ->
-                            when (val act = TvDirectoryFocusRules.onTreeRightKey(row)) {
-                                is TvDirectoryKeyAction.ExpandTreeNode -> session.expandNode(act.nodeKey)
-                                is TvDirectoryKeyAction.ConfirmAndEnterContent -> {
-                                    session.selectDirectory(row.node.ref, pushToHistory = true)
-                                    enterContentBody()
-                                }
-                                else -> Unit
-                            }
-                        },
-                        onRowLeftKey = { row ->
-                            when (val act = TvDirectoryFocusRules.onTreeLeftKey(row)) {
-                                is TvDirectoryKeyAction.CollapseTreeNode -> session.collapseNode(act.nodeKey)
-                                is TvDirectoryKeyAction.JumpToTreeNode -> focusTreeOn(act.nodeKey)
-                                TvDirectoryKeyAction.OpenNavRailOverlay -> openOverlay(TvDirectoryOverlay.NAV_RAIL)
-                                else -> Unit
-                            }
-                        },
-                        onRowMenuOrLongPress = { row ->
-                            menuTreeNode = row.node
-                            openOverlay(TvDirectoryOverlay.CONTEXT_MENU)
-                        },
-                        onRetryNode = { row -> session.expandNode(row.node.nodeKey, forceRefresh = true) },
-                        onZoneEntered = { activeZone = TvDirectoryFocusZone.TREE }
-                    )
-                }
-
-                TvDirectoryContentPane(
-                    uiState = uiState,
-                    activeServerUrl = host.auth.activeServerUrl,
-                    watchRecordsById = videoVm.watchRecordsById,
-                    favoriteSongIds = host.library.favoriteSongIds,
-                    currentAudioId = host.audio.currentMediaItem?.mediaId?.toIntOrNull(),
-                    isAudioPlaying = host.audio.isPlaying,
-                    isCurrentDirPinned = isCurrentPinned,
-                    pinnedCount = dirVm.pinnedDirectories.size,
+            // ==================== 主内容区：目录双栏 vs 发现实时列表 ====================
+            if (browseMode == TvDirectoryBrowseMode.DISCOVER) {
+                TvDiscoverPane(
+                    uiState = discoverUiState,
+                    pinnedDirectories = discoverVm.pinnedDirectories,
+                    isCurrentPinned = isCurrentDiscoverPinned,
                     focusMemory = focusMemory,
                     activeZone = activeZone,
                     activeOverlay = activeOverlay,
                     isVideoPlayerActive = isVideoPlayerActive,
-                    contentFocusRestoreToken = combinedContentRestoreToken,
-                    toolbarFirstFocusRequester = toolbarFirstRequester,
+                    restoreToken = combinedDiscoverRestoreToken,
+                    toolbarFirstRequester = discoverToolbarFirstRequester,
                     topBarFocusRequester = topNavBtnRequester,
                     onZoneChanged = { z -> activeZone = z },
-                    onContentLeftBoundary = {
-                        when (TvDirectoryFocusRules.onContentBodyLeftBoundary(uiState.treeCollapsed)) {
-                            TvDirectoryKeyAction.FocusTreeCurrentNode -> focusTreeOn(uiState.selectedNodeKey)
-                            TvDirectoryKeyAction.OpenNavRailOverlay -> openOverlay(TvDirectoryOverlay.NAV_RAIL)
-                            else -> Unit
+                    onLeftBoundary = { openOverlay(TvDirectoryOverlay.NAV_RAIL) },
+                    onRefresh = { discoverSession.refresh() },
+                    onCycleSort = { discoverSession.cycleSortMode() },
+                    onSyncDirectory = {
+                        discoverSession.syncCurrentDirectory { result ->
+                            result.onSuccess { resp ->
+                                Toast.makeText(
+                                    context,
+                                    "已登记 ${resp.registeredCount} 个新文件（已有 ${resp.alreadyIndexedCount} 个）",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }.onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    "同步失败：${err.message ?: "请稍后重试"}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }
                     },
-                    onToggleTreeCollapsed = {
-                        val nextCollapsed = !uiState.treeCollapsed
-                        session.setTreeCollapsed(nextCollapsed)
-                        activeZone = TvDirectoryFocusRules.zoneAfterTreeCollapseToggle(activeZone, nextCollapsed)
-                        if (nextCollapsed) {
-                            localContentRestoreToken++
-                        }
-                    },
-                    onPlayDirectoryVideos = { target, fromBegin -> playAllVideosInCurrentBrowser(target, fromBegin) },
-                    onPlayDirectoryAudio = { startSong -> playAudioInCurrentBrowser(startSong) },
-                    onToggleViewMode = {
-                        val next = if (uiState.viewMode == DirectoryContentViewMode.GRID) {
-                            DirectoryContentViewMode.LIST
-                        } else {
-                            DirectoryContentViewMode.GRID
-                        }
-                        session.setViewMode(next)
-                    },
-                    onToggleRecursive = { session.toggleRecursive(!uiState.recursive) },
-                    onToggleSortDirection = { session.toggleSortDirection() },
-                    onCycleSortField = {
-                        val next = if (uiState.sortField == DirectorySortField.EPISODE_NATURAL) {
-                            DirectorySortField.TITLE
-                        } else {
-                            DirectorySortField.EPISODE_NATURAL
-                        }
-                        session.setSort(next, uiState.sortDescending)
-                    },
-                    onOpenInDirSearch = { openOverlay(TvDirectoryOverlay.SEARCH_DIALOG) },
-                    onClearInDirSearch = { session.setSearchActive(false) },
                     onTogglePinCurrent = {
-                        val ref = uiState.selectedRef ?: return@TvDirectoryContentPane
-                        val pinned = dirVm.togglePin(ref, uiState.mediaFilter)
-                        videoVm.refreshLocalStores(resolveNextUp = false)
-                        Toast.makeText(
-                            context,
-                            if (pinned) "已收藏常用目录「${ref.displayName}」" else "已取消收藏「${ref.displayName}」",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        val loc = discoverUiState.location
+                        if (!loc.isRootOverview) {
+                            val pinned = discoverVm.togglePin(loc)
+                            Toast.makeText(
+                                context,
+                                if (pinned) "已收藏常用发现目录「${loc.displayName}」" else "已取消收藏「${loc.displayName}」",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     },
-                    onOpenPinnedSheet = { openOverlay(TvDirectoryOverlay.PINNED_SHEET) },
-                    onRefreshCurrent = { session.reloadCurrentDirectory(forceRefresh = true) },
-                    onRequestClearWatchRecords = { list -> pendingClearWatched = list },
-                    onDismissFallbackNotice = { session.clearFallbackNotice() },
-                    onOpenSubfolder = { folder ->
-                        session.openChildFolder(folder)
-                        enterContentBody()
+                    onOpenPinnedDialog = { openOverlay(TvDirectoryOverlay.DISCOVER_PINNED_SHEET) },
+                    onOpenPinnedShortcut = { pinned ->
+                        discoverSession.openLocation(
+                            DiscoverLocation(
+                                sourceId = pinned.sourceId,
+                                sourceName = pinned.sourceName,
+                                path = pinned.normalizedPath
+                            ),
+                            pushHistory = true
+                        )
+                        activeZone = TvDirectoryFocusZone.CONTENT_BODY
+                        localDiscoverRestoreToken++
                     },
-                    onSubfolderMenu = { folder ->
-                        menuTreeNode = folder
+                    onDismissNotice = { discoverSession.clearStatusNotice() },
+                    onClickItem = { item ->
+                        when {
+                            item.isDirectory() -> {
+                                discoverSession.openItemDirectory(item)
+                                activeZone = TvDirectoryFocusZone.CONTENT_BODY
+                                localDiscoverRestoreToken++
+                            }
+                            item.isZeroSize -> {
+                                Toast.makeText(context, "文件大小为 0（可能仍在下载中），暂无法播放", Toast.LENGTH_SHORT).show()
+                            }
+                            item.isVideoFile() -> playDiscoveredVideo(item)
+                            item.isAudioFile() -> playDiscoveredAudio(item)
+                            else -> {
+                                Toast.makeText(context, "暂不支持直接播放此类文件：${item.name}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
+                    onPlayFirstVideo = { first -> playDiscoveredVideo(first) },
+                    onPlayFirstAudio = { first -> playDiscoveredAudio(first) },
+                    onItemMenu = { item ->
+                        menuDiscoverItem = item
                         openOverlay(TvDirectoryOverlay.CONTEXT_MENU)
                     },
-                    onClickVideo = { video -> playVideoInCurrentBrowser(video, fromBeginning = false) },
-                    onClickAudio = { song -> playAudioInCurrentBrowser(song) },
-                    onMediaMenu = { media ->
-                        menuMedia = media
-                        openOverlay(TvDirectoryOverlay.CONTEXT_MENU)
-                    },
-                    onLoadPreviousPage = { session.loadPreviousPage() },
-                    onLoadNextPage = { session.loadNextPage() },
-                    onFocusedMediaChanged = { id -> session.updateFocusMemory(focusedMediaId = id) },
+                    onFocusedItemKeyChanged = { k -> discoverSession.updateFocusKey(k) },
                     modifier = Modifier.weight(1f)
                 )
+            } else {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    if (!uiState.treeCollapsed) {
+                        TvDirectoryTreePane(
+                            uiState = uiState,
+                            treeRegistry = treeRegistry,
+                            topBarFocusRequester = topNavBtnRequester,
+                            treeFocusTrigger = treeFocusTrigger,
+                            pendingJumpNodeKey = pendingJumpNodeKey,
+                            onConsumedJumpNode = { pendingJumpNodeKey = null },
+                            onSelectFilter = { filter -> session.setMediaFilter(filter) },
+                            onRetryRoots = { session.refreshAll() },
+                            onRowFocused = { row ->
+                                focusedTreeRow = row
+                                // 280ms 防抖预览：绝不提前加载播放队列、绝不抢焦点、绝不覆写正式历史；
+                                // 同时在右侧子目录钻取/加载保护期内屏蔽 Compose 焦点逃逸引发的误预览
+                                if (TvDirectoryFocusRules.shouldScheduleTreePreview(
+                                        isContentLoading = uiState.isContentLoading,
+                                        activeOverlay = activeOverlay,
+                                        nowMs = SystemClock.uptimeMillis(),
+                                        suppressPreviewUntilMs = suppressTreePreviewUntilMs
+                                    )
+                                ) {
+                                    session.scheduleFocusPreview(row.node, delayMs = 280L)
+                                }
+                            },
+                            onRowConfirm = { row ->
+                                session.selectDirectory(row.node.ref, pushToHistory = true, alsoExpandInTree = true)
+                                enterContentBody()
+                            },
+                            onRowRightKey = { row ->
+                                when (val act = TvDirectoryFocusRules.onTreeRightKey(row)) {
+                                    is TvDirectoryKeyAction.ExpandTreeNode -> session.expandNode(act.nodeKey)
+                                    is TvDirectoryKeyAction.ConfirmAndEnterContent -> {
+                                        session.selectDirectory(row.node.ref, pushToHistory = true)
+                                        enterContentBody()
+                                    }
+                                    else -> Unit
+                                }
+                            },
+                            onRowLeftKey = { row ->
+                                when (val act = TvDirectoryFocusRules.onTreeLeftKey(row)) {
+                                    is TvDirectoryKeyAction.CollapseTreeNode -> session.collapseNode(act.nodeKey)
+                                    is TvDirectoryKeyAction.JumpToTreeNode -> focusTreeOn(act.nodeKey)
+                                    TvDirectoryKeyAction.OpenNavRailOverlay -> openOverlay(TvDirectoryOverlay.NAV_RAIL)
+                                    else -> Unit
+                                }
+                            },
+                            onRowMenuOrLongPress = { row ->
+                                menuTreeNode = row.node
+                                openOverlay(TvDirectoryOverlay.CONTEXT_MENU)
+                            },
+                            onRetryNode = { row -> session.expandNode(row.node.nodeKey, forceRefresh = true) },
+                            onZoneEntered = { activeZone = TvDirectoryFocusZone.TREE }
+                        )
+                    }
+
+                    TvDirectoryContentPane(
+                        uiState = uiState,
+                        activeServerUrl = host.auth.activeServerUrl,
+                        watchRecordsById = videoVm.watchRecordsById,
+                        favoriteSongIds = host.library.favoriteSongIds,
+                        currentAudioId = host.audio.currentMediaItem?.mediaId?.toIntOrNull(),
+                        isAudioPlaying = host.audio.isPlaying,
+                        isCurrentDirPinned = isCurrentPinned,
+                        pinnedCount = dirVm.pinnedDirectories.size,
+                        focusMemory = focusMemory,
+                        activeZone = activeZone,
+                        activeOverlay = activeOverlay,
+                        isVideoPlayerActive = isVideoPlayerActive,
+                        contentFocusRestoreToken = combinedContentRestoreToken,
+                        toolbarFirstFocusRequester = toolbarFirstRequester,
+                        topBarFocusRequester = topNavBtnRequester,
+                        onZoneChanged = { z -> activeZone = z },
+                        onContentLeftBoundary = {
+                            when (TvDirectoryFocusRules.onContentBodyLeftBoundary(uiState.treeCollapsed)) {
+                                TvDirectoryKeyAction.FocusTreeCurrentNode -> focusTreeOn(uiState.selectedNodeKey)
+                                TvDirectoryKeyAction.OpenNavRailOverlay -> openOverlay(TvDirectoryOverlay.NAV_RAIL)
+                                else -> Unit
+                            }
+                        },
+                        onToggleTreeCollapsed = {
+                            val nextCollapsed = !uiState.treeCollapsed
+                            session.setTreeCollapsed(nextCollapsed)
+                            activeZone = TvDirectoryFocusRules.zoneAfterTreeCollapseToggle(activeZone, nextCollapsed)
+                            if (nextCollapsed) {
+                                localContentRestoreToken++
+                            }
+                        },
+                        onPlayDirectoryVideos = { target, fromBegin -> playAllVideosInCurrentBrowser(target, fromBegin) },
+                        onPlayDirectoryAudio = { startSong -> playAudioInCurrentBrowser(startSong) },
+                        onToggleRecursive = { session.toggleRecursive(!uiState.recursive) },
+                        onOpenInDirSearch = { openOverlay(TvDirectoryOverlay.SEARCH_DIALOG) },
+                        onClearInDirSearch = { session.setSearchActive(false) },
+                        onOpenOptionsSheet = { openOverlay(TvDirectoryOverlay.OPTIONS_SHEET) },
+                        onOpenPinnedSheet = { openOverlay(TvDirectoryOverlay.PINNED_SHEET) },
+                        onRefreshCurrent = { session.reloadCurrentDirectory(forceRefresh = true) },
+                        onDismissFallbackNotice = { session.clearFallbackNotice() },
+                        onOpenSubfolder = { folder ->
+                            session.openChildFolder(folder)
+                            enterContentBody()
+                        },
+                        onSubfolderMenu = { folder ->
+                            menuTreeNode = folder
+                            openOverlay(TvDirectoryOverlay.CONTEXT_MENU)
+                        },
+                        onClickVideo = { video -> playVideoInCurrentBrowser(video, fromBeginning = false) },
+                        onClickAudio = { song -> playAudioInCurrentBrowser(song) },
+                        onMediaMenu = { media ->
+                            menuMedia = media
+                            openOverlay(TvDirectoryOverlay.CONTEXT_MENU)
+                        },
+                        onLoadPreviousPage = { session.loadPreviousPage() },
+                        onLoadNextPage = { session.loadNextPage() },
+                        onFocusedMediaChanged = { id -> session.updateFocusMemory(focusedMediaId = id) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
 
@@ -553,6 +758,152 @@ fun TvDirectoriesScreen(
             },
             onDismiss = { dismissOverlay() }
         )
+    }
+
+    // ==================== 浏览选项弹窗（工具栏 [更多 ⋮] 或菜单键呼出） ====================
+    if (activeOverlay == TvDirectoryOverlay.OPTIONS_SHEET) {
+        TvDirectoryOptionsDialog(
+            directoryName = uiState.selectedRef?.displayName ?: "当前目录",
+            viewMode = uiState.viewMode,
+            recursive = uiState.recursive,
+            sortField = uiState.sortField,
+            sortDescending = uiState.sortDescending,
+            hasSelectedDir = uiState.selectedRef != null,
+            isCurrentDirPinned = isCurrentPinned,
+            pinnedCount = dirVm.pinnedDirectories.size,
+            watchedCount = watchedVideosForOptions.size,
+            onToggleViewMode = {
+                val next = if (uiState.viewMode == DirectoryContentViewMode.GRID) {
+                    DirectoryContentViewMode.LIST
+                } else {
+                    DirectoryContentViewMode.GRID
+                }
+                session.setViewMode(next)
+            },
+            onToggleRecursive = { session.toggleRecursive(!uiState.recursive) },
+            onCycleSortField = {
+                val next = if (uiState.sortField == DirectorySortField.EPISODE_NATURAL) {
+                    DirectorySortField.TITLE
+                } else {
+                    DirectorySortField.EPISODE_NATURAL
+                }
+                session.setSort(next, uiState.sortDescending)
+            },
+            onToggleSortDirection = { session.toggleSortDirection() },
+            onTogglePinCurrent = {
+                val ref = uiState.selectedRef ?: return@TvDirectoryOptionsDialog
+                val pinned = dirVm.togglePin(ref, uiState.mediaFilter)
+                videoVm.refreshLocalStores(resolveNextUp = false)
+                Toast.makeText(
+                    context,
+                    if (pinned) "已收藏常用目录「${ref.displayName}」" else "已取消收藏「${ref.displayName}」",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onOpenPinnedSheet = { openOverlay(TvDirectoryOverlay.PINNED_SHEET) },
+            onRefreshCurrent = { session.reloadCurrentDirectory(forceRefresh = true) },
+            onRequestClearWatched = { pendingClearWatched = watchedVideosForOptions },
+            onDismiss = { dismissOverlay() }
+        )
+    }
+
+    // ==================== 常用发现目录弹窗 ====================
+    if (activeOverlay == TvDirectoryOverlay.DISCOVER_PINNED_SHEET) {
+        TvPinnedDiscoverDialog(
+            pinnedDirectories = discoverVm.pinnedDirectories,
+            onSelectPinned = { pinned ->
+                activeOverlay = TvDirectoryOverlay.NONE
+                discoverSession.openLocation(
+                    DiscoverLocation(
+                        sourceId = pinned.sourceId,
+                        sourceName = pinned.sourceName,
+                        path = pinned.normalizedPath
+                    ),
+                    pushHistory = true
+                )
+                activeZone = TvDirectoryFocusZone.CONTENT_BODY
+                localDiscoverRestoreToken++
+            },
+            onUnpin = { pinned ->
+                discoverVm.togglePin(
+                    DiscoverLocation(
+                        sourceId = pinned.sourceId,
+                        sourceName = pinned.sourceName,
+                        path = pinned.normalizedPath
+                    )
+                )
+                Toast.makeText(context, "已取消收藏「${pinned.displayName}」", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { dismissOverlay() }
+        )
+    }
+
+    // ==================== 发现条目上下文菜单 ====================
+    if (activeOverlay == TvDirectoryOverlay.CONTEXT_MENU && menuDiscoverItem != null) {
+        val item = menuDiscoverItem!!
+        val actions = buildList {
+            if (item.isDirectory()) {
+                add(
+                    TvMenuActionItem("进入目录") {
+                        discoverSession.openItemDirectory(item)
+                        activeZone = TvDirectoryFocusZone.CONTENT_BODY
+                        localDiscoverRestoreToken++
+                    }
+                )
+                val targetLoc = DiscoverLocation(
+                    sourceId = item.sourceId,
+                    sourceName = if (discoverUiState.location.isRootOverview) item.name else discoverUiState.location.sourceName,
+                    path = if (discoverUiState.location.isRootOverview) "" else item.path
+                )
+                val isItemPinned = discoverVm.isPinned(targetLoc)
+                add(
+                    TvMenuActionItem(if (isItemPinned) "取消收藏发现目录" else "收藏为常用发现目录") {
+                        val pinned = discoverVm.togglePin(targetLoc)
+                        Toast.makeText(
+                            context,
+                            if (pinned) "已收藏「${targetLoc.displayName}」" else "已取消收藏",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+            } else {
+                if (item.isVideoFile() && !item.isZeroSize) {
+                    add(
+                        TvMenuActionItem(if (item.isIndexed()) "立即播放" else "立即播放（快速登记）") {
+                            playDiscoveredVideo(item)
+                        }
+                    )
+                } else if (item.isAudioFile() && !item.isZeroSize) {
+                    add(
+                        TvMenuActionItem(if (item.isIndexed()) "立即播放音频" else "立即播放（快速登记）") {
+                            playDiscoveredAudio(item)
+                        }
+                    )
+                }
+                if (item.isIndexed()) {
+                    add(
+                        TvMenuActionItem("定位到媒体库", "切换至「目录」模式并自动展开所在路径") {
+                            locateDiscoveredItemInLibrary(item)
+                        }
+                    )
+                }
+                if (!discoverUiState.location.isRootOverview) {
+                    add(
+                        TvMenuActionItem("同步本目录全部新文件入库") {
+                            discoverSession.syncCurrentDirectory()
+                        }
+                    )
+                }
+            }
+        }
+        if (actions.isNotEmpty()) {
+            TvContextMenuDialog(
+                title = item.name,
+                subtitle = item.path.ifBlank { "扫描源根目录" },
+                actions = actions,
+                onDismiss = { dismissOverlay() }
+            )
+        }
     }
 
     // ==================== 常用收藏目录直达弹窗 ====================
@@ -714,15 +1065,19 @@ fun TvDirectoriesScreen(
 
 @Composable
 private fun TvDirectoryTopBar(
+    browseMode: TvDirectoryBrowseMode,
     currentRef: DirectoryRef?,
+    discoverLocation: DiscoverLocation,
     resolvedRoute: ResolvedNetworkRoute,
-    username: String?,
     clockText: String,
     navBtnFocusRequester: FocusRequester,
     onZoneEntered: () -> Unit,
     onOpenNavOverlay: () -> Unit,
-    onClickBreadcrumb: (DirectoryRef) -> Unit,
-    onClickAllRoot: () -> Unit
+    onSwitchMode: (TvDirectoryBrowseMode) -> Unit,
+    onClickLibraryBreadcrumb: (DirectoryRef) -> Unit,
+    onClickLibraryAllRoot: () -> Unit,
+    onClickDiscoverBreadcrumb: (DiscoverLocation) -> Unit,
+    onClickDiscoverAllRoot: () -> Unit
 ) {
     val typography = TvTheme.typography
     val linkColor = when (resolvedRoute.activeKind) {
@@ -734,14 +1089,15 @@ private fun TvDirectoryTopBar(
         append(resolvedRoute.activeKind.shortLabel)
         resolvedRoute.latencyMs?.let { append(" ${it}ms") }
     }
-    val breadcrumbs = remember(currentRef) { currentRef?.breadcrumbSegments().orEmpty() }
+    val libraryBreadcrumbs = remember(currentRef) { currentRef?.breadcrumbSegments().orEmpty() }
+    val discoverBreadcrumbs = remember(discoverLocation) { discoverLocation.breadcrumbs() }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .onFocusChanged { if (it.hasFocus) onZoneEntered() },
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         TvActionChip(
             label = "导航",
@@ -750,36 +1106,77 @@ private fun TvDirectoryTopBar(
             onClick = onOpenNavOverlay
         )
 
-        // 可横滑面包屑（全部目录 › 扫描源 › ... › 当前目录）
+        // [目录] [发现] 双模式简洁切换
+        TvActionChip(
+            label = TvDirectoryBrowseMode.LIBRARY.label,
+            selected = browseMode == TvDirectoryBrowseMode.LIBRARY,
+            onClick = { onSwitchMode(TvDirectoryBrowseMode.LIBRARY) }
+        )
+        TvActionChip(
+            label = TvDirectoryBrowseMode.DISCOVER.label,
+            selected = browseMode == TvDirectoryBrowseMode.DISCOVER,
+            onClick = { onSwitchMode(TvDirectoryBrowseMode.DISCOVER) }
+        )
+
+        // 可横滑面包屑（随 [目录] / [发现] 切换展示对应路径）
         LazyRow(
             modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            item(key = "bc_all") {
-                TvActionChip(
-                    label = "全部目录",
-                    selected = currentRef == null,
-                    onClick = onClickAllRoot
-                )
-            }
-            itemsIndexed(breadcrumbs, key = { idx, seg -> "bc_${idx}_${seg.stableKey}" }) { idx, seg ->
-                val isLast = idx == breadcrumbs.lastIndex
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.ChevronRight,
-                        contentDescription = null,
-                        tint = TvColors.TextMuted,
-                        modifier = Modifier.size(18.dp)
-                    )
+            if (browseMode == TvDirectoryBrowseMode.LIBRARY) {
+                item(key = "bc_all") {
                     TvActionChip(
-                        label = seg.displayName,
-                        selected = isLast,
-                        onClick = { if (!isLast) onClickBreadcrumb(seg) }
+                        label = "全部目录",
+                        selected = currentRef == null,
+                        onClick = onClickLibraryAllRoot
                     )
+                }
+                itemsIndexed(libraryBreadcrumbs, key = { idx, seg -> "bc_${idx}_${seg.stableKey}" }) { idx, seg ->
+                    val isLast = idx == libraryBreadcrumbs.lastIndex
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = TvColors.TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        TvActionChip(
+                            label = seg.displayName,
+                            selected = isLast,
+                            onClick = { if (!isLast) onClickLibraryBreadcrumb(seg) }
+                        )
+                    }
+                }
+            } else {
+                item(key = "bc_disc_root") {
+                    TvActionChip(
+                        label = "全部源",
+                        selected = discoverLocation.isRootOverview,
+                        onClick = onClickDiscoverAllRoot
+                    )
+                }
+                itemsIndexed(discoverBreadcrumbs, key = { idx, seg -> "bcd_${idx}_${seg.stableKey}" }) { idx, seg ->
+                    val isLast = idx == discoverBreadcrumbs.lastIndex
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = TvColors.TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        TvActionChip(
+                            label = seg.displayName,
+                            selected = isLast,
+                            onClick = { if (!isLast) onClickDiscoverBreadcrumb(seg) }
+                        )
+                    }
                 }
             }
         }
@@ -806,13 +1203,6 @@ private fun TvDirectoryTopBar(
                     style = typography.badge.copy(color = linkColor),
                     maxLines = 1
                 )
-                if (!username.isNullOrBlank()) {
-                    Text(
-                        text = "· $username",
-                        style = typography.badge.copy(color = TvColors.TextSecondary),
-                        maxLines = 1
-                    )
-                }
             }
         }
 

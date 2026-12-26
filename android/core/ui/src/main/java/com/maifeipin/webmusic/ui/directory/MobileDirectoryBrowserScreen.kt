@@ -56,6 +56,9 @@ import com.maifeipin.webmusic.ui.components.ErrorRetryView
 import com.maifeipin.webmusic.ui.components.InlineErrorBanner
 import com.maifeipin.webmusic.ui.components.LoadingStateView
 import com.maifeipin.webmusic.ui.components.MediaCover
+import com.maifeipin.webmusic.ui.discover.DeferredDiscoverMediaTarget
+import com.maifeipin.webmusic.ui.discover.DiscoverDeferredPlaylistPlan
+import com.maifeipin.webmusic.ui.discover.DiscoverViewModel
 import com.maifeipin.webmusic.ui.theme.DarkBackground
 import com.maifeipin.webmusic.ui.theme.DarkSurface
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
@@ -75,6 +78,7 @@ import kotlinx.coroutines.launch
 fun MobileDirectoryBrowserScreen(
     session: DirectoryBrowserSession,
     directoryBrowserViewModel: DirectoryBrowserViewModel,
+    discoverViewModel: DiscoverViewModel? = null,
     videoViewModel: VideoViewModel,
     tokenManager: TokenManager,
     favoriteSongIds: Set<Int>,
@@ -89,6 +93,12 @@ fun MobileDirectoryBrowserScreen(
     onJumpToGlobalSearch: ((String) -> Unit)? = null,
     onPlayVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit,
     onRestartVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit,
+    onPlayDiscoveredVideoPlan: (
+        plan: DiscoverDeferredPlaylistPlan,
+        onResolveDeferred: suspend (DeferredDiscoverMediaTarget) -> Result<MediaFileDto>,
+        onPlaybackExited: (mediaId: Int, playedSeconds: Double) -> Unit
+    ) -> Unit = { _, _, _ -> },
+    onPlayDiscoveredAudioSeed: (List<MediaFileDto>, Int) -> Unit = { _, _ -> },
     onPlayUnifiedDirectoryAudioQueue: (
         ref: DirectoryRef,
         recursive: Boolean,
@@ -114,6 +124,7 @@ fun MobileDirectoryBrowserScreen(
     val pinnedDirs = directoryBrowserViewModel.pinnedDirectories
 
     var showTreeDrawer by remember { mutableStateOf(false) }
+    var showDiscover by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var actionTargetVideo by remember { mutableStateOf<MediaFileDto?>(null) }
     var pendingClearWatched by remember { mutableStateOf<List<MediaFileDto>?>(null) }
@@ -149,8 +160,40 @@ fun MobileDirectoryBrowserScreen(
         return false
     }
 
-    BackHandler(enabled = showTreeDrawer || uiState.searchActive || uiState.inDirSearch.isNotEmpty() || uiState.selectedRef != null) {
+    BackHandler(enabled = !showDiscover && (showTreeDrawer || uiState.searchActive || uiState.inDirSearch.isNotEmpty() || uiState.selectedRef != null)) {
         handleBack()
+    }
+
+    if (showDiscover && discoverViewModel != null) {
+        MobileDiscoverScreen(
+            discoverViewModel = discoverViewModel,
+            tokenManager = tokenManager,
+            onClose = { showDiscover = false },
+            onPlayDiscoveredVideoPlan = onPlayDiscoveredVideoPlan,
+            onPlayDiscoveredAudioSeed = onPlayDiscoveredAudioSeed,
+            onLocateInLibrary = { item ->
+                val mid = item.mediaId
+                showDiscover = false
+                if (mid != null && mid > 0) {
+                    val normPath = DirectoryRef.normalizeDirPath(item.path)
+                    val parentDir = normPath.substringBeforeLast('/', "")
+                    val ref = DirectoryRef(
+                        sourceId = item.sourceId,
+                        path = parentDir,
+                        displayName = if (parentDir.isEmpty()) "根目录" else DirectoryRef.leafNameOf(parentDir),
+                        parentPath = parentDir.substringBeforeLast('/', "").ifEmpty { null }
+                    )
+                    session.revealAndSelectDirectory(
+                        DirectoryLocateRequest(
+                            targetRef = ref,
+                            highlightMediaId = mid,
+                            mediaFilter = DirectoryMediaFilter.ALL
+                        )
+                    )
+                }
+            }
+        )
+        return
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -162,6 +205,7 @@ fun MobileDirectoryBrowserScreen(
                 listState = rootListState,
                 topHeaderContent = rootHeaderContent,
                 onSelectFilter = { session.setMediaFilter(it) },
+                onOpenDiscover = discoverViewModel?.let { { showDiscover = true } },
                 onOpenTreeDrawer = { showTreeDrawer = true },
                 onRefresh = { session.refreshAll() },
                 onToggleExpandRoot = { node -> session.toggleNodeExpanded(node.nodeKey) },
@@ -331,6 +375,22 @@ fun MobileDirectoryBrowserScreen(
                             onDismissRequest = { showOverflowMenu = false },
                             modifier = Modifier.background(DarkSurface)
                         ) {
+                            if (discoverViewModel != null) {
+                                DropdownMenuItem(
+                                    text = { Text("发现（实时 NAS 文件）", color = GreenPrimary, fontWeight = FontWeight.SemiBold) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Explore,
+                                            contentDescription = null,
+                                            tint = GreenPrimary
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showDiscover = true
+                                    }
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text(if (isPinned) "取消收藏目录" else "收藏为常用目录", color = Color.White) },
                                 leadingIcon = {

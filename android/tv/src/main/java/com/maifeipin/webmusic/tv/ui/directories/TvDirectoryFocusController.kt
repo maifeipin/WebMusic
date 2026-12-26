@@ -6,6 +6,11 @@ import com.maifeipin.webmusic.ui.directory.VisibleTreeRow
  * TV 沉浸式双栏目录浏览器焦点区域定义：
  * 所有焦点流转、返回键逐层回退与防抢焦守卫均由此单一状态机驱动（纯 Kotlin，JVM 单测直验）。
  */
+enum class TvDirectoryBrowseMode(val label: String) {
+    LIBRARY("目录"),
+    DISCOVER("发现")
+}
+
 enum class TvDirectoryFocusZone {
     TOP_BAR,
     TREE,
@@ -18,7 +23,9 @@ enum class TvDirectoryOverlay {
     NAV_RAIL,
     CONTEXT_MENU,
     SEARCH_DIALOG,
-    PINNED_SHEET
+    PINNED_SHEET,
+    OPTIONS_SHEET,
+    DISCOVER_PINNED_SHEET
 }
 
 /**
@@ -202,6 +209,26 @@ object TvDirectoryFocusRules {
                 }
             }
             TvDirectoryFocusZone.TOP_BAR -> TvDirectoryKeyAction.OpenNavRailOverlay
+        }
+    }
+
+    /**
+     * TV「发现」实时浏览模式的返回键决策：
+     * 1. 任何浮层开启 → 关闭浮层；
+     * 2. 当前不在发现根总览且可退回上一层 → 退回上一层发现目录；
+     * 3. 已在发现根总览 → 打开导航侧栏浮层。
+     */
+    fun onDiscoverBackPressed(
+        activeOverlay: TvDirectoryOverlay,
+        canNavigateBackInDiscover: Boolean
+    ): TvDirectoryKeyAction {
+        if (activeOverlay != TvDirectoryOverlay.NONE) {
+            return TvDirectoryKeyAction.DismissOverlay
+        }
+        return if (canNavigateBackInDiscover) {
+            TvDirectoryKeyAction.NavigateUpOneLevel
+        } else {
+            TvDirectoryKeyAction.OpenNavRailOverlay
         }
     }
 

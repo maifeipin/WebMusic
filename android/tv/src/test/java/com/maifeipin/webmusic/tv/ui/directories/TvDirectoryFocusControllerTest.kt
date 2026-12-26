@@ -269,4 +269,36 @@ class TvDirectoryFocusControllerTest {
             )
         )
     }
+
+    @Test
+    fun `discover mode back key closes overlay first, navigates up inside discover, and opens nav rail at root`() {
+        assertEquals(
+            TvDirectoryKeyAction.DismissOverlay,
+            TvDirectoryFocusRules.onDiscoverBackPressed(
+                activeOverlay = TvDirectoryOverlay.OPTIONS_SHEET,
+                canNavigateBackInDiscover = true
+            )
+        )
+        assertEquals(
+            TvDirectoryKeyAction.DismissOverlay,
+            TvDirectoryFocusRules.onDiscoverBackPressed(
+                activeOverlay = TvDirectoryOverlay.DISCOVER_PINNED_SHEET,
+                canNavigateBackInDiscover = false
+            )
+        )
+        assertEquals(
+            TvDirectoryKeyAction.NavigateUpOneLevel,
+            TvDirectoryFocusRules.onDiscoverBackPressed(
+                activeOverlay = TvDirectoryOverlay.NONE,
+                canNavigateBackInDiscover = true
+            )
+        )
+        assertEquals(
+            TvDirectoryKeyAction.OpenNavRailOverlay,
+            TvDirectoryFocusRules.onDiscoverBackPressed(
+                activeOverlay = TvDirectoryOverlay.NONE,
+                canNavigateBackInDiscover = false
+            )
+        )
+    }
 }

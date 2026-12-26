@@ -47,6 +47,9 @@ import com.maifeipin.webmusic.ui.directory.DirectoryLocateRequest
 import com.maifeipin.webmusic.ui.directory.DirectoryMediaFilter
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import com.maifeipin.webmusic.ui.directory.MobileDirectoryBrowserScreen
+import com.maifeipin.webmusic.ui.discover.DeferredDiscoverMediaTarget
+import com.maifeipin.webmusic.ui.discover.DiscoverDeferredPlaylistPlan
+import com.maifeipin.webmusic.ui.discover.DiscoverViewModel
 import com.maifeipin.webmusic.ui.theme.DarkBackground
 import com.maifeipin.webmusic.ui.theme.DarkSurface
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
@@ -60,6 +63,7 @@ import com.maifeipin.webmusic.ui.theme.GreenPrimary
 fun VideoTabContainer(
     viewModel: VideoViewModel,
     directoryBrowserViewModel: DirectoryBrowserViewModel? = null,
+    discoverViewModel: DiscoverViewModel? = null,
     tokenManager: TokenManager,
     favoriteSongIds: Set<Int>,
     currentSongId: Int? = null,
@@ -69,6 +73,12 @@ fun VideoTabContainer(
     updatedCoverUrls: Map<Int, String> = emptyMap(),
     onPlayVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit,
     onRestartVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit,
+    onPlayDiscoveredVideoPlan: (
+        plan: DiscoverDeferredPlaylistPlan,
+        onResolveDeferred: suspend (DeferredDiscoverMediaTarget) -> Result<MediaFileDto>,
+        onPlaybackExited: (mediaId: Int, playedSeconds: Double) -> Unit
+    ) -> Unit = { _, _, _ -> },
+    onPlayDiscoveredAudioSeed: (List<MediaFileDto>, Int) -> Unit = { _, _ -> },
     onPlayUnifiedDirectoryAudioQueue: (
         ref: DirectoryRef,
         recursive: Boolean,
@@ -267,6 +277,7 @@ fun VideoTabContainer(
                             MobileDirectoryBrowserScreen(
                                 session = videoDirSession,
                                 directoryBrowserViewModel = directoryBrowserViewModel,
+                                discoverViewModel = discoverViewModel,
                                 videoViewModel = viewModel,
                                 tokenManager = tokenManager,
                                 favoriteSongIds = favoriteSongIds,
@@ -325,6 +336,8 @@ fun VideoTabContainer(
                                 },
                                 onPlayVideo = onPlayVideo,
                                 onRestartVideo = onRestartVideo,
+                                onPlayDiscoveredVideoPlan = onPlayDiscoveredVideoPlan,
+                                onPlayDiscoveredAudioSeed = onPlayDiscoveredAudioSeed,
                                 onPlayUnifiedDirectoryAudioQueue = onPlayUnifiedDirectoryAudioQueue,
                                 onToggleFavorite = onToggleFavorite,
                                 onAddToPlaylist = onAddToPlaylist,

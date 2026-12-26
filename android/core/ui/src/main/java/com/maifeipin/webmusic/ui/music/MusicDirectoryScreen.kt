@@ -45,6 +45,9 @@ import com.maifeipin.webmusic.ui.directory.DirectoryListItem
 import com.maifeipin.webmusic.ui.directory.DirectoryMediaFilter
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import com.maifeipin.webmusic.ui.directory.MobileDirectoryBrowserScreen
+import com.maifeipin.webmusic.ui.discover.DeferredDiscoverMediaTarget
+import com.maifeipin.webmusic.ui.discover.DiscoverDeferredPlaylistPlan
+import com.maifeipin.webmusic.ui.discover.DiscoverViewModel
 import com.maifeipin.webmusic.ui.theme.DarkBackground
 import com.maifeipin.webmusic.ui.theme.DarkSurface
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
@@ -58,6 +61,7 @@ import com.maifeipin.webmusic.ui.video.VideoViewModel
 fun MusicDirectoryScreen(
     viewModel: MusicDirectoryViewModel,
     directoryBrowserViewModel: DirectoryBrowserViewModel? = null,
+    discoverViewModel: DiscoverViewModel? = null,
     videoViewModel: VideoViewModel? = null,
     tokenManager: TokenManager,
     favoriteSongIds: Set<Int>,
@@ -78,6 +82,12 @@ fun MusicDirectoryScreen(
     ) -> Unit = { _, _, _, _, _, _, _ -> },
     onPlayVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit = { _, _, _ -> },
     onRestartVideo: (MediaFileDto, VideoPlaybackContext, List<MediaFileDto>) -> Unit = { _, _, _ -> },
+    onPlayDiscoveredVideoPlan: (
+        plan: DiscoverDeferredPlaylistPlan,
+        onResolveDeferred: suspend (DeferredDiscoverMediaTarget) -> Result<MediaFileDto>,
+        onPlaybackExited: (mediaId: Int, playedSeconds: Double) -> Unit
+    ) -> Unit = { _, _, _ -> },
+    onPlayDiscoveredAudioSeed: (List<MediaFileDto>, Int) -> Unit = { _, _ -> },
     onToggleFavorite: (Int) -> Unit,
     onAddToPlaylist: (MediaFileDto) -> Unit = {},
     onStartDownload: (MediaFileDto) -> Unit = {},
@@ -98,6 +108,7 @@ fun MusicDirectoryScreen(
         MobileDirectoryBrowserScreen(
             session = musicDirSession,
             directoryBrowserViewModel = directoryBrowserViewModel,
+            discoverViewModel = discoverViewModel,
             videoViewModel = videoViewModel,
             tokenManager = tokenManager,
             favoriteSongIds = favoriteSongIds,
@@ -108,6 +119,8 @@ fun MusicDirectoryScreen(
             updatedCoverUrls = updatedCoverUrls,
             onPlayVideo = onPlayVideo,
             onRestartVideo = onRestartVideo,
+            onPlayDiscoveredVideoPlan = onPlayDiscoveredVideoPlan,
+            onPlayDiscoveredAudioSeed = onPlayDiscoveredAudioSeed,
             onPlayUnifiedDirectoryAudioQueue = onPlayUnifiedDirectoryAudioQueue,
             onToggleFavorite = onToggleFavorite,
             onAddToPlaylist = onAddToPlaylist,

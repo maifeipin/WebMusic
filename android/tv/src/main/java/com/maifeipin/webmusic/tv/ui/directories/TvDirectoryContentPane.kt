@@ -25,22 +25,16 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
-import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.automirrored.filled.MenuOpen
+import androidx.compose.material.icons.automirrored.filled.ViewSidebar
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.MenuOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.ViewSidebar
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -125,16 +119,12 @@ fun TvDirectoryContentPane(
     onToggleTreeCollapsed: () -> Unit,
     onPlayDirectoryVideos: (MediaFileDto?, Boolean) -> Unit,
     onPlayDirectoryAudio: (MediaFileDto?) -> Unit,
-    onToggleViewMode: () -> Unit,
     onToggleRecursive: () -> Unit,
-    onToggleSortDirection: () -> Unit,
-    onCycleSortField: () -> Unit,
     onOpenInDirSearch: () -> Unit,
     onClearInDirSearch: () -> Unit,
-    onTogglePinCurrent: () -> Unit,
+    onOpenOptionsSheet: () -> Unit,
     onOpenPinnedSheet: () -> Unit,
     onRefreshCurrent: () -> Unit,
-    onRequestClearWatchRecords: (List<MediaFileDto>) -> Unit,
     onDismissFallbackNotice: () -> Unit,
     onOpenSubfolder: (DirectoryTreeNode) -> Unit,
     onSubfolderMenu: (DirectoryTreeNode) -> Unit,
@@ -237,15 +227,27 @@ fun TvDirectoryContentPane(
         )
     }
 
-    val scopeTag = if (uiState.recursive || uiState.inDirSearch.isNotBlank()) "含子目录" else "本目录"
+    val activeOptionHints = buildList {
+        if (uiState.recursive) add("递归")
+        if (uiState.viewMode == DirectoryContentViewMode.LIST) add("列表")
+        if (uiState.sortField == DirectorySortField.TITLE) add("名称")
+        if (uiState.sortDescending) add("倒序")
+        if (isCurrentDirPinned) add("已收藏")
+    }
 
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .focusGroup(),
+            .focusGroup()
+            .onPreviewKeyEvent { ev ->
+                if (ev.key == Key.Menu && ev.type == KeyEventType.KeyDown && activeOverlay == TvDirectoryOverlay.NONE) {
+                    onOpenOptionsSheet()
+                    true
+                } else false
+            },
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // ==================== 1. 紧凑操作工具栏 ====================
+        // ==================== 1. 阶段 3.2A 瘦身工具栏（最多 4~5 项高频操作） ====================
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
@@ -253,11 +255,11 @@ fun TvDirectoryContentPane(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // 1) 一键收起/展开目录树（阶段 3.1E-4 复核新增亮点：全宽海报墙预览）
+            // 1) 一键收起/展开目录树
             item(key = "tb_tree_toggle") {
                 TvActionChip(
-                    label = if (uiState.treeCollapsed) "展开目录树" else "收起目录树",
-                    icon = if (uiState.treeCollapsed) Icons.Default.ViewSidebar else Icons.Default.MenuOpen,
+                    label = if (uiState.treeCollapsed) "展开树" else "树",
+                    icon = if (uiState.treeCollapsed) Icons.AutoMirrored.Filled.ViewSidebar else Icons.AutoMirrored.Filled.MenuOpen,
                     selected = uiState.treeCollapsed,
                     modifier = Modifier
                         .focusRequester(toolbarFirstFocusRequester)
@@ -272,16 +274,17 @@ fun TvDirectoryContentPane(
                 )
             }
 
-            // 2) 混合目录独立播放视频按钮（明确标出当前操作范围：本目录 vs 含子目录）
+            // 2) 混合目录独立播放视频按钮（精简文字，保留本目录 vs 含子目录区分）
             if (uiState.playableVideoCount > 0) {
                 item(key = "tb_play_video") {
-                    val primaryLabel = when (val act = resumeAction) {
+                    val recTag = if (uiState.recursive || uiState.inDirSearch.isNotBlank()) "·递归" else ""
+                    val primaryLabel = when (resumeAction) {
                         is DirectoryResumeAction.ResumeInProgress ->
-                            "续播视频 · ${uiState.playableVideoCount}（$scopeTag）"
+                            "续播 ${uiState.playableVideoCount}$recTag"
                         is DirectoryResumeAction.ContinueNextUp ->
-                            "播下一集 · ${uiState.playableVideoCount}（$scopeTag）"
+                            "下一集 ${uiState.playableVideoCount}$recTag"
                         else ->
-                            "播放视频 ${uiState.playableVideoCount}（$scopeTag）"
+                            "播放 ${uiState.playableVideoCount}$recTag"
                     }
                     TvFocusButton(
                         text = primaryLabel,
@@ -308,11 +311,12 @@ fun TvDirectoryContentPane(
                 }
             }
 
-            // 3) 混合目录独立播放音乐按钮（直连 240 首有界滑动窗口队列，绝不与视频混淆）
+            // 3) 混合目录独立播放音乐按钮（直连 240 首有界滑动窗口队列，绝不猜测意图）
             if (uiState.playableAudioCount > 0) {
                 item(key = "tb_play_audio") {
+                    val recTag = if (uiState.recursive || uiState.inDirSearch.isNotBlank()) "·递归" else ""
                     TvActionChip(
-                        label = "播放音乐 ${uiState.playableAudioCount}（$scopeTag）",
+                        label = "音乐 ${uiState.playableAudioCount}$recTag",
                         icon = Icons.Default.MusicNote,
                         selected = true,
                         modifier = Modifier.focusProperties { up = topBarFocusRequester },
@@ -321,48 +325,10 @@ fun TvDirectoryContentPane(
                 }
             }
 
-            // 4) 网格 / 列表视图切换
-            item(key = "tb_view_mode") {
-                TvActionChip(
-                    label = if (uiState.viewMode == DirectoryContentViewMode.GRID) "网格" else "列表",
-                    icon = if (uiState.viewMode == DirectoryContentViewMode.GRID) Icons.Default.GridView else Icons.AutoMirrored.Filled.FormatListBulleted,
-                    modifier = Modifier.focusProperties { up = topBarFocusRequester },
-                    onClick = onToggleViewMode
-                )
-            }
-
-            // 5) 递归包含子目录
-            item(key = "tb_recursive") {
-                TvActionChip(
-                    label = "含子目录",
-                    icon = Icons.Default.AccountTree,
-                    selected = uiState.recursive,
-                    modifier = Modifier.focusProperties { up = topBarFocusRequester },
-                    onClick = onToggleRecursive
-                )
-            }
-
-            // 6) 排序字段 + 正序/倒序
-            item(key = "tb_sort_field") {
-                TvActionChip(
-                    label = uiState.sortField.label,
-                    modifier = Modifier.focusProperties { up = topBarFocusRequester },
-                    onClick = onCycleSortField
-                )
-            }
-            item(key = "tb_sort_dir") {
-                TvActionChip(
-                    label = if (uiState.sortDescending) "倒序" else "正序",
-                    icon = Icons.AutoMirrored.Filled.Sort,
-                    modifier = Modifier.focusProperties { up = topBarFocusRequester },
-                    onClick = onToggleSortDirection
-                )
-            }
-
-            // 7) 目录内搜索
+            // 4) 目录内搜索
             item(key = "tb_search") {
                 TvActionChip(
-                    label = if (uiState.inDirSearch.isNotBlank()) "搜索: ${uiState.inDirSearch}" else "目录内搜索",
+                    label = if (uiState.inDirSearch.isNotBlank()) "搜索: ${uiState.inDirSearch}" else "搜索",
                     icon = Icons.Default.Search,
                     selected = uiState.inDirSearch.isNotBlank(),
                     modifier = Modifier.focusProperties { up = topBarFocusRequester },
@@ -372,7 +338,7 @@ fun TvDirectoryContentPane(
             if (uiState.inDirSearch.isNotBlank()) {
                 item(key = "tb_search_clear") {
                     TvActionChip(
-                        label = "清除搜索",
+                        label = "清除",
                         icon = Icons.Default.Close,
                         modifier = Modifier.focusProperties { up = topBarFocusRequester },
                         onClick = onClearInDirSearch
@@ -380,46 +346,19 @@ fun TvDirectoryContentPane(
                 }
             }
 
-            // 8) 收藏当前目录 + 常用收藏目录快捷列表
-            if (currentRef != null) {
-                item(key = "tb_pin") {
-                    TvActionChip(
-                        label = if (isCurrentDirPinned) "已收藏目录" else "收藏目录",
-                        icon = if (isCurrentDirPinned) Icons.Default.Star else Icons.Default.PushPin,
-                        selected = isCurrentDirPinned,
-                        modifier = Modifier.focusProperties { up = topBarFocusRequester },
-                        onClick = onTogglePinCurrent
-                    )
+            // 5) 更多 ⋮（收口视图/递归/排序/收藏/常用/刷新/清已看，遥控器菜单键也可直达）
+            item(key = "tb_more") {
+                val moreLabel = if (activeOptionHints.isEmpty()) {
+                    "更多"
+                } else {
+                    "更多 · ${activeOptionHints.take(2).joinToString("/")}"
                 }
-            }
-            item(key = "tb_pinned_list") {
                 TvActionChip(
-                    label = if (pinnedCount > 0) "常用目录 ($pinnedCount)" else "常用目录",
-                    icon = Icons.Default.Star,
+                    label = moreLabel,
+                    icon = Icons.Default.MoreVert,
+                    selected = activeOptionHints.isNotEmpty(),
                     modifier = Modifier.focusProperties { up = topBarFocusRequester },
-                    onClick = onOpenPinnedSheet
-                )
-            }
-
-            // 9) 清除目录观看记录（带确认弹窗）
-            if (watchedVideos.isNotEmpty()) {
-                item(key = "tb_clear_watch") {
-                    TvActionChip(
-                        label = "清除已看 (${watchedVideos.size})",
-                        icon = Icons.Default.DeleteSweep,
-                        modifier = Modifier.focusProperties { up = topBarFocusRequester },
-                        onClick = { onRequestClearWatchRecords(watchedVideos) }
-                    )
-                }
-            }
-
-            // 10) 刷新
-            item(key = "tb_refresh") {
-                TvActionChip(
-                    label = "刷新",
-                    icon = Icons.Default.Refresh,
-                    modifier = Modifier.focusProperties { up = topBarFocusRequester },
-                    onClick = onRefreshCurrent
+                    onClick = onOpenOptionsSheet
                 )
             }
         }

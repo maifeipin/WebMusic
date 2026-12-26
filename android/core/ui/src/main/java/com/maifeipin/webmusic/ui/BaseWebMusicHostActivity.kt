@@ -2126,6 +2126,7 @@ fun MainAppScreen(
                             MusicDirectoryScreen(
                                 viewModel = musicDirectoryViewModel,
                                 directoryBrowserViewModel = directoryBrowserViewModel,
+                                discoverViewModel = discoverViewModel,
                                 videoViewModel = videoViewModel,
                                 tokenManager = tokenManager,
                                 favoriteSongIds = favoriteSongIds,
@@ -2159,6 +2160,13 @@ fun MainAppScreen(
                                         playbackContext = ctx,
                                         startFromBeginning = true
                                     )
+                                },
+                                onPlayDiscoveredVideoPlan = { plan, resolve, onExit ->
+                                    openDiscoveredVideoPlan(plan, resolve, onExit)
+                                },
+                                onPlayDiscoveredAudioSeed = { songs, idx ->
+                                    songs.forEach { knownSongDetails[it.id] = it }
+                                    onPlaySongFromList(songs, idx)
                                 },
                                 onToggleFavorite = { toggleFavorite(it) },
                                 onAddToPlaylist = { songToAddToPlaylist = it },
@@ -2214,6 +2222,7 @@ fun MainAppScreen(
                     VideoTabContainer(
                         viewModel = videoViewModel,
                         directoryBrowserViewModel = directoryBrowserViewModel,
+                        discoverViewModel = discoverViewModel,
                         tokenManager = tokenManager,
                         favoriteSongIds = favoriteSongIds,
                         currentSongId = currentSongDto?.id,
@@ -2238,6 +2247,13 @@ fun MainAppScreen(
                                 playbackContext = ctx,
                                 startFromBeginning = true
                             )
+                        },
+                        onPlayDiscoveredVideoPlan = { plan, resolve, onExit ->
+                            openDiscoveredVideoPlan(plan, resolve, onExit)
+                        },
+                        onPlayDiscoveredAudioSeed = { songs, idx ->
+                            songs.forEach { knownSongDetails[it.id] = it }
+                            onPlaySongFromList(songs, idx)
                         },
                         onPlayUnifiedDirectoryAudioQueue = { ref, rec, sortBy, desc, q, seeds, startId ->
                             seeds.forEach { knownSongDetails[it.id] = it }

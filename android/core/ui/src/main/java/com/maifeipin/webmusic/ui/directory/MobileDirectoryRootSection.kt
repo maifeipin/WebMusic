@@ -45,6 +45,7 @@ fun MobileDirectoryRootSection(
     listState: LazyListState,
     topHeaderContent: (@Composable () -> Unit)? = null,
     onSelectFilter: (DirectoryMediaFilter) -> Unit,
+    onOpenDiscover: (() -> Unit)? = null,
     onOpenTreeDrawer: () -> Unit,
     onRefresh: () -> Unit,
     onToggleExpandRoot: (DirectoryTreeNode) -> Unit,
@@ -108,6 +109,34 @@ fun MobileDirectoryRootSection(
             }
 
             Spacer(modifier = Modifier.weight(1f))
+
+            if (onOpenDiscover != null) {
+                Surface(
+                    color = Color(0xFF1F3828),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, GreenPrimary.copy(alpha = 0.65f)),
+                    modifier = Modifier.clickable { onOpenDiscover() }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Explore,
+                            contentDescription = "发现",
+                            tint = GreenPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "发现",
+                            color = GreenPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
 
             Surface(
                 color = GreenPrimary.copy(alpha = 0.14f),
