@@ -104,7 +104,7 @@ class VideoEngineSelectorTest {
             VideoEngineSelector.selectInitialEngine(dx50Hints, tvLikeCaps, supportsVlcFallback = true).engine
         )
 
-        // AVI XVID: Phone -> EXO first; TV -> VLC first
+        // AVI XVID or untagged AVI: Phone -> EXO first; TV -> VLC first (avoids Media3 AviExtractor silent MP3 audio)
         val xvidHints = VideoMediaHints(extension = "avi", videoCodec = "mpeg4", videoTag = "XVID")
         assertEquals(
             VideoEngineType.EXO,
@@ -113,6 +113,11 @@ class VideoEngineSelectorTest {
         assertEquals(
             VideoEngineType.LIBVLC,
             VideoEngineSelector.selectInitialEngine(xvidHints, tvLikeCaps, supportsVlcFallback = true).engine
+        )
+        val untaggedAviHints = VideoMediaHints(extension = "avi")
+        assertEquals(
+            VideoEngineType.LIBVLC,
+            VideoEngineSelector.selectInitialEngine(untaggedAviHints, tvLikeCaps, supportsVlcFallback = true).engine
         )
     }
 

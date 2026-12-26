@@ -439,6 +439,7 @@ object SmartNetworkRouter {
     fun onConfigChanged(context: Context? = appContext) {
         val ctx = context?.applicationContext ?: return
         appContext = ctx
+        WebMusicNetwork.evictConnectionPool()
         applyImmediateBaseline(ctx)
         reprobeAsync("config-changed")
     }
@@ -568,7 +569,14 @@ object SmartNetworkRouter {
             publicProbe = publicProbe,
             nowMs = System.currentTimeMillis()
         )
+        val prevRoute = _currentRoute.value
         _currentRoute.value = resolved
+        if (prevRoute.activeKind != resolved.activeKind ||
+            prevRoute.activeBaseUrl != resolved.activeBaseUrl ||
+            prevRoute.lanDnsOverrideIp != resolved.lanDnsOverrideIp
+        ) {
+            WebMusicNetwork.evictConnectionPool()
+        }
         runCatching {
             Log.i(
                 SMART_NET_TAG,
@@ -621,22 +629,32 @@ object SmartNetworkRouter {
         val t0 = System.nanoTime()
         return try {
             client.newCall(req).execute().use { resp ->
-                val elapsed = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                val coldMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                 val body = resp.body?.string()
                 if (resp.isSuccessful && SmartNetworkSelector.isValidWebMusicAuthConfigBody(body)) {
+                    // 复测同一条已建连 TLS Keep-Alive 通道的真实稳态业务 RTT（排除低功耗电视首次 TLS 握手 CPU 耗时干扰）
+                    val warmMs = runCatching {
+                        val tWarm = System.nanoTime()
+                        client.newCall(req).execute().use { resp2 ->
+                            resp2.body?.close()
+                            if (resp2.isSuccessful) {
+                                ((System.nanoTime() - tWarm) / 1_000_000L).coerceAtLeast(1L)
+                            } else coldMs
+                        }
+                    }.getOrDefault(coldMs)
                     RouteProbeResult(
                         kind = kind,
                         targetDisplay = targetDisplay,
                         reachable = true,
-                        latencyMs = elapsed,
-                        detail = "HTTPS 身份校验通过 (${elapsed}ms)"
+                        latencyMs = warmMs,
+                        detail = "HTTPS 校验通过 (稳态 ${warmMs}ms / 建连 ${coldMs}ms)"
                     )
                 } else {
                     RouteProbeResult(
                         kind = kind,
                         targetDisplay = targetDisplay,
                         reachable = false,
-                        latencyMs = elapsed,
+                        latencyMs = coldMs,
                         detail = "HTTP ${resp.code} 身份校验未通过"
                     )
                 }

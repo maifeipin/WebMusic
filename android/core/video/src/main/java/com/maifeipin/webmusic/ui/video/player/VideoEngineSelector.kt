@@ -184,9 +184,11 @@ object VideoEngineSelector {
             )
         }
 
-        // 4c. AVI + 已知 FourCC（未来后端元数据回填后自动生效）：
+        // 4c. AVI 兼容策略：
         //     - DX50 在缺少硬件 MPEG-4 解码器时直通 VLC 软解；
-        //     - XVID 在电视端优先 VLC 自动解码，其余设备优先 Exo。
+        //     - 电视端 AVI（尤其 MEncoder 封装的 32kHz MP3 / XVID 动画片，实测 Media3 AviExtractor 存在静音问题）
+        //       在 Full 变体下优先走 LibVLC（配合局域网 TLS 桥接起播仅 ~0.9s 且音画完整）；
+        //       显式标注 DX50 且具备硬件 MPEG-4 解码器的情况仍保留 Media3 优先。
         if (ext == "avi") {
             if (vTag == "DX50" && !capabilities.hasHardwareMpeg4Decoder) {
                 return EngineSelectionDecision(
@@ -196,11 +198,11 @@ object VideoEngineSelector {
                     route = SuccessfulPlaybackRoute.VLC_SOFTWARE
                 )
             }
-            if (vTag == "XVID" && capabilities.isTelevision) {
+            if (capabilities.isTelevision && vTag != "DX50") {
                 return EngineSelectionDecision(
                     engine = VideoEngineType.LIBVLC,
                     reason = EngineSelectionReason.CODEC_CAPABILITY_VLC,
-                    detail = "电视端 AVI(XVID) 优先使用 LibVLC",
+                    detail = "电视端 AVI 优先使用 LibVLC（保障 MEncoder/MP3 音轨完整输出）",
                     route = SuccessfulPlaybackRoute.VLC_AUTO
                 )
             }

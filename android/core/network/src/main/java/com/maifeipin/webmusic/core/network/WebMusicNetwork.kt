@@ -2,6 +2,7 @@ package com.maifeipin.webmusic.core.network
 
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import okhttp3.ConnectionPool
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
@@ -321,6 +322,13 @@ object WebMusicNetwork {
         }
     }
 
+    /** 跨 API / 封面 / Media3 共享的 TLS 长连接池，避免电视端每次请求重复支付 ~120ms 冷 TLS 握手耗时；切网时自动清理。 */
+    private val sharedConnectionPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
+
+    fun evictConnectionPool() {
+        runCatching { sharedConnectionPool.evictAll() }
+    }
+
     fun createClientWithToken(token: String?, readTimeoutSeconds: Long = 30): OkHttpClient {
         val logging = HttpLoggingInterceptor().apply {
             level = HttpLoggingInterceptor.Level.HEADERS
@@ -329,6 +337,7 @@ object WebMusicNetwork {
         }
         return OkHttpClient.Builder()
             .proxy(java.net.Proxy.NO_PROXY)
+            .connectionPool(sharedConnectionPool)
             .dns(SmartNetworkRouter.createDns())
             .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
             .addInterceptor(StaticAuthInterceptor(token))
@@ -338,10 +347,11 @@ object WebMusicNetwork {
             .build()
     }
 
-    /** 供 Coil 专辑与视频封面加载器共享的 OkHttpClient（复用智能局域网 DNS 与 Tailscale VPN 绑定）。 */
+    /** 供 Coil 专辑与视频封面加载器共享的 OkHttpClient（复用智能局域网 DNS、共享连接池与 Tailscale VPN 绑定）。 */
     fun createCoverClient(): OkHttpClient {
         return OkHttpClient.Builder()
             .proxy(java.net.Proxy.NO_PROXY)
+            .connectionPool(sharedConnectionPool)
             .dns(SmartNetworkRouter.createDns())
             .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -358,6 +368,7 @@ object WebMusicNetwork {
         }
         return OkHttpClient.Builder()
             .proxy(java.net.Proxy.NO_PROXY)
+            .connectionPool(sharedConnectionPool)
             .dns(SmartNetworkRouter.createDns())
             .socketFactory(TailscaleVpnGuard.createVpnPinnedSocketFactory())
             .addInterceptor(AuthInterceptor(tokenManager))
@@ -391,6 +402,7 @@ object WebMusicNetwork {
         }
         val client = OkHttpClient.Builder()
             .proxy(java.net.Proxy.NO_PROXY)
+            .connectionPool(sharedConnectionPool)
             .dns(SmartNetworkRouter.createDns())
             .addInterceptor(logging)
             .connectTimeout(15, TimeUnit.SECONDS)
