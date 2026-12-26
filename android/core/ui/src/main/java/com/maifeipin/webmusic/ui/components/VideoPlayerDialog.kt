@@ -1587,13 +1587,6 @@ fun VideoPlayerDialog(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = "链路：$routeLabel",
-                        color = Color.LightGray,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
             }
         }

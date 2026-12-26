@@ -123,7 +123,9 @@ internal fun VlcVideoPlayerView(
         ticketCostMs = SystemClock.elapsedRealtime() - t0
         resolved.onSuccess { url ->
             val route = SmartNetworkRouter.currentRoute.value
-            val effectiveUrl = LocalTlsStreamProxy.wrapIfNeeded(url)
+            val effectiveUrl = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                LocalTlsStreamProxy.wrapIfNeeded(url)
+            }
             Log.i(
                 VIDEO_PERF_TAG,
                 "engine=LIBVLC event=stream-url-resolved song=${song.id} route=${route.activeKind} " +

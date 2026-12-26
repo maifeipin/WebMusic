@@ -70,6 +70,8 @@ data class VideoWatchRecord(
     val genre: String?,
     val coverArt: String?,
     val sizeBytes: Long?,
+    val fileHash: String? = null,
+    val contentVersion: String? = null,
     val positionMs: Long,
     val durationMs: Long,
     val status: PersistedWatchStatus,
@@ -99,7 +101,8 @@ data class VideoWatchRecord(
         year = null,
         duration = if (durationMs > 0L) (durationMs / 1000.0).toString() else null,
         sizeBytes = sizeBytes,
-        fileHash = null,
+        fileHash = fileHash,
+        contentVersion = contentVersion,
         totalSeconds = if (durationMs > 0L) durationMs / 1000.0 else null,
         mediaType = "video",
         coverArt = coverArt,
@@ -526,6 +529,8 @@ class VideoWatchRepository(
             genre = song.genre,
             coverArt = song.coverArt,
             sizeBytes = song.sizeBytes,
+            fileHash = song.fileHash,
+            contentVersion = song.contentVersion,
             positionMs = positionMs.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
             status = status,
@@ -564,6 +569,12 @@ class VideoWatchRepository(
                     addProperty("genre", r.genre ?: "")
                     addProperty("coverArt", r.coverArt ?: "")
                     addProperty("sizeBytes", r.sizeBytes ?: -1L)
+                    if (!r.fileHash.isNullOrBlank()) {
+                        addProperty("fileHash", r.fileHash)
+                    }
+                    if (!r.contentVersion.isNullOrBlank()) {
+                        addProperty("contentVersion", r.contentVersion)
+                    }
                     addProperty("positionMs", r.positionMs)
                     addProperty("durationMs", r.durationMs)
                     addProperty("status", r.status.name)
@@ -605,6 +616,8 @@ class VideoWatchRepository(
                             genre = obj.strOrDefault("genre", "").ifEmpty { null },
                             coverArt = obj.strOrDefault("coverArt", "").ifEmpty { null },
                             sizeBytes = obj.longOrDefault("sizeBytes", -1L).takeIf { it > 0L },
+                            fileHash = obj.nullableStrOrNull("fileHash")?.ifEmpty { null },
+                            contentVersion = obj.nullableStrOrNull("contentVersion")?.ifEmpty { null },
                             positionMs = obj.longOrDefault("positionMs", 0L).coerceAtLeast(0L),
                             durationMs = obj.longOrDefault("durationMs", 0L).coerceAtLeast(0L),
                             status = PersistedWatchStatus.fromStored(obj.strOrDefault("status", "")),

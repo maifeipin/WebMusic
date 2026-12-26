@@ -62,7 +62,10 @@ object LocalTlsStreamProxy {
         if (!targetHost.equals(route.lanDnsOverrideHost, ignoreCase = true)) {
             return upstreamUrl
         }
-        return registerAndWrap(upstreamUrl)
+        return runCatching { registerAndWrap(upstreamUrl) }.getOrElse { err ->
+            runCatching { Log.e(RELAY_TAG, "Failed to start loopback TLS relay, falling back to direct URL", err) }
+            upstreamUrl
+        }
     }
 
     internal fun registerAndWrap(
@@ -102,7 +105,8 @@ object LocalTlsStreamProxy {
                 .readTimeout(60, TimeUnit.SECONDS)
                 .build()
 
-            val ss = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
+            val ipv4Loopback = InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1))
+            val ss = ServerSocket(0, 16, ipv4Loopback)
             serverSocket = ss
             listenPort = ss.localPort
             acceptExecutor = Executors.newSingleThreadExecutor { r ->
@@ -173,7 +177,9 @@ object LocalTlsStreamProxy {
                 return
             }
 
-            val reqBuilder = Request.Builder().url(upstreamUrl)
+            val reqBuilder = Request.Builder()
+                .url(upstreamUrl)
+                .header("Accept-Encoding", "identity")
             if (method == "HEAD") reqBuilder.head() else reqBuilder.get()
             headers["range"]?.let { reqBuilder.header("Range", it) }
             headers["if-range"]?.let { reqBuilder.header("If-Range", it) }

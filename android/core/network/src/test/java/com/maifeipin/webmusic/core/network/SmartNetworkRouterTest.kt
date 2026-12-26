@@ -153,7 +153,7 @@ class SmartNetworkRouterTest {
     @Test
     fun localTlsStreamProxy_enforcesTokenAndForwardsRangeRequests() {
         // 起一个本地模拟上游服务验证 Range 透传与越权令牌拦截
-        val upstream = ServerSocket(0, 4, InetAddress.getLoopbackAddress())
+        val upstream = ServerSocket(0, 4, InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1)))
         val payload = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         val serverThread = thread(isDaemon = true) {
             repeat(2) {
