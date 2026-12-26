@@ -46,6 +46,7 @@ data class DirectoryViewState(
     val loadedEndPage: Int = 1,
     val highlightMediaId: Int? = null,
     val locatedIndex: Int? = null,
+    val scrollToTopEventId: Long = 0L,
     val isLoading: Boolean = false,
     val isLoadingPrev: Boolean = false,
     val isLoadingNext: Boolean = false,
@@ -134,6 +135,8 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
     private var rootFetchJob: Job? = null
     private var directorySearchDebounceJob: Job? = null
 
+    private val lazyLoadCoordinator = VideoTabLazyLoadCoordinator()
+
     private val directoryCoordinator = VideoDirectoryCoordinator(
         scope = viewModelScope,
         dataSource = RetrofitVideoDirectoryDataSource { tokenManager },
@@ -146,29 +149,57 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         get() = listOfNotNull(selectedCategory, selectedQuality, selectedFormat).size +
             if (listSortDescending) 1 else 0
 
-    fun bind(tm: TokenManager) {
+    fun bind(tm: TokenManager, isVideoTabActive: Boolean = lazyLoadCoordinator.isVideoTabActive) {
         tokenManager = tm
         val sig = "${tm.serverUrl}|${tm.username.orEmpty()}|${tm.token != null}"
         if (boundScopeSignature != sig) {
             val prevHadUser = boundScopeSignature != null
             boundScopeSignature = sig
             directoryCoordinator.clearCaches()
-            refreshLocalStores(resolveNextUp = tm.token != null)
+            // 仅刷新本地记录，绝不在非视频页冷启动时触发 NEXT_UP 或任何视频网络请求
+            refreshLocalStores(resolveNextUp = false)
             customTags = VideoProgressStore.getCustomVideoTags(getApplication(), tm.serverUrl)
             if (tm.token == null) {
+                lazyLoadCoordinator.resetSession()
                 clearRemoteData()
             } else {
                 if (prevHadUser) {
                     navStack = VideoNavStack()
                     directoryState = null
+                    rootSources = emptyList()
                     listVideos.clear()
                     totalVideos = 0
                 }
-                loadRootSources()
-                if (listVideos.isEmpty()) {
-                    refreshList(reset = true)
-                }
+                val directives = lazyLoadCoordinator.onSessionBound(
+                    isAuthenticated = true,
+                    videoTabActive = isVideoTabActive,
+                    currentRoute = navStack.current
+                )
+                applyLazyLoadDirectives(directives)
             }
+        }
+    }
+
+    fun onVideoTabActiveChanged(active: Boolean) {
+        val tm = tokenManager
+        val isAuth = tm != null && !tm.token.isNullOrBlank()
+        val directives = lazyLoadCoordinator.onVideoTabActiveChanged(
+            active = active,
+            isAuthenticated = isAuth,
+            currentRoute = navStack.current
+        )
+        applyLazyLoadDirectives(directives)
+    }
+
+    private fun applyLazyLoadDirectives(directives: VideoTabLazyLoadCoordinator.LoadDirectives) {
+        if (directives.loadRootSources && !isRootLoading) {
+            loadRootSources()
+        }
+        if (directives.loadList && !isListLoading) {
+            refreshList(reset = true)
+        }
+        if (directives.resolveNextUp) {
+            refreshLocalStores(resolveNextUp = true)
         }
     }
 
@@ -178,6 +209,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         directorySearchDebounceJob?.cancel()
         directoryCoordinator.cancelAll()
         directoryCoordinator.clearCaches()
+        lazyLoadCoordinator.resetSession()
         clearRemoteData()
         navStack = VideoNavStack()
         directoryState = null
@@ -254,6 +286,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                     api.getDirectory(path = "", mediaType = "video", foldersOnly = true)
                 }
                 rootSources = nodes.filter { it.isFolder() }
+                lazyLoadCoordinator.markRootSourcesLoaded()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -270,12 +303,10 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         directoryCoordinator.cancelDirectoryQueries()
         navStack = navStack.switchHomeTab(tab)
         directoryState = null
-        if (tab == VideoHomeTab.DIRECTORY) {
-            if (rootSources.isEmpty()) loadRootSources()
-            refreshLocalStores(resolveNextUp = true)
-        } else if (tab == VideoHomeTab.LIST && listVideos.isEmpty()) {
-            refreshList(reset = true)
-        } else if (tab == VideoHomeTab.RECENT) {
+        val isAuth = tokenManager?.token?.isNotBlank() == true
+        val directives = lazyLoadCoordinator.onHomeTabSelected(tab, isAuthenticated = isAuth)
+        applyLazyLoadDirectives(directives)
+        if (tab == VideoHomeTab.RECENT) {
             refreshLocalStores(resolveNextUp = false)
         }
     }
@@ -328,7 +359,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         directoryCoordinator.cancelDirectoryQueries()
         navStack = navStack.navigateToRoot()
         directoryState = null
-        if (rootSources.isEmpty()) loadRootSources()
+        if (!lazyLoadCoordinator.hasLoadedRootSources && !isRootLoading) loadRootSources()
         refreshLocalStores(resolveNextUp = true)
     }
 
@@ -343,7 +374,10 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
             is VideoRoute.Home -> {
                 directoryState = null
                 if (top.tab == VideoHomeTab.DIRECTORY) {
+                    if (!lazyLoadCoordinator.hasLoadedRootSources && !isRootLoading) loadRootSources()
                     refreshLocalStores(resolveNextUp = true)
+                } else if (top.tab == VideoHomeTab.LIST && !lazyLoadCoordinator.hasLoadedList && !isListLoading) {
+                    refreshList(reset = true)
                 }
                 top.restoredSnapshot?.let { snap ->
                     listSearchQuery = snap.query
@@ -679,6 +713,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                     listVideos.addAll(res.files)
                     listPage = page
                     confirmedListQuery = search?.trim().orEmpty()
+                    lazyLoadCoordinator.markListLoaded()
                     val discoveredTags = res.files
                         .flatMap { VideoProgressStore.parseTags(it.genre) }
                         .filter { it !in BUILT_IN_CATEGORIES }

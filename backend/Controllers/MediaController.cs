@@ -865,7 +865,6 @@ public class MediaController : ControllerBase
                 }
 
                 var normPath = _pathResolver.NormalizePath(s.Path);
-                var dbRootPath = _pathResolver.GetSourceRootDbPath(s);
                 var displayName = string.IsNullOrWhiteSpace(s.Name) ? normPath : s.Name;
 
                 rootList.Add(new
@@ -875,7 +874,7 @@ public class MediaController : ControllerBase
                     SourceId = s.Id,
                     Name = displayName,
                     Path = normPath,
-                    DbPath = dbRootPath,
+                    DbPath = "",
                     ParentPath = "",
                     Artist = "",
                     Album = "",

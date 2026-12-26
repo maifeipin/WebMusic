@@ -131,6 +131,95 @@ private data class CachedDirectoryPlaylist(
 )
 
 /**
+ * 视频模块按需懒加载状态机：
+ * - 音乐页冷启动（isVideoTabActive == false）时绝不触发任何视频网络请求（根目录、全库列表、NEXT_UP 均跳过）；
+ * - 首次切入视频「目录」Tab 仅加载根目录与 NEXT_UP，不提前拉取全库视频列表；
+ * - 首次切入视频「列表」Tab 才加载全库视频列表；
+ * - 切换账号或服务器时重置会话加载标记，保持懒加载语义。
+ */
+class VideoTabLazyLoadCoordinator {
+    var isVideoTabActive: Boolean = false
+        private set
+    var hasLoadedRootSources: Boolean = false
+        private set
+    var hasLoadedList: Boolean = false
+        private set
+
+    data class LoadDirectives(
+        val loadRootSources: Boolean = false,
+        val loadList: Boolean = false,
+        val resolveNextUp: Boolean = false
+    )
+
+    fun resetSession() {
+        hasLoadedRootSources = false
+        hasLoadedList = false
+    }
+
+    fun markRootSourcesLoaded() {
+        hasLoadedRootSources = true
+    }
+
+    fun markListLoaded() {
+        hasLoadedList = true
+    }
+
+    fun onSessionBound(
+        isAuthenticated: Boolean,
+        videoTabActive: Boolean,
+        currentRoute: VideoRoute
+    ): LoadDirectives {
+        isVideoTabActive = videoTabActive
+        resetSession()
+        if (!isAuthenticated || !videoTabActive) {
+            return LoadDirectives()
+        }
+        return directivesForRoute(currentRoute)
+    }
+
+    fun onVideoTabActiveChanged(
+        active: Boolean,
+        isAuthenticated: Boolean,
+        currentRoute: VideoRoute
+    ): LoadDirectives {
+        isVideoTabActive = active
+        if (!active || !isAuthenticated) {
+            return LoadDirectives()
+        }
+        return directivesForRoute(currentRoute)
+    }
+
+    fun onHomeTabSelected(
+        tab: VideoHomeTab,
+        isAuthenticated: Boolean
+    ): LoadDirectives {
+        if (!isAuthenticated || !isVideoTabActive) {
+            return LoadDirectives()
+        }
+        return directivesForRoute(VideoRoute.Home(tab))
+    }
+
+    private fun directivesForRoute(route: VideoRoute): LoadDirectives {
+        return when (route) {
+            is VideoRoute.Home -> when (route.tab) {
+                VideoHomeTab.DIRECTORY -> LoadDirectives(
+                    loadRootSources = !hasLoadedRootSources,
+                    loadList = false,
+                    resolveNextUp = true
+                )
+                VideoHomeTab.LIST -> LoadDirectives(
+                    loadRootSources = false,
+                    loadList = !hasLoadedList,
+                    resolveNextUp = false
+                )
+                VideoHomeTab.RECENT -> LoadDirectives()
+            }
+            is VideoRoute.Directory -> LoadDirectives()
+        }
+    }
+}
+
+/**
  * 解析目录页中点击视频时的真实播放上下文与初始候选列表：
  * - 目录内搜索激活时（自动递归查询子树），按视频实际所属目录构建播放上下文，避免误用外层父目录导致下一集错乱；
  * - 普通浏览时使用当前目录 ref、recursive 与 sortDescending，确保列表顺序与播放器连播顺序完全一致。
@@ -355,6 +444,7 @@ class VideoDirectoryCoordinator(
             recursive = recursive,
             fullPlaylist = emptyList(),
             highlightMediaId = null,
+            scrollToTopEventId = cur.scrollToTopEventId + 1,
             isLoading = true,
             error = null
         )
@@ -371,6 +461,7 @@ class VideoDirectoryCoordinator(
             sortDescending = !cur.sortDescending,
             fullPlaylist = emptyList(),
             highlightMediaId = null,
+            scrollToTopEventId = cur.scrollToTopEventId + 1,
             isLoading = true,
             error = null
         )

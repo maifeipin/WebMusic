@@ -72,4 +72,33 @@ class VideoNavStackTest {
         assertEquals(listOf("", "影视", "影视/儿童动画", "影视/儿童动画/超级飞侠第十季"), segments.map { it.normalizedPath })
         assertTrue(segments.all { it.sourceId == 5 })
     }
+
+    @Test
+    fun `source root and legacy path breadcrumb never duplicate source name`() {
+        val rootRef = DirectoryRef(
+            sourceId = 22,
+            path = "",
+            displayName = "DSM918-Media",
+            sourceName = "DSM918-Media"
+        )
+        assertEquals(listOf("DSM918-Media"), rootRef.breadcrumbSegments().map { it.displayName })
+        assertEquals(listOf(""), rootRef.breadcrumbSegments().map { it.normalizedPath })
+
+        val sharedataRef = DirectoryRef(
+            sourceId = 22,
+            path = "sharedata/MOVIE",
+            displayName = "MOVIE",
+            sourceName = "DSM918-Media"
+        )
+        assertEquals(listOf("DSM918-Media", "sharedata", "MOVIE"), sharedataRef.breadcrumbSegments().map { it.displayName })
+
+        // 历史路径即使 displayName 与 sourceName 同名，也不在子段重复显示源名
+        val legacySubRef = DirectoryRef(
+            sourceId = 22,
+            path = "media",
+            displayName = "DSM918-Media",
+            sourceName = "DSM918-Media"
+        )
+        assertEquals(listOf("DSM918-Media", "media"), legacySubRef.breadcrumbSegments().map { it.displayName })
+    }
 }

@@ -96,6 +96,15 @@ fun VideoDirectoryScreen(
         }
     }
 
+    // 仅在用户主动切换排序或递归开关并加载完成后回滚到列表顶部，不干扰搜索定位高亮与返回时的滚动位置
+    var handledScrollToTopEventId by remember(state.ref.stableKey) { mutableLongStateOf(state.scrollToTopEventId) }
+    LaunchedEffect(state.scrollToTopEventId, state.isLoading) {
+        if (state.scrollToTopEventId > handledScrollToTopEventId && !state.isLoading && state.error == null) {
+            handledScrollToTopEventId = state.scrollToTopEventId
+            listState.scrollToItem(0)
+        }
+    }
+
     // 从搜索定位进入目标视频（如第 300 集）后，自动滚动到目标行
     var scrolledToHighlightId by remember(state.ref.stableKey, state.highlightMediaId) { mutableStateOf<Int?>(null) }
     LaunchedEffect(state.videos, state.highlightMediaId) {

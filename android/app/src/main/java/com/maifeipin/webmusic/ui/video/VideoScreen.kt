@@ -189,7 +189,7 @@ fun VideoTabContainer(
                             onOpenRootSource = { node ->
                                 val ref = DirectoryRef(
                                     sourceId = node.sourceId,
-                                    path = node.dbPath ?: "",
+                                    path = "",
                                     displayName = node.name,
                                     parentPath = null,
                                     sourceName = node.name

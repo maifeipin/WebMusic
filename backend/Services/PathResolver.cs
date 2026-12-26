@@ -108,12 +108,13 @@ public class PathResolver
 
             if (string.IsNullOrEmpty(cleanPath))
             {
-                var rootDb = GetSourceRootDbPath(matched);
+                // Explicit sourceId with empty path always represents the complete root of that ScanSource,
+                // covering all historical/mixed ParentPath prefixes under this source (e.g. sharedata/ and media/).
                 return new ResolveResult
                 {
                     MatchedSource = matched,
-                    DbPath = rootDb,
-                    FrontendPrefix = NormalizePath(matched.Path)
+                    DbPath = string.Empty,
+                    FrontendPrefix = string.Empty
                 };
             }
 

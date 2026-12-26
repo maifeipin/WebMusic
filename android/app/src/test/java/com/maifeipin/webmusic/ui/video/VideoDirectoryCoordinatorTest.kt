@@ -9,6 +9,7 @@ import com.maifeipin.webmusic.core.player.KeyValueStore
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoPlaybackSource
 import com.maifeipin.webmusic.core.player.VideoWatchRepository
+import com.maifeipin.webmusic.ui.components.formatVideoPlayerSubtitle
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -712,5 +713,149 @@ class VideoDirectoryCoordinatorTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun `lazy load coordinator triggers zero video requests on music cold start and loads directory and list on first entry`() {
+        val lazy = VideoTabLazyLoadCoordinator()
+
+        // 1. 音乐页冷启动（isVideoTabActive = false）：根目录、列表、NEXT_UP 全部不触发
+        val coldStart = lazy.onSessionBound(
+            isAuthenticated = true,
+            videoTabActive = false,
+            currentRoute = VideoRoute.Home(VideoHomeTab.DIRECTORY)
+        )
+        assertFalse(coldStart.loadRootSources)
+        assertFalse(coldStart.loadList)
+        assertFalse(coldStart.resolveNextUp)
+
+        // 2. 首次切入视频 Tab（默认目录首页）：仅加载根目录与 NEXT_UP，绝不提前加载全库视频列表
+        val firstEnterVideo = lazy.onVideoTabActiveChanged(
+            active = true,
+            isAuthenticated = true,
+            currentRoute = VideoRoute.Home(VideoHomeTab.DIRECTORY)
+        )
+        assertTrue(firstEnterVideo.loadRootSources)
+        assertFalse(firstEnterVideo.loadList)
+        assertTrue(firstEnterVideo.resolveNextUp)
+        lazy.markRootSourcesLoaded()
+
+        // 3. 切回音乐页再回到视频页：根目录已加载不重复拉取，列表仍未加载
+        assertEquals(
+            VideoTabLazyLoadCoordinator.LoadDirectives(),
+            lazy.onVideoTabActiveChanged(false, true, VideoRoute.Home(VideoHomeTab.DIRECTORY))
+        )
+        val reEnterVideo = lazy.onVideoTabActiveChanged(
+            active = true,
+            isAuthenticated = true,
+            currentRoute = VideoRoute.Home(VideoHomeTab.DIRECTORY)
+        )
+        assertFalse(reEnterVideo.loadRootSources)
+        assertFalse(reEnterVideo.loadList)
+        assertTrue(reEnterVideo.resolveNextUp)
+
+        // 4. 首次切到「列表」子标签：此时才触发全库视频列表加载，不拉根目录/NEXT_UP
+        val firstEnterList = lazy.onHomeTabSelected(VideoHomeTab.LIST, isAuthenticated = true)
+        assertFalse(firstEnterList.loadRootSources)
+        assertTrue(firstEnterList.loadList)
+        assertFalse(firstEnterList.resolveNextUp)
+        lazy.markListLoaded()
+
+        // 5. 再次切回「列表」不重复加载
+        val secondEnterList = lazy.onHomeTabSelected(VideoHomeTab.LIST, isAuthenticated = true)
+        assertFalse(secondEnterList.loadList)
+
+        // 6. 停留在音乐页切换账号：重置状态但仍保持零网络请求，直到再次进入视频 Tab
+        val switchOnMusic = lazy.onSessionBound(
+            isAuthenticated = true,
+            videoTabActive = false,
+            currentRoute = VideoRoute.Home(VideoHomeTab.DIRECTORY)
+        )
+        assertFalse(switchOnMusic.loadRootSources)
+        assertFalse(switchOnMusic.loadList)
+        assertFalse(switchOnMusic.resolveNextUp)
+        assertFalse(lazy.hasLoadedRootSources)
+        assertFalse(lazy.hasLoadedList)
+    }
+
+    @Test
+    fun `scrollToTopEventId only increments on active sort or recursive toggles and never on locate or exit search`() = runBlocking {
+        val dirRef = DirectoryRef(sourceId = 22, path = "sharedata/MOVIE", displayName = "MOVIE")
+        val ep1 = video(1, "第01集", "sharedata/MOVIE", sourceId = 22)
+        val ep2 = video(2, "第02集", "sharedata/MOVIE", sourceId = 22)
+
+        var currentState: DirectoryViewState? = DirectoryViewState(ref = dirRef, highlightMediaId = 2)
+        val fake = FakeVideoDirectoryDataSource().apply {
+            onGetDirectory = { _, _, _, _ -> emptyList() }
+            onGetMediaFiles = { page, pageSize, _, _, _, _, _, sortDir, _ ->
+                val list = if (sortDir == "desc") listOf(ep2, ep1) else listOf(ep1, ep2)
+                PagedResult(total = list.size, page = page, pageSize = pageSize, files = list)
+            }
+            onGetDirectoryPlaylist = { srcId, path, rec, sortBy, sortDir ->
+                val list = if (sortDir == "desc") listOf(ep2, ep1) else listOf(ep1, ep2)
+                DirectoryPlaylistResponse(total = list.size, sourceId = srcId, path = path, recursive = rec, sortBy = sortBy, items = list)
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val coordinator = VideoDirectoryCoordinator(
+                scope = scope,
+                dataSource = fake,
+                ioDispatcher = Dispatchers.Unconfined,
+                readDirectoryState = { currentState },
+                writeDirectoryState = { currentState = it },
+                writeContinueWatchingNextUp = {}
+            )
+
+            // 首次进入 / 搜索定位不触发回顶事件（保留定位滚动）
+            coordinator.fetchDirectoryContent(currentState!!, targetPage = 1, locateMediaId = 2, loadFullPlaylist = true)
+            assertEquals(0L, currentState!!.scrollToTopEventId)
+
+            // 主动切换排序 -> 触发回顶事件 +1
+            coordinator.toggleSortOrder()
+            assertEquals(1L, currentState!!.scrollToTopEventId)
+
+            // 主动切换递归 -> 触发回顶事件 +1
+            coordinator.toggleRecursive(true)
+            assertEquals(2L, currentState!!.scrollToTopEventId)
+
+            // 搜索与退出搜索不触发强制回顶
+            currentState = currentState!!.copy(searchActive = true)
+            coordinator.applySearchQuery("01")
+            assertEquals(2L, currentState!!.scrollToTopEventId)
+            coordinator.exitSearch()
+            assertEquals(2L, currentState!!.scrollToTopEventId)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `formatVideoPlayerSubtitle trims ignores case for duplicates and filters blanks`() {
+        // 相同 artist 与 album 去重
+        assertEquals(
+            "第 1/20 集 • 九阴真经.全20集",
+            formatVideoPlayerSubtitle(0, 20, "九阴真经.全20集", "九阴真经.全20集")
+        )
+        // 首尾空格 + 忽略大小写判重
+        assertEquals(
+            "第 2/20 集 • Ancient Apocalypse",
+            formatVideoPlayerSubtitle(1, 20, "  Ancient Apocalypse  ", "ancient apocalypse")
+        )
+        // 过滤空字符串与纯空白，不再强塞「未知艺术家」
+        assertEquals(
+            "第 1/5 集",
+            formatVideoPlayerSubtitle(0, 5, "   ", null)
+        )
+        assertEquals(
+            "",
+            formatVideoPlayerSubtitle(0, 1, null, "   ")
+        )
+        // 两者不同且非空时均保留并去首尾空格
+        assertEquals(
+            "第 3/10 集 • 周杰伦 • 2025演唱会",
+            formatVideoPlayerSubtitle(2, 10, " 周杰伦 ", " 2025演唱会 ")
+        )
     }
 }

@@ -51,11 +51,14 @@ data class DirectoryRef(
             if (acc.isNotEmpty()) acc.append('/')
             acc.append(segment)
             val currentPath = acc.toString()
+            val useLeafDisplayName = index == parts.lastIndex &&
+                displayName.isNotBlank() &&
+                (sourceName.isNullOrBlank() || !displayName.equals(sourceName, ignoreCase = true) || segment.equals(sourceName, ignoreCase = true))
             result.add(
                 DirectoryRef(
                     sourceId = sourceId,
                     path = currentPath,
-                    displayName = if (index == parts.lastIndex && displayName.isNotBlank()) displayName else segment,
+                    displayName = if (useLeafDisplayName) displayName else segment,
                     parentPath = prev,
                     sourceName = sourceName
                 )

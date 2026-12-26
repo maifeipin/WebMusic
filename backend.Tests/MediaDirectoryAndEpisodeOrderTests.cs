@@ -475,4 +475,91 @@ public class MediaDirectoryAndEpisodeOrderTests
             Assert.Equal(3, cache.ComputeCount);
         }
     }
+
+    [Fact]
+    public async Task MixedHistoricalParentPathPrefixesUnderSameSource_ConsistentAcrossAllFourEndpointsAndLegacyWeb()
+    {
+        var (db, controller, _) = CreateSetup();
+        await using (db)
+        {
+            // 模拟真实生产场景：ScanSource 22 Path="DataSync/media"，库内并存 sharedata/...、media/... 与根直属视频
+            db.ScanSources.Add(new ScanSource { Id = 22, Name = "DSM918-Media", Path = "DataSync/media" });
+            db.MediaFiles.AddRange(
+                // sharedata 历史前缀（3 部视频 + 1 部已软删）
+                new MediaFile { Id = 101, ScanSourceId = 22, FilePath = "sharedata/MOVIE/Hot/Show.S01E01.mkv", ParentPath = "sharedata/MOVIE/Hot", Title = "Show E01", Duration = TimeSpan.FromMinutes(45) },
+                new MediaFile { Id = 102, ScanSourceId = 22, FilePath = "sharedata/MOVIE/Hot/Show.S01E02.mkv", ParentPath = "sharedata/MOVIE/Hot", Title = "Show E02", Duration = TimeSpan.FromMinutes(45) },
+                new MediaFile { Id = 103, ScanSourceId = 22, FilePath = "sharedata/MOVIE/Hot/Show.S01E03.mkv", ParentPath = "sharedata/MOVIE/Hot", Title = "Show E03", Duration = TimeSpan.FromMinutes(45) },
+                new MediaFile { Id = 104, ScanSourceId = 22, FilePath = "sharedata/MOVIE/Hot/Deleted.mkv", ParentPath = "sharedata/MOVIE/Hot", Title = "Deleted", IsDeleted = true },
+                // media 前缀（2 部视频 + 1 首音频）
+                new MediaFile { Id = 201, ScanSourceId = 22, FilePath = "media/video/mv/MV01.mp4", ParentPath = "media/video/mv", Title = "MV 01", Duration = TimeSpan.FromMinutes(4) },
+                new MediaFile { Id = 202, ScanSourceId = 22, FilePath = "media/video/mv/MV02.mp4", ParentPath = "media/video/mv", Title = "MV 02", Duration = TimeSpan.FromMinutes(4) },
+                new MediaFile { Id = 203, ScanSourceId = 22, FilePath = "media/music/song.flac", ParentPath = "media/music", Title = "Song", Duration = TimeSpan.FromMinutes(4) },
+                // 扫描源根目录直属视频（1 部）
+                new MediaFile { Id = 301, ScanSourceId = 22, FilePath = "root_demo.mp4", ParentPath = "", Title = "Root Demo", Duration = TimeSpan.FromMinutes(10) }
+            );
+            await db.SaveChangesAsync();
+
+            // 1. 根目录源列表：源 22 总计 6 部视频（3 + 2 + 1），DbPath 为 ""，Path 仍保留 "DataSync/media" 供旧 Web 兼容
+            var roots = SerializeOk(await controller.GetDirectory(path: "", mediaType: "video", foldersOnly: true));
+            Assert.Equal(1, roots.GetArrayLength());
+            var srcNode = roots[0];
+            Assert.Equal(22, srcNode.GetProperty("SourceId").GetInt32());
+            Assert.Equal(6, srcNode.GetProperty("Count").GetInt32());
+            Assert.Equal("", srcNode.GetProperty("DbPath").GetString());
+            Assert.Equal("DataSync/media", srcNode.GetProperty("Path").GetString());
+
+            // 2. 扫描源根目录（sourceId=22, path=""）四个接口一致性验证：子目录计数之和(2+3) + 根直属视频数(1) == 源总数(6)
+            var rootFolders = SerializeOk(await controller.GetDirectory(sourceId: 22, path: "", mediaType: "video", foldersOnly: true));
+            var folderCounts = rootFolders.EnumerateArray().ToDictionary(
+                x => x.GetProperty("Name").GetString()!,
+                x => x.GetProperty("Count").GetInt32());
+            Assert.Equal(2, folderCounts.Count);
+            Assert.Equal(2, folderCounts["media"]);
+            Assert.Equal(3, folderCounts["sharedata"]);
+
+            var rootDirectFiles = SerializeOk((await controller.GetFiles(sourceId: 22, path: "", recursive: false, mediaType: "video", sortBy: "episode")).Result!);
+            Assert.Equal(1, rootDirectFiles.GetProperty("total").GetInt32());
+            Assert.Equal(301, rootDirectFiles.GetProperty("files")[0].GetProperty("Id").GetInt32());
+            Assert.Equal(6, folderCounts.Values.Sum() + rootDirectFiles.GetProperty("total").GetInt32());
+
+            var rootRecursiveFiles = SerializeOk((await controller.GetFiles(sourceId: 22, path: "", recursive: true, mediaType: "video", sortBy: "path_episode")).Result!);
+            Assert.Equal(6, rootRecursiveFiles.GetProperty("total").GetInt32());
+
+            var rootDirectPlaylist = SerializeOk(await controller.GetDirectoryPlaylist(sourceId: 22, path: "", recursive: false, mediaType: "video"));
+            Assert.Equal(1, rootDirectPlaylist.GetProperty("total").GetInt32());
+            var rootRecursivePlaylist = SerializeOk(await controller.GetDirectoryPlaylist(sourceId: 22, path: "", recursive: true, mediaType: "video"));
+            Assert.Equal(6, rootRecursivePlaylist.GetProperty("total").GetInt32());
+
+            var rootDirectIds = SerializeOk((await controller.GetDirectoryIds(sourceId: 22, path: "", recursive: false, mediaType: "video")).Result!);
+            Assert.Equal(new[] { 301 }, rootDirectIds.EnumerateArray().Select(x => x.GetInt32()).ToArray());
+            var rootRecursiveIds = SerializeOk((await controller.GetDirectoryIds(sourceId: 22, path: "", recursive: true, mediaType: "video")).Result!);
+            Assert.Equal(6, rootRecursiveIds.GetArrayLength());
+
+            // 3. sharedata 与 media 两棵子树均可正常进入、搜索、拿选集与目录 ID
+            var sharedataFolders = SerializeOk(await controller.GetDirectory(sourceId: 22, path: "sharedata", mediaType: "video", foldersOnly: true));
+            Assert.Equal("MOVIE", sharedataFolders[0].GetProperty("Name").GetString());
+            Assert.Equal(3, sharedataFolders[0].GetProperty("Count").GetInt32());
+
+            var sharedataSearch = SerializeOk((await controller.GetFiles(sourceId: 22, path: "sharedata", recursive: true, search: "E02", mediaType: "video", sortBy: "path_episode")).Result!);
+            Assert.Equal(1, sharedataSearch.GetProperty("total").GetInt32());
+            Assert.Equal(102, sharedataSearch.GetProperty("files")[0].GetProperty("Id").GetInt32());
+
+            var sharedataPlaylist = SerializeOk(await controller.GetDirectoryPlaylist(sourceId: 22, path: "sharedata/MOVIE/Hot", recursive: false, mediaType: "video"));
+            Assert.Equal(new[] { 101, 102, 103 }, sharedataPlaylist.GetProperty("items").EnumerateArray().Select(x => x.GetProperty("Id").GetInt32()).ToArray());
+
+            var sharedataIds = SerializeOk((await controller.GetDirectoryIds(sourceId: 22, path: "sharedata", recursive: true, mediaType: "video", sortBy: "path_episode")).Result!);
+            Assert.Equal(new[] { 101, 102, 103 }, sharedataIds.EnumerateArray().Select(x => x.GetInt32()).ToArray());
+
+            var mediaPlaylist = SerializeOk(await controller.GetDirectoryPlaylist(sourceId: 22, path: "media/video/mv", recursive: false, mediaType: "video"));
+            Assert.Equal(new[] { 201, 202 }, mediaPlaylist.GetProperty("items").EnumerateArray().Select(x => x.GetProperty("Id").GetInt32()).ToArray());
+
+            var mediaIds = SerializeOk((await controller.GetDirectoryIds(sourceId: 22, path: "media", recursive: true, mediaType: "video", sortBy: "path_episode")).Result!);
+            Assert.Equal(new[] { 201, 202 }, mediaIds.EnumerateArray().Select(x => x.GetInt32()).ToArray());
+
+            // 4. 旧 Web 路径兼容性验证（不传 sourceId，沿用 node.Path = "DataSync/media"）
+            var legacyWebDir = SerializeOk(await controller.GetDirectory(path: "DataSync/media"));
+            var legacyNames = legacyWebDir.EnumerateArray().Select(x => x.GetProperty("Name").GetString()).OrderBy(x => x).ToArray();
+            Assert.Equal(new[] { "music", "video" }, legacyNames);
+        }
+    }
 }

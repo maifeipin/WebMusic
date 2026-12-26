@@ -778,9 +778,15 @@ fun MainAppScreen(
 
     val audioActiveFilterCount = listOfNotNull(audioSelectedQuality, audioSelectedFormat, audioSelectedGenre).size
 
-    // 视频模块绑定（随 serverUrl / username / token 切换自动隔离刷新）
+    var selectedTab by remember { mutableIntStateOf(0) } // 0: 最近播放, 1: 我的收藏, 2: 自建歌单, 3: 离线音乐, 4: 全部曲库, 5: MV视频
+
+    // 视频模块绑定（随 serverUrl / username / token 切换自动隔离刷新，非视频页冷启动绝不预拉取网络接口）
     LaunchedEffect(tokenManager.serverUrl, tokenManager.username, tokenManager.token) {
-        videoViewModel.bind(tokenManager)
+        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedTab == 5))
+    }
+    // 仅在真正进入「MV视频」Tab 时按需懒加载当前子页（目录/列表分别首次进入才拉取，音乐页零视频请求）
+    LaunchedEffect(selectedTab, tokenManager.token) {
+        videoViewModel.onVideoTabActiveChanged(selectedTab == 5)
     }
 
     var videoToEditTags by remember { mutableStateOf<MediaFileDto?>(null) }
@@ -1207,7 +1213,6 @@ fun MainAppScreen(
         },
         containerColor = DarkBackground
     ) { padding ->
-        var selectedTab by remember { mutableIntStateOf(0) } // 0: 最近播放, 1: 我的收藏, 2: 自建歌单, 3: 离线音乐, 4: 全部曲库, 5: MV视频
         // 将各 Tab 的列表滚动状态提升至外层，切换 Tab 后保持原有浏览位置
         val historyListState = rememberLazyListState()
         val favoritesListState = rememberLazyListState()
@@ -1344,7 +1349,6 @@ fun MainAppScreen(
                     selected = selectedTab == 5,
                     onClick = {
                         selectedTab = 5
-                        videoViewModel.refreshLocalStores(resolveNextUp = true)
                     },
                     text = {
                         Text(
@@ -2844,7 +2848,7 @@ fun MainAppScreen(
         loadFavoriteIds()
         val v = ++queryVersion
         executeQuery(1, null, append = false, v)
-        videoViewModel.bind(tokenManager)
+        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedTab == 5))
     }
 
     // 观察 Activity lifecycleScope 完成的 Pocket ID 回调结果（不会因重组取消兑换）
@@ -3114,7 +3118,7 @@ fun MainAppScreen(
                     videoViewModel.refreshLocalStores(resolveNextUp = false)
                 },
                 onWatchCompletionChanged = {
-                    videoViewModel.refreshLocalStores(resolveNextUp = true)
+                    videoViewModel.refreshLocalStores(resolveNextUp = (selectedTab == 5))
                 },
                 onDismiss = {
                     activeVideoSong = null
@@ -3122,7 +3126,7 @@ fun MainAppScreen(
                     activeVideoPlaylist = emptyList()
                     activeVideoContext = null
                     activeVideoStartFromBeginning = false
-                    videoViewModel.refreshLocalStores(resolveNextUp = true)
+                    videoViewModel.refreshLocalStores(resolveNextUp = (selectedTab == 5))
                 }
             )
         }
