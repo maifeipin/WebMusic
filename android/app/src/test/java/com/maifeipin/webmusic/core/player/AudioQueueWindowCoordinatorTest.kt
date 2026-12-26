@@ -172,7 +172,9 @@ class AudioQueueWindowCoordinatorTest {
         coordinator.startSession((1..30).toList(), startSongId = 1)!!
         assertEquals(10, coordinator.activeWindowSize)
 
-        coordinator.onItemInsertedAt(2, song(999))
+        val insertOut = coordinator.onItemInsertedAt(2, song(999), currentPlayerIndex = 1, currentPlayerItemCount = 10)
+        assertTrue(insertOut.accepted)
+        assertEquals(0, insertOut.evictCount)
         assertEquals(11, coordinator.activeWindowSize)
         assertEquals(31, coordinator.totalCount)
         assertEquals(999, coordinator.allIds[2])
@@ -181,6 +183,33 @@ class AudioQueueWindowCoordinatorTest {
         assertEquals(10, coordinator.activeWindowSize)
         assertEquals(30, coordinator.totalCount)
         assertEquals(3, coordinator.allIds[2])
+    }
+
+    @Test
+    fun manualInsertAtMaxWindowSizeStrictlyEnforces240Cap() {
+        val coordinator = AudioQueueWindowCoordinator(
+            initialWindowSize = 240,
+            chunkSize = 50,
+            leadingPadding = 15,
+            prefetchThreshold = 15,
+            maxWindowSize = 240
+        )
+        coordinator.startSession((1..500).toList(), startSongId = 1)!!
+        assertEquals(240, coordinator.activeWindowSize)
+
+        // Insert while near head (current=2, insert=3): must evict from TAIL so activeWindowSize remains 240
+        val outTail = coordinator.onItemInsertedAt(3, song(9001), currentPlayerIndex = 2, currentPlayerItemCount = 240)
+        assertTrue(outTail.accepted)
+        assertEquals(AudioQueueWindowCoordinator.Direction.TAIL, outTail.evictDirection)
+        assertEquals(1, outTail.evictCount)
+        assertEquals(240, coordinator.activeWindowSize)
+
+        // Insert while near tail (current=238, insert=239): must evict from HEAD so activeWindowSize remains 240
+        val outHead = coordinator.onItemInsertedAt(239, song(9002), currentPlayerIndex = 238, currentPlayerItemCount = 240)
+        assertTrue(outHead.accepted)
+        assertEquals(AudioQueueWindowCoordinator.Direction.HEAD, outHead.evictDirection)
+        assertEquals(1, outHead.evictCount)
+        assertEquals(240, coordinator.activeWindowSize)
     }
 
     @Test

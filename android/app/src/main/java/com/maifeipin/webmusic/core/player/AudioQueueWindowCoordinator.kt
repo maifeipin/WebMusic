@@ -1,6 +1,7 @@
 package com.maifeipin.webmusic.core.player
 
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import kotlin.random.Random
 
 /**
  * 窗口化音频队列只读状态快照（供服务日志与 UI 展示总曲目与当前窗口区间）。
@@ -11,14 +12,16 @@ data class AudioQueueWindowSnapshot(
     val windowStart: Int = 0,
     val windowEnd: Int = 0,
     val hasMoreHead: Boolean = false,
-    val hasMoreTail: Boolean = false
+    val hasMoreTail: Boolean = false,
+    val isShuffleEnabled: Boolean = false
 )
 
 /**
- * 轻量级 ID 索引**有限滑动窗口**音频播放队列协调器（阶段 2.2）：
- * - 完整有序曲目序列仅以 `List<Int>` 持有，避免十万级 DTO/MediaItem 内存峰值；
+ * 轻量级 ID 索引**有限滑动窗口**音频播放队列协调器（阶段 2.2 增强）：
+ * - 完整有序曲目序列以 `originalIds` + `mutableAllIds` 仅持有 `List<Int>`，避免十万级 DTO/MediaItem 内存峰值；
  * - 初始注入活跃窗口（默认 80 首），接近头/尾边界按 `chunkSize`（默认 50 首）双向扩展；
- * - 超过 `maxWindowSize`（默认 240 首）时自动从对端淘汰远端条目，保证 ExoPlayer 活跃 MediaItem 恒定有界；
+ * - 自动扩展与手动「下一首播放」插播统一受 `maxWindowSize`（默认 240 首）严格约束，自动从安全远端淘汰；
+ * - 全局随机播放与全局列表循环覆盖完整 ID 集合（而非仅限当前 240 首窗口）；
  * - 严格维护不变量：`player.mediaItemCount == windowEnd - windowStart`，且弱网失败绝不推进边界、不永久跳过曲目。
  */
 class AudioQueueWindowCoordinator(
@@ -58,6 +61,20 @@ class AudioQueueWindowCoordinator(
         val ids: List<Int>
     )
 
+    /**
+     * 围绕当前正在播放曲目无缝重排窗口（用于全局随机开/关切换，不打断当前播放）。
+     */
+    data class RewindowPlan(
+        val sessionVersion: Long,
+        val shuffleEnabled: Boolean,
+        val windowStart: Int,
+        val windowEnd: Int,
+        val anchorGlobalIndex: Int,
+        val anchorSongId: Int,
+        val beforeIds: List<Int>,
+        val afterIds: List<Int>
+    )
+
     data class CommitOutcome(
         val accepted: Boolean,
         val evictDirection: Direction? = null,
@@ -67,9 +84,16 @@ class AudioQueueWindowCoordinator(
     var sessionVersion: Long = 0L
         private set
 
+    private val originalIds = mutableListOf<Int>()
     private val mutableAllIds = mutableListOf<Int>()
     val allIds: List<Int>
         get() = mutableAllIds
+
+    val orderedOriginalIds: List<Int>
+        get() = originalIds
+
+    var isShuffleEnabled: Boolean = false
+        private set
 
     var windowStart: Int = 0
         private set
@@ -100,12 +124,15 @@ class AudioQueueWindowCoordinator(
         windowStart = windowStart,
         windowEnd = windowEnd,
         hasMoreHead = hasMoreHead,
-        hasMoreTail = hasMoreTail
+        hasMoreTail = hasMoreTail,
+        isShuffleEnabled = isShuffleEnabled
     )
 
     fun reset(): Long {
         sessionVersion++
+        originalIds.clear()
         mutableAllIds.clear()
+        isShuffleEnabled = false
         windowStart = 0
         windowEnd = 0
         inFlightDirection = null
@@ -115,11 +142,14 @@ class AudioQueueWindowCoordinator(
 
     /**
      * 使用完整有序 ID 列表初始化窗口计划，并预填充已加载页面的曲目元数据缓存，避免重复请求。
+     * 若启动时已处于全局随机模式，直接基于全量 ID 集合生成全局随机播放序列。
      */
     fun startSession(
         orderedIds: List<Int>,
         startSongId: Int? = null,
-        seedSongs: List<MediaFileDto> = emptyList()
+        seedSongs: List<MediaFileDto> = emptyList(),
+        shuffleEnabled: Boolean = false,
+        random: Random = Random.Default
     ): InitialWindowPlan? {
         val uniqueIds = orderedIds.distinct()
         if (uniqueIds.isEmpty()) {
@@ -128,38 +158,144 @@ class AudioQueueWindowCoordinator(
         }
 
         val version = ++sessionVersion
+        originalIds.clear()
+        originalIds.addAll(uniqueIds)
         mutableAllIds.clear()
-        mutableAllIds.addAll(uniqueIds)
+        isShuffleEnabled = shuffleEnabled
         inFlightDirection = null
         metadataCache.clear()
         seedSongs.forEach { putMetadata(it) }
 
-        val startGlobalIndex = startSongId?.let { id ->
-            mutableAllIds.indexOf(id).takeIf { it >= 0 }
-        } ?: 0
+        val startGlobalIndex: Int
+        if (shuffleEnabled) {
+            val anchorId = startSongId?.takeIf { it in originalIds }
+                ?: originalIds[random.nextInt(originalIds.size)]
+            val rest = originalIds.filter { it != anchorId }.shuffled(random)
+            mutableAllIds.add(anchorId)
+            mutableAllIds.addAll(rest)
+            startGlobalIndex = 0
+        } else {
+            mutableAllIds.addAll(originalIds)
+            startGlobalIndex = startSongId?.let { id ->
+                mutableAllIds.indexOf(id).takeIf { it >= 0 }
+            } ?: 0
+        }
 
-        val start = (startGlobalIndex - leadingPadding).coerceAtLeast(0)
-        val boundedInitial = minOf(initialWindowSize, maxWindowSize)
-        val end = (start + boundedInitial).coerceAtMost(mutableAllIds.size)
-        windowStart = start
-        windowEnd = end
-
-        return InitialWindowPlan(
-            sessionVersion = version,
-            windowStart = start,
-            windowEnd = end,
-            windowIds = mutableAllIds.subList(start, end).toList(),
-            localStartIndex = startGlobalIndex - start,
-            totalCount = mutableAllIds.size
-        )
+        return buildInitialPlanForGlobalIndex(version, startGlobalIndex)
     }
 
     /**
-     * 初始窗口水化完成后对齐真实可播音频 ID（移除已删除/视频条目），确保 `windowEnd - windowStart == validIds.size`。
+     * 全局首尾跳转（用于列表循环 #1052 → #1 / #1 → #1052 或全局随机新周期重排）。
+     */
+    fun planJumpToGlobalIndex(
+        targetGlobalIndex: Int,
+        reshuffleIfShuffleEnabled: Boolean = false,
+        random: Random = Random.Default
+    ): InitialWindowPlan? {
+        if (mutableAllIds.isEmpty()) return null
+        val version = ++sessionVersion
+        inFlightDirection = null
+
+        if (isShuffleEnabled && reshuffleIfShuffleEnabled && originalIds.size > 1) {
+            val lastPlayedId = mutableAllIds.lastOrNull()
+            val reshuffled = originalIds.shuffled(random).toMutableList()
+            // 避免新一轮随机第一首与刚播完的最后一首重复
+            if (lastPlayedId != null && reshuffled.firstOrNull() == lastPlayedId && reshuffled.size > 1) {
+                val swapIdx = 1 + random.nextInt(reshuffled.size - 1)
+                val tmp = reshuffled[0]
+                reshuffled[0] = reshuffled[swapIdx]
+                reshuffled[swapIdx] = tmp
+            }
+            mutableAllIds.clear()
+            mutableAllIds.addAll(reshuffled)
+        }
+
+        val safeIdx = targetGlobalIndex.coerceIn(0, mutableAllIds.lastIndex)
+        return buildInitialPlanForGlobalIndex(version, safeIdx)
+    }
+
+    /**
+     * 切换全局随机开关：围绕当前正在播放的曲目重建全量序列与活跃窗口，避免打断当前播放。
+     * 返回 null 表示无需重排（未激活或状态无变化，或当前曲目不在索引中需走整窗跳转）。
+     */
+    fun planShuffleToggle(
+        enabled: Boolean,
+        currentSongId: Int?,
+        random: Random = Random.Default
+    ): RewindowPlan? {
+        if (!isActive || enabled == isShuffleEnabled) return null
+        val anchorId = currentSongId?.takeIf { it in originalIds } ?: return null
+
+        val version = ++sessionVersion
+        inFlightDirection = null
+        isShuffleEnabled = enabled
+
+        val boundedInitial = minOf(initialWindowSize, maxWindowSize, originalIds.size)
+        mutableAllIds.clear()
+
+        return if (enabled) {
+            mutableAllIds.add(anchorId)
+            val rest = originalIds.filter { it != anchorId }.shuffled(random)
+            mutableAllIds.addAll(rest)
+            windowStart = 0
+            windowEnd = boundedInitial
+            RewindowPlan(
+                sessionVersion = version,
+                shuffleEnabled = true,
+                windowStart = windowStart,
+                windowEnd = windowEnd,
+                anchorGlobalIndex = 0,
+                anchorSongId = anchorId,
+                beforeIds = emptyList(),
+                afterIds = if (windowEnd > 1) mutableAllIds.subList(1, windowEnd).toList() else emptyList()
+            )
+        } else {
+            mutableAllIds.addAll(originalIds)
+            val anchorIdx = mutableAllIds.indexOf(anchorId).coerceAtLeast(0)
+            val idealStart = (anchorIdx - leadingPadding).coerceAtLeast(0)
+            val maxStart = (mutableAllIds.size - boundedInitial).coerceAtLeast(0)
+            val start = minOf(idealStart, maxStart)
+            val end = (start + boundedInitial).coerceAtMost(mutableAllIds.size)
+            windowStart = start
+            windowEnd = end
+            RewindowPlan(
+                sessionVersion = version,
+                shuffleEnabled = false,
+                windowStart = start,
+                windowEnd = end,
+                anchorGlobalIndex = anchorIdx,
+                anchorSongId = anchorId,
+                beforeIds = mutableAllIds.subList(start, anchorIdx).toList(),
+                afterIds = if (anchorIdx + 1 < end) mutableAllIds.subList(anchorIdx + 1, end).toList() else emptyList()
+            )
+        }
+    }
+
+    /**
+     * 初始窗口（或全局首尾跳转窗口）水化完成后对齐真实可播音频 ID，确保 `windowEnd - windowStart == validIds.size`。
      */
     fun finalizeInitialWindow(plan: InitialWindowPlan, validIds: List<Int>): Boolean {
         if (plan.sessionVersion != sessionVersion) return false
         val validSet = validIds.toHashSet()
+        val removedCount = removeInvalidIdsInRange(plan.windowStart, plan.windowEnd, validSet)
+        windowEnd = (plan.windowEnd - removedCount).coerceIn(windowStart, mutableAllIds.size)
+        return true
+    }
+
+    /**
+     * 全局随机切换后对齐围绕当前锚点前后水化的有效曲目，严格保持 `windowEnd - windowStart == before + 1 + after`。
+     */
+    fun finalizeRewindow(
+        plan: RewindowPlan,
+        validBeforeIds: List<Int>,
+        validAfterIds: List<Int>
+    ): Boolean {
+        if (plan.sessionVersion != sessionVersion) return false
+        val validSet = HashSet<Int>(validBeforeIds.size + validAfterIds.size + 1).apply {
+            add(plan.anchorSongId)
+            addAll(validBeforeIds)
+            addAll(validAfterIds)
+        }
         val removedCount = removeInvalidIdsInRange(plan.windowStart, plan.windowEnd, validSet)
         windowEnd = (plan.windowEnd - removedCount).coerceIn(windowStart, mutableAllIds.size)
         return true
@@ -177,14 +313,22 @@ class AudioQueueWindowCoordinator(
     }
 
     fun missingMetadataIds(ids: List<Int>): List<Int> =
-        ids.filter { !metadataCache.containsKey(it) }
+        ids.filter { metadataCache[it] == null }
 
     /**
      * 结合本地缓存与按需批量拉取结果，严格按输入顺序输出可播放音频曲目。
+     * 先快照本次命中的缓存条目再写入新拉取结果，防止满容 LRU 缓存自我淘汰刚命中的同批曲目。
      */
     fun resolveOrderedSongs(ids: List<Int>, fetched: List<MediaFileDto> = emptyList()): List<MediaFileDto> {
-        fetched.forEach { putMetadata(it) }
-        return ids.mapNotNull { id -> metadataCache[id]?.takeIf { !it.isVideo() } }
+        val localById = HashMap<Int, MediaFileDto>(ids.size + fetched.size)
+        for (id in ids) {
+            metadataCache[id]?.let { localById[id] = it }
+        }
+        for (song in fetched) {
+            localById[song.id] = song
+            putMetadata(song)
+        }
+        return ids.mapNotNull { id -> localById[id]?.takeIf { !it.isVideo() } }
     }
 
     /**
@@ -301,18 +445,116 @@ class AudioQueueWindowCoordinator(
         if (!isActive) return
         val globalIdx = windowStart + playerIndex
         if (globalIdx in windowStart until windowEnd && globalIdx in mutableAllIds.indices) {
-            mutableAllIds.removeAt(globalIdx)
+            val removedId = mutableAllIds.removeAt(globalIdx)
+            if (removedId !in mutableAllIds) {
+                originalIds.remove(removedId)
+            }
             windowEnd = (windowEnd - 1).coerceAtLeast(windowStart)
         }
     }
 
-    /** 手动向播放器队列插入「下一首播放」时，同步维护完整索引、元数据缓存与窗口边界不变量。 */
-    fun onItemInsertedAt(playerIndex: Int, song: MediaFileDto) {
+    /**
+     * 手动向播放器队列插入「下一首播放」时，统一纳入 [maxWindowSize] 窗口容量管理：
+     * - 插入后若活跃窗口超过上限（240），自动从安全远端（头部或尾部）淘汰溢出条目；
+     * - 绝不淘汰正在播放的当前曲目 (`currentPlayerIndex`) 或刚插入的下一首 (`playerIndex`)，保证播放零中断。
+     */
+    fun onItemInsertedAt(
+        playerIndex: Int,
+        song: MediaFileDto,
+        currentPlayerIndex: Int = (playerIndex - 1).coerceAtLeast(0),
+        currentPlayerItemCount: Int = activeWindowSize
+    ): CommitOutcome {
         putMetadata(song)
-        if (!isActive) return
-        val globalIdx = (windowStart + playerIndex).coerceIn(windowStart, windowEnd)
+        if (!isActive) return CommitOutcome(accepted = true)
+
+        val safeInsertLocal = playerIndex.coerceIn(0, currentPlayerItemCount)
+        val globalIdx = (windowStart + safeInsertLocal).coerceIn(windowStart, windowEnd)
         mutableAllIds.add(globalIdx, song.id)
+        if (song.id !in originalIds) {
+            val anchorGlobal = (windowStart + currentPlayerIndex).coerceIn(0, mutableAllIds.lastIndex)
+            val anchorId = mutableAllIds.getOrNull(anchorGlobal)
+            val origPos = anchorId?.let { originalIds.indexOf(it).takeIf { i -> i >= 0 } }
+            if (origPos != null) {
+                originalIds.add((origPos + 1).coerceAtMost(originalIds.size), song.id)
+            } else {
+                originalIds.add(song.id)
+            }
+        }
         windowEnd++
+
+        val projectedCount = currentPlayerItemCount + 1
+        val overflow = (projectedCount - maxWindowSize).coerceAtLeast(0)
+        if (overflow <= 0) {
+            return CommitOutcome(accepted = true)
+        }
+
+        // 计算插入后当前曲目与刚插播曲目所在的保护区间 [protectedLow, protectedHigh]
+        val shiftedCurrent = if (safeInsertLocal <= currentPlayerIndex) currentPlayerIndex + 1 else currentPlayerIndex
+        val protectedLow = minOf(shiftedCurrent, safeInsertLocal)
+        val protectedHigh = maxOf(shiftedCurrent, safeInsertLocal)
+
+        val safeHeadSoft = (protectedLow - leadingPadding).coerceAtLeast(0)
+        val safeTailSoft = (projectedCount - 1 - protectedHigh - prefetchThreshold).coerceAtLeast(0)
+        val safeHeadHard = protectedLow.coerceAtLeast(0)
+        val safeTailHard = (projectedCount - 1 - protectedHigh).coerceAtLeast(0)
+
+        val evictDir: Direction?
+        val evictCount: Int
+        when {
+            safeHeadSoft >= safeTailSoft && safeHeadSoft >= overflow -> {
+                evictDir = Direction.HEAD
+                evictCount = overflow
+            }
+            safeTailSoft >= overflow -> {
+                evictDir = Direction.TAIL
+                evictCount = overflow
+            }
+            safeHeadHard >= safeTailHard && safeHeadHard > 0 -> {
+                evictDir = Direction.HEAD
+                evictCount = minOf(overflow, safeHeadHard)
+            }
+            safeTailHard > 0 -> {
+                evictDir = Direction.TAIL
+                evictCount = minOf(overflow, safeTailHard)
+            }
+            else -> {
+                evictDir = null
+                evictCount = 0
+            }
+        }
+
+        if (evictCount > 0) {
+            when (evictDir) {
+                Direction.HEAD -> windowStart = (windowStart + evictCount).coerceAtMost(windowEnd)
+                Direction.TAIL -> windowEnd = (windowEnd - evictCount).coerceAtLeast(windowStart)
+                null -> Unit
+            }
+        }
+
+        return CommitOutcome(
+            accepted = true,
+            evictDirection = evictDir,
+            evictCount = evictCount
+        )
+    }
+
+    private fun buildInitialPlanForGlobalIndex(version: Long, startGlobalIndex: Int): InitialWindowPlan {
+        val boundedInitial = minOf(initialWindowSize, maxWindowSize, mutableAllIds.size)
+        val idealStart = (startGlobalIndex - leadingPadding).coerceAtLeast(0)
+        val maxStart = (mutableAllIds.size - boundedInitial).coerceAtLeast(0)
+        val start = minOf(idealStart, maxStart)
+        val end = (start + boundedInitial).coerceAtMost(mutableAllIds.size)
+        windowStart = start
+        windowEnd = end
+
+        return InitialWindowPlan(
+            sessionVersion = version,
+            windowStart = start,
+            windowEnd = end,
+            windowIds = mutableAllIds.subList(start, end).toList(),
+            localStartIndex = (startGlobalIndex - start).coerceIn(0, (end - start - 1).coerceAtLeast(0)),
+            totalCount = mutableAllIds.size
+        )
     }
 
     private fun removeInvalidIdsInRange(rangeStart: Int, rangeEnd: Int, validSet: Set<Int>): Int {
@@ -320,8 +562,10 @@ class AudioQueueWindowCoordinator(
         val safeEnd = rangeEnd.coerceIn(safeStart, mutableAllIds.size)
         var removed = 0
         for (idx in safeEnd - 1 downTo safeStart) {
-            if (mutableAllIds[idx] !in validSet) {
+            val id = mutableAllIds[idx]
+            if (id !in validSet) {
                 mutableAllIds.removeAt(idx)
+                originalIds.remove(id)
                 removed++
             }
         }

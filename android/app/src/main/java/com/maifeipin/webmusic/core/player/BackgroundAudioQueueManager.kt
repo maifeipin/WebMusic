@@ -24,15 +24,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.random.Random
 
 /**
  * 抽象播放器队列端口：生产环境直连 PlaybackService 持有的 ExoPlayer，单测注入纯 JVM 假播放器，
- * 彻底解耦 Activity 生命周期，确保后台销毁 Activity 后依然可靠执行滑动窗口扩展与淘汰。
+ * 彻底解耦 Activity 生命周期，确保后台销毁 Activity 后依然可靠执行滑动窗口扩展、淘汰、全局循环与全局随机。
  */
 interface AudioQueuePlayerPort<TItem> {
     val currentIndex: Int
     val itemCount: Int
     val isPlaying: Boolean
+    val currentMediaId: String?
     fun setItemsAndPlay(items: List<TItem>, startIndex: Int)
     fun appendTail(items: List<TItem>)
     fun prependHead(items: List<TItem>)
@@ -40,6 +42,8 @@ interface AudioQueuePlayerPort<TItem> {
     fun removeTail(count: Int)
     fun insertAt(index: Int, item: TItem)
     fun removeAt(index: Int)
+    fun replaceSurroundingItems(beforeItems: List<TItem>, afterItems: List<TItem>)
+    fun setNativePlaybackMode(repeatMode: Int, shuffleEnabled: Boolean)
 }
 
 /**
@@ -57,11 +61,11 @@ class Media3AudioQueuePlayerPort(
     override val isPlaying: Boolean
         get() = player.isPlaying || player.playWhenReady
 
+    override val currentMediaId: String?
+        get() = player.currentMediaItem?.mediaId
+
     override fun setItemsAndPlay(items: List<MediaItem>, startIndex: Int) {
         if (items.isEmpty()) return
-        if (player.repeatMode == Player.REPEAT_MODE_OFF && !player.shuffleModeEnabled) {
-            player.repeatMode = Player.REPEAT_MODE_ALL
-        }
         player.setMediaItems(items, startIndex.coerceIn(0, items.lastIndex), 0L)
         player.prepare()
         player.play()
@@ -104,13 +108,40 @@ class Media3AudioQueuePlayerPort(
             player.removeMediaItem(index)
         }
     }
+
+    override fun replaceSurroundingItems(beforeItems: List<MediaItem>, afterItems: List<MediaItem>) {
+        if (player.mediaItemCount == 0) return
+        val cur = player.currentMediaItemIndex.coerceIn(0, player.mediaItemCount - 1)
+        if (cur + 1 < player.mediaItemCount) {
+            player.removeMediaItems(cur + 1, player.mediaItemCount)
+        }
+        if (cur > 0) {
+            player.removeMediaItems(0, cur)
+        }
+        if (beforeItems.isNotEmpty()) {
+            player.addMediaItems(0, beforeItems)
+        }
+        if (afterItems.isNotEmpty()) {
+            player.addMediaItems(afterItems)
+        }
+    }
+
+    override fun setNativePlaybackMode(repeatMode: Int, shuffleEnabled: Boolean) {
+        if (player.repeatMode != repeatMode) {
+            player.repeatMode = repeatMode
+        }
+        if (player.shuffleModeEnabled != shuffleEnabled) {
+            player.shuffleModeEnabled = shuffleEnabled
+        }
+    }
 }
 
 /**
- * 播放服务级后台音频队列管理器（阶段 2.2）：
+ * 播放服务级后台音频队列管理器（阶段 2.2 完整版）：
  * 1. 由 PlaybackService 持有，完全脱离 MainActivity 生命周期；
- * 2. 负责轻量 ID 索引起播、有限滑动窗口双向扩展与远端淘汰；
- * 3. 弱网/断网导致扩展失败时不跳过缺失曲目，记录待恢复状态并在切歌、恢复播放或退避重试时自动补齐。
+ * 2. 负责轻量 ID 索引起播、有限滑动窗口双向扩展、对端淘汰与手动插播容量严控（<= 240）；
+ * 3. 基于完整 ID 索引管理全局列表循环（#1052 → #1 / #1 → #1052）与全局随机播放（覆盖全量曲目）；
+ * 4. 弱网/断网导致扩展失败时不跳过缺失曲目，记录待恢复状态并在切歌、恢复播放或退避重试时自动补齐。
  */
 class BackgroundAudioQueueManager<TItem>(
     private val serviceScope: CoroutineScope,
@@ -120,6 +151,7 @@ class BackgroundAudioQueueManager<TItem>(
     private val coordinator: AudioQueueWindowCoordinator = AudioQueueWindowCoordinator(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val retryDelayMs: Long = 5_000L,
+    private val random: Random = Random.Default,
     private val onQueueMutated: () -> Unit = {}
 ) {
     companion object {
@@ -129,9 +161,19 @@ class BackgroundAudioQueueManager<TItem>(
     private var startJob: Job? = null
     private var expandJob: Job? = null
     private var retryJob: Job? = null
+    private var modeJob: Job? = null
+    private var jumpJob: Job? = null
 
     @Volatile
     private var hasPendingRetry: Boolean = false
+
+    @Volatile
+    var logicalRepeatMode: Int = Player.REPEAT_MODE_ALL
+        private set
+
+    @Volatile
+    var logicalShuffleEnabled: Boolean = false
+        private set
 
     private val _windowState = MutableStateFlow(AudioQueueWindowSnapshot())
     val windowState: StateFlow<AudioQueueWindowSnapshot> = _windowState.asStateFlow()
@@ -139,16 +181,126 @@ class BackgroundAudioQueueManager<TItem>(
     val currentSnapshot: AudioQueueWindowSnapshot
         get() = coordinator.snapshot()
 
+    val isWindowedActive: Boolean
+        get() = coordinator.isActive
+
+    fun isPartialWindow(): Boolean =
+        coordinator.isActive && (coordinator.hasMoreHead || coordinator.hasMoreTail)
+
     fun reset() {
         startJob?.cancel()
         expandJob?.cancel()
         retryJob?.cancel()
+        modeJob?.cancel()
+        jumpJob?.cancel()
         startJob = null
         expandJob = null
         retryJob = null
+        modeJob = null
+        jumpJob = null
         hasPendingRetry = false
         coordinator.reset()
         publishState()
+    }
+
+    /**
+     * 统一设置逻辑播放模式（由 PlaybackService ForwardingPlayer 或测试驱动）：
+     * - 非窗口化队列直接透传至底层 ExoPlayer；
+     * - 窗口化队列下由本管理器基于完整 ID 索引实现全局随机与全局首尾循环。
+     */
+    fun setPlaybackMode(repeatMode: Int, shuffleEnabled: Boolean) {
+        val shuffleChanged = shuffleEnabled != logicalShuffleEnabled
+        logicalRepeatMode = repeatMode
+        logicalShuffleEnabled = shuffleEnabled
+
+        if (!coordinator.isActive) {
+            playerPort.setNativePlaybackMode(repeatMode, shuffleEnabled)
+            return
+        }
+
+        syncNativePlaybackMode()
+        if (shuffleChanged && shuffleEnabled != coordinator.isShuffleEnabled) {
+            applyGlobalShuffle(shuffleEnabled)
+        }
+    }
+
+    /** 当前是否允许通过「下一首」跨全局首尾循环或继续向尾部加载。 */
+    fun hasGlobalNext(): Boolean {
+        if (!coordinator.isActive || coordinator.totalCount == 0) return false
+        if (playerPort.currentIndex < playerPort.itemCount - 1) return true
+        if (coordinator.hasMoreTail) return true
+        return logicalRepeatMode == Player.REPEAT_MODE_ALL
+    }
+
+    /** 当前是否允许通过「上一首」跨全局首尾循环或继续向头部加载。 */
+    fun hasGlobalPrevious(): Boolean {
+        if (!coordinator.isActive || coordinator.totalCount == 0) return false
+        if (playerPort.currentIndex > 0) return true
+        if (coordinator.hasMoreHead) return true
+        return logicalRepeatMode == Player.REPEAT_MODE_ALL
+    }
+
+    /**
+     * 拦截「下一首」：当处于局部窗口末尾（如 #1052 位于 [812,1052)）时，
+     * 阻止 ExoPlayer 原生回绕至窗口头部 #813，改为异步全局回绕至第 1 首（或新随机轮次）。
+     * @return true 表示已由后台队列管理器接管；false 表示交回 ExoPlayer 执行普通窗口内切歌。
+     */
+    fun handleSeekNext(): Boolean {
+        if (!coordinator.isActive || coordinator.totalCount == 0) return false
+        if (playerPort.currentIndex < playerPort.itemCount - 1) return false
+
+        if (coordinator.hasMoreTail) {
+            // 弱网导致尾部尚未及时预取完成：立即触发扩展，避免误回绕
+            onPlayerPositionChanged()
+            return true
+        }
+
+        if (logicalRepeatMode == Player.REPEAT_MODE_ALL) {
+            if (coordinator.hasMoreHead || logicalShuffleEnabled) {
+                jumpToGlobalIndexInternal(
+                    targetGlobalIndex = 0,
+                    reshuffleIfShuffleEnabled = logicalShuffleEnabled,
+                    reason = "GLOBAL_WRAP_START"
+                )
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * 拦截「上一首」：当处于局部窗口首曲（如 #1 位于 [0,240)）且尾部还有未加载曲目时，
+     * 改为异步全局回绕至全量最后一首（#1052），而不是窗口尾部 #240。
+     */
+    fun handleSeekPrevious(): Boolean {
+        if (!coordinator.isActive || coordinator.totalCount == 0) return false
+        if (playerPort.currentIndex > 0) return false
+
+        if (coordinator.hasMoreHead) {
+            onPlayerPositionChanged()
+            return true
+        }
+
+        if (logicalRepeatMode == Player.REPEAT_MODE_ALL && coordinator.hasMoreTail) {
+            jumpToGlobalIndexInternal(
+                targetGlobalIndex = coordinator.totalCount - 1,
+                reshuffleIfShuffleEnabled = false,
+                reason = "GLOBAL_WRAP_END"
+            )
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 当 ExoPlayer 播放至窗口末曲自然结束（STATE_ENDED）时由 PlaybackService 回调：
+     * 自动执行全局循环回绕（例如第 1052 首播完后无缝从第 1 首继续播放）。
+     */
+    fun onPlaybackEnded() {
+        if (!coordinator.isActive || coordinator.totalCount == 0) return
+        if (logicalRepeatMode == Player.REPEAT_MODE_ALL) {
+            handleSeekNext()
+        }
     }
 
     /**
@@ -173,6 +325,7 @@ class BackgroundAudioQueueManager<TItem>(
                 val items = withContext(ioDispatcher) { buildItems(audioList) }
                 if (version != coordinator.sessionVersion || items.isEmpty()) return@launch
                 runCatching { PlaybackTimeline.onQueueBuilt() }
+                playerPort.setNativePlaybackMode(logicalRepeatMode, logicalShuffleEnabled)
                 playerPort.setItemsAndPlay(items, safeStartIndex)
                 onQueueMutated()
                 runCatching { PlaybackTimeline.onPrepared() }
@@ -187,6 +340,7 @@ class BackgroundAudioQueueManager<TItem>(
     /**
      * 以轻量有序 ID 索引启动有限滑动窗口播放（目录 / 收藏 / 历史）：
      * - 仅水化初始窗口（默认 80 首），复用已加载页面种子元数据；
+     * - 若已启用全局随机，直接在全量 ID 集合上乱序起播；
      * - 弱网导致 ID 索引拉取失败时优雅降级为种子列表起播，不打断听歌。
      */
     fun playWindowedIdQueue(
@@ -217,7 +371,9 @@ class BackgroundAudioQueueManager<TItem>(
             val plan = coordinator.startSession(
                 orderedIds = orderedIds,
                 startSongId = startSongId,
-                seedSongs = audioSeeds
+                seedSongs = audioSeeds,
+                shuffleEnabled = logicalShuffleEnabled,
+                random = random
             ) ?: return@launch
             publishState()
 
@@ -232,7 +388,6 @@ class BackgroundAudioQueueManager<TItem>(
             if (plan.sessionVersion != coordinator.sessionVersion) return@launch
 
             if (fetched == null) {
-                // 初始窗口水化网络失败：优雅回退种子列表起播
                 if (audioSeeds.isNotEmpty()) {
                     val idx = startSongId?.let { id ->
                         audioSeeds.indexOfFirst { it.id == id }.takeIf { it >= 0 }
@@ -269,13 +424,13 @@ class BackgroundAudioQueueManager<TItem>(
             if (plan.sessionVersion != coordinator.sessionVersion || items.isEmpty()) return@launch
 
             runCatching { PlaybackTimeline.onQueueBuilt() }
+            syncNativePlaybackMode()
             playerPort.setItemsAndPlay(items, safeStartIdx)
             onQueueMutated()
             runCatching { PlaybackTimeline.onPrepared() }
             logI(
-                "Windowed queue started: total=${coordinator.totalCount} window=[${coordinator.windowStart},${coordinator.windowEnd}) startIdx=$safeStartIdx"
+                "Windowed queue started: total=${coordinator.totalCount} window=[${coordinator.windowStart},${coordinator.windowEnd}) startIdx=$safeStartIdx shuffle=${coordinator.isShuffleEnabled}"
             )
-            // 如果起播位置就在窗口边界（例如从倒数几首起播），立即评估一次扩展
             onPlayerPositionChanged()
         }
     }
@@ -311,7 +466,6 @@ class BackgroundAudioQueueManager<TItem>(
                 }
                 if (plan.sessionVersion != coordinator.sessionVersion) return@launch
 
-                // 在主线程读取最新播放位置，执行追加 + 对端淘汰，保持窗口大小恒定有界
                 val curIdx = playerPort.currentIndex
                 val curCount = playerPort.itemCount
                 val outcome = coordinator.commitExpansion(
@@ -336,19 +490,18 @@ class BackgroundAudioQueueManager<TItem>(
                         }
                     }
                 }
+                syncNativePlaybackMode()
                 publishState()
                 onQueueMutated()
                 logI(
                     "Window ${plan.direction} expanded +${items.size}, evicted ${outcome.evictDirection ?: "NONE"} -${outcome.evictCount}, now=[${coordinator.windowStart},${coordinator.windowEnd})/${coordinator.totalCount} active=${playerPort.itemCount}"
                 )
-                // 若该批次所有 ID 均已在服务端失效被清理且仍有后续曲目，立即继续向同方向顺延补齐
                 if (items.isEmpty() && (coordinator.hasMoreTail || coordinator.hasMoreHead)) {
                     onPlayerPositionChanged()
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                // 弱网/断网失败：绝不推进窗口边界，不永久跳过缺失曲目，等待网络恢复后重拉同一批次
                 logW("Window ${plan.direction} expansion failed (will retry without skipping): ${e.message}")
                 coordinator.failExpansion(plan)
                 hasPendingRetry = true
@@ -364,7 +517,10 @@ class BackgroundAudioQueueManager<TItem>(
         }
     }
 
-    /** 将指定曲目插入当前播放位置的下一首，保持滑动窗口不变量同步。 */
+    /**
+     * 将指定曲目插入当前播放位置的下一首：
+     * 统一纳入 `maxWindowSize`（240）容量管理，达到上限时自动淘汰安全远端，绝不中断当前播放。
+     */
     fun insertNextInQueue(song: MediaFileDto) {
         if (song.isVideo()) return
         if (playerPort.itemCount == 0) {
@@ -379,11 +535,30 @@ class BackgroundAudioQueueManager<TItem>(
                 if (version != coordinator.sessionVersion) return@launch
                 expandJob?.cancel()
                 coordinator.cancelInFlight()
-                val insertIdx = (playerPort.currentIndex + 1).coerceIn(0, playerPort.itemCount)
-                coordinator.onItemInsertedAt(insertIdx, song)
+
+                val curIdx = playerPort.currentIndex
+                val curCount = playerPort.itemCount
+                val insertIdx = (curIdx + 1).coerceIn(0, curCount)
+                val outcome = coordinator.onItemInsertedAt(
+                    playerIndex = insertIdx,
+                    song = song,
+                    currentPlayerIndex = curIdx,
+                    currentPlayerItemCount = curCount
+                )
                 playerPort.insertAt(insertIdx, item)
+                if (outcome.evictCount > 0) {
+                    when (outcome.evictDirection) {
+                        AudioQueueWindowCoordinator.Direction.HEAD -> playerPort.removeHead(outcome.evictCount)
+                        AudioQueueWindowCoordinator.Direction.TAIL -> playerPort.removeTail(outcome.evictCount)
+                        null -> Unit
+                    }
+                }
+                syncNativePlaybackMode()
                 publishState()
                 onQueueMutated()
+                logI(
+                    "Inserted next song=${song.id}, evicted ${outcome.evictDirection ?: "NONE"} -${outcome.evictCount}, now=[${coordinator.windowStart},${coordinator.windowEnd})/${coordinator.totalCount} active=${playerPort.itemCount}"
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -399,9 +574,134 @@ class BackgroundAudioQueueManager<TItem>(
         coordinator.cancelInFlight()
         coordinator.onItemRemovedAt(index)
         playerPort.removeAt(index)
+        syncNativePlaybackMode()
         publishState()
         onQueueMutated()
         onPlayerPositionChanged()
+    }
+
+    private fun applyGlobalShuffle(enabled: Boolean) {
+        val currentSongId = playerPort.currentMediaId?.toIntOrNull()
+        val plan = coordinator.planShuffleToggle(
+            enabled = enabled,
+            currentSongId = currentSongId,
+            random = random
+        ) ?: return
+
+        expandJob?.cancel()
+        retryJob?.cancel()
+        jumpJob?.cancel()
+        modeJob?.cancel()
+        hasPendingRetry = false
+
+        modeJob = serviceScope.launch {
+            try {
+                val neededIds = plan.beforeIds + plan.afterIds
+                val missing = coordinator.missingMetadataIds(neededIds)
+                val fetched = if (missing.isNotEmpty()) {
+                    withContext(ioDispatcher) { fetchSongsByIds(missing) }
+                } else {
+                    emptyList()
+                }
+                if (plan.sessionVersion != coordinator.sessionVersion) return@launch
+
+                val resolvedById = coordinator.resolveOrderedSongs(neededIds, fetched).associateBy { it.id }
+                val beforeSongs = plan.beforeIds.mapNotNull { resolvedById[it] }
+                val afterSongs = plan.afterIds.mapNotNull { resolvedById[it] }
+
+                val beforeItems = if (beforeSongs.isNotEmpty()) {
+                    withContext(ioDispatcher) { buildItems(beforeSongs) }
+                } else {
+                    emptyList()
+                }
+                val afterItems = if (afterSongs.isNotEmpty()) {
+                    withContext(ioDispatcher) { buildItems(afterSongs) }
+                } else {
+                    emptyList()
+                }
+                if (plan.sessionVersion != coordinator.sessionVersion) return@launch
+
+                if (!coordinator.finalizeRewindow(plan, beforeSongs.map { it.id }, afterSongs.map { it.id })) {
+                    return@launch
+                }
+                playerPort.replaceSurroundingItems(beforeItems, afterItems)
+                syncNativePlaybackMode()
+                publishState()
+                onQueueMutated()
+                logI(
+                    "Global shuffle=${enabled} applied around song=${plan.anchorSongId}: window=[${coordinator.windowStart},${coordinator.windowEnd})/${coordinator.totalCount} active=${playerPort.itemCount} sampleNext=${afterSongs.take(5).map { it.id }}"
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                logW("applyGlobalShuffle($enabled) failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun jumpToGlobalIndexInternal(
+        targetGlobalIndex: Int,
+        reshuffleIfShuffleEnabled: Boolean,
+        reason: String
+    ) {
+        if (jumpJob?.isActive == true) return
+        val plan = coordinator.planJumpToGlobalIndex(
+            targetGlobalIndex = targetGlobalIndex,
+            reshuffleIfShuffleEnabled = reshuffleIfShuffleEnabled,
+            random = random
+        ) ?: return
+
+        expandJob?.cancel()
+        retryJob?.cancel()
+        modeJob?.cancel()
+        hasPendingRetry = false
+
+        jumpJob = serviceScope.launch {
+            try {
+                val missing = coordinator.missingMetadataIds(plan.windowIds)
+                val fetched = if (missing.isNotEmpty()) {
+                    withContext(ioDispatcher) { fetchSongsByIds(missing) }
+                } else {
+                    emptyList()
+                }
+                if (plan.sessionVersion != coordinator.sessionVersion) return@launch
+
+                val songs = coordinator.resolveOrderedSongs(plan.windowIds, fetched)
+                if (songs.isEmpty()) return@launch
+                coordinator.finalizeInitialWindow(plan, songs.map { it.id })
+
+                val items = withContext(ioDispatcher) { buildItems(songs) }
+                if (plan.sessionVersion != coordinator.sessionVersion || items.isEmpty()) return@launch
+
+                val startIdx = plan.localStartIndex.coerceIn(0, items.lastIndex)
+                syncNativePlaybackMode()
+                playerPort.setItemsAndPlay(items, startIdx)
+                publishState()
+                onQueueMutated()
+                logI(
+                    "Window $reason: jumped to globalIdx=${coordinator.windowStart + startIdx} song=${songs[startIdx].id} window=[${coordinator.windowStart},${coordinator.windowEnd})/${coordinator.totalCount} active=${playerPort.itemCount}"
+                )
+                onPlayerPositionChanged()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                logW("Window $reason failed: ${e.message}")
+            }
+        }
+    }
+
+    private fun syncNativePlaybackMode() {
+        if (!coordinator.isActive) {
+            playerPort.setNativePlaybackMode(logicalRepeatMode, logicalShuffleEnabled)
+            return
+        }
+        val nativeRepeat = when {
+            logicalRepeatMode == Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ONE
+            // 局部窗口或全局随机下禁止 ExoPlayer 原生局部回绕，统一交由本管理器执行全量首尾循环/新一轮洗牌
+            isPartialWindow() || logicalShuffleEnabled -> Player.REPEAT_MODE_OFF
+            else -> logicalRepeatMode
+        }
+        playerPort.setNativePlaybackMode(nativeRepeat, false)
     }
 
     private fun scheduleRetryIfStillNeeded(expectedVersion: Long) {
@@ -515,4 +815,3 @@ object AudioQueueItemBuilder {
         return api.getSongsByIds(ids)
     }
 }
-
