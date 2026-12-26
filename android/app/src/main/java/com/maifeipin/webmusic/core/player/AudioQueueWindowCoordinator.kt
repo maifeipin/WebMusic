@@ -291,6 +291,30 @@ class AudioQueueWindowCoordinator(
         }
     }
 
+    /** 主动取消在途扩展（如用户手动编辑当前队列），释放锁并允许重新规划。 */
+    fun cancelInFlight() {
+        inFlightDirection = null
+    }
+
+    /** 手动从播放器队列移除指定位置条目时，同步维护完整索引与窗口边界不变量。 */
+    fun onItemRemovedAt(playerIndex: Int) {
+        if (!isActive) return
+        val globalIdx = windowStart + playerIndex
+        if (globalIdx in windowStart until windowEnd && globalIdx in mutableAllIds.indices) {
+            mutableAllIds.removeAt(globalIdx)
+            windowEnd = (windowEnd - 1).coerceAtLeast(windowStart)
+        }
+    }
+
+    /** 手动向播放器队列插入「下一首播放」时，同步维护完整索引、元数据缓存与窗口边界不变量。 */
+    fun onItemInsertedAt(playerIndex: Int, song: MediaFileDto) {
+        putMetadata(song)
+        if (!isActive) return
+        val globalIdx = (windowStart + playerIndex).coerceIn(windowStart, windowEnd)
+        mutableAllIds.add(globalIdx, song.id)
+        windowEnd++
+    }
+
     private fun removeInvalidIdsInRange(rangeStart: Int, rangeEnd: Int, validSet: Set<Int>): Int {
         val safeStart = rangeStart.coerceIn(0, mutableAllIds.size)
         val safeEnd = rangeEnd.coerceIn(safeStart, mutableAllIds.size)

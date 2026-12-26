@@ -179,6 +179,21 @@ class PlaybackService : MediaSessionService() {
             _queueWindowState.value = AudioQueueWindowSnapshot()
         }
 
+        /** 插入到当前播放队列的下一首位置（由服务统一维护滑动窗口不变量）。 */
+        fun insertNextInQueue(song: MediaFileDto): Boolean {
+            val service = activeService ?: return false
+            detachVideoPlayer()
+            service.queueManager.insertNextInQueue(song)
+            return true
+        }
+
+        /** 手动移除当前播放队列指定位置条目（由服务统一维护滑动窗口不变量）。 */
+        fun removeQueueItemAt(index: Int): Boolean {
+            val service = activeService ?: return false
+            service.queueManager.removeItemAt(index)
+            return true
+        }
+
         /**
          * 视频播放器打开时接管唯一 MediaSession：
          * 1. 强制暂停后台音频播放器（保留其播放列表与当前进度）；

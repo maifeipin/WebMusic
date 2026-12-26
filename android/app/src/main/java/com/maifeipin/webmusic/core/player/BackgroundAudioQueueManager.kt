@@ -38,6 +38,8 @@ interface AudioQueuePlayerPort<TItem> {
     fun prependHead(items: List<TItem>)
     fun removeHead(count: Int)
     fun removeTail(count: Int)
+    fun insertAt(index: Int, item: TItem)
+    fun removeAt(index: Int)
 }
 
 /**
@@ -89,6 +91,17 @@ class Media3AudioQueuePlayerPort(
         val safeCount = count.coerceAtMost(total)
         if (safeCount > 0) {
             player.removeMediaItems(total - safeCount, total)
+        }
+    }
+
+    override fun insertAt(index: Int, item: MediaItem) {
+        val safeIdx = index.coerceIn(0, player.mediaItemCount)
+        player.addMediaItem(safeIdx, item)
+    }
+
+    override fun removeAt(index: Int) {
+        if (index in 0 until player.mediaItemCount) {
+            player.removeMediaItem(index)
         }
     }
 }
@@ -154,19 +167,19 @@ class BackgroundAudioQueueManager<TItem>(
 
         reset()
         val version = coordinator.sessionVersion
-        PlaybackTimeline.onClick(audioList.size)
+        runCatching { PlaybackTimeline.onClick(audioList.size) }
         startJob = serviceScope.launch {
             try {
                 val items = withContext(ioDispatcher) { buildItems(audioList) }
                 if (version != coordinator.sessionVersion || items.isEmpty()) return@launch
-                PlaybackTimeline.onQueueBuilt()
+                runCatching { PlaybackTimeline.onQueueBuilt() }
                 playerPort.setItemsAndPlay(items, safeStartIndex)
                 onQueueMutated()
-                PlaybackTimeline.onPrepared()
+                runCatching { PlaybackTimeline.onPrepared() }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                Log.w(TAG, "playDirectQueue failed: ${e.message}")
+                logW("playDirectQueue failed: ${e.message}")
             }
         }
     }
@@ -251,16 +264,15 @@ class BackgroundAudioQueueManager<TItem>(
                 windowSongs.indexOfFirst { it.id == id }.takeIf { it >= 0 }
             } ?: plan.localStartIndex.coerceIn(0, windowSongs.lastIndex)
 
-            PlaybackTimeline.onClick(plan.totalCount)
+            runCatching { PlaybackTimeline.onClick(plan.totalCount) }
             val items = withContext(ioDispatcher) { buildItems(windowSongs) }
             if (plan.sessionVersion != coordinator.sessionVersion || items.isEmpty()) return@launch
 
-            PlaybackTimeline.onQueueBuilt()
+            runCatching { PlaybackTimeline.onQueueBuilt() }
             playerPort.setItemsAndPlay(items, safeStartIdx)
             onQueueMutated()
-            PlaybackTimeline.onPrepared()
-            Log.i(
-                TAG,
+            runCatching { PlaybackTimeline.onPrepared() }
+            logI(
                 "Windowed queue started: total=${coordinator.totalCount} window=[${coordinator.windowStart},${coordinator.windowEnd}) startIdx=$safeStartIdx"
             )
             // 如果起播位置就在窗口边界（例如从倒数几首起播），立即评估一次扩展
@@ -326,15 +338,18 @@ class BackgroundAudioQueueManager<TItem>(
                 }
                 publishState()
                 onQueueMutated()
-                Log.i(
-                    TAG,
+                logI(
                     "Window ${plan.direction} expanded +${items.size}, evicted ${outcome.evictDirection ?: "NONE"} -${outcome.evictCount}, now=[${coordinator.windowStart},${coordinator.windowEnd})/${coordinator.totalCount} active=${playerPort.itemCount}"
                 )
+                // 若该批次所有 ID 均已在服务端失效被清理且仍有后续曲目，立即继续向同方向顺延补齐
+                if (items.isEmpty() && (coordinator.hasMoreTail || coordinator.hasMoreHead)) {
+                    onPlayerPositionChanged()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 // 弱网/断网失败：绝不推进窗口边界，不永久跳过缺失曲目，等待网络恢复后重拉同一批次
-                Log.w(TAG, "Window ${plan.direction} expansion failed (will retry without skipping): ${e.message}")
+                logW("Window ${plan.direction} expansion failed (will retry without skipping): ${e.message}")
                 coordinator.failExpansion(plan)
                 hasPendingRetry = true
                 scheduleRetryIfStillNeeded(plan.sessionVersion)
@@ -347,6 +362,46 @@ class BackgroundAudioQueueManager<TItem>(
         if (hasPendingRetry && coordinator.isActive) {
             onPlayerPositionChanged()
         }
+    }
+
+    /** 将指定曲目插入当前播放位置的下一首，保持滑动窗口不变量同步。 */
+    fun insertNextInQueue(song: MediaFileDto) {
+        if (song.isVideo()) return
+        if (playerPort.itemCount == 0) {
+            playDirectQueue(listOf(song), 0)
+            return
+        }
+        val version = coordinator.sessionVersion
+        serviceScope.launch {
+            try {
+                val items = withContext(ioDispatcher) { buildItems(listOf(song)) }
+                val item = items.firstOrNull() ?: return@launch
+                if (version != coordinator.sessionVersion) return@launch
+                expandJob?.cancel()
+                coordinator.cancelInFlight()
+                val insertIdx = (playerPort.currentIndex + 1).coerceIn(0, playerPort.itemCount)
+                coordinator.onItemInsertedAt(insertIdx, song)
+                playerPort.insertAt(insertIdx, item)
+                publishState()
+                onQueueMutated()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                logW("insertNextInQueue failed: ${e.message}")
+            }
+        }
+    }
+
+    /** 手动移除播放器队列指定下标条目，并同步调整窗口边界避免越界漂移。 */
+    fun removeItemAt(index: Int) {
+        if (index !in 0 until playerPort.itemCount) return
+        expandJob?.cancel()
+        coordinator.cancelInFlight()
+        coordinator.onItemRemovedAt(index)
+        playerPort.removeAt(index)
+        publishState()
+        onQueueMutated()
+        onPlayerPositionChanged()
     }
 
     private fun scheduleRetryIfStillNeeded(expectedVersion: Long) {
@@ -362,6 +417,14 @@ class BackgroundAudioQueueManager<TItem>(
 
     private fun publishState() {
         _windowState.value = coordinator.snapshot()
+    }
+
+    private fun logI(message: String) {
+        runCatching { Log.i(TAG, message) }
+    }
+
+    private fun logW(message: String) {
+        runCatching { Log.w(TAG, message) }
     }
 }
 
@@ -444,7 +507,10 @@ object AudioQueueItemBuilder {
     }
 
     suspend fun fetchSongsByIdsWithApi(tokenManager: TokenManager, ids: List<Int>): List<MediaFileDto> {
-        if (ids.isEmpty() || tokenManager.token.isNullOrBlank()) return emptyList()
+        if (ids.isEmpty()) return emptyList()
+        if (tokenManager.token.isNullOrBlank()) {
+            throw IllegalStateException("未登录，暂停补充播放队列")
+        }
         val api: WebMusicApi = WebMusicNetwork.createApi(tokenManager)
         return api.getSongsByIds(ids)
     }
