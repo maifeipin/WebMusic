@@ -73,6 +73,7 @@ import com.maifeipin.webmusic.tv.ui.focus.TvFocusSnapshot
 import com.maifeipin.webmusic.tv.ui.focus.TvRestoreGridFocusEffect
 import com.maifeipin.webmusic.tv.ui.focus.TvRestoreListFocusEffect
 import com.maifeipin.webmusic.tv.ui.focus.rememberTvItemFocusRegistry
+import com.maifeipin.webmusic.tv.ui.focus.tvFocusItem
 import com.maifeipin.webmusic.tv.ui.theme.TvColors
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.tv.ui.theme.TvVideoViewMode
@@ -351,7 +352,7 @@ private fun TvVideoRootDirectoryList(
                             subtitle = item.sourceName ?: item.path.ifBlank { "根目录" },
                             isPinned = true,
                             modifier = Modifier
-                                .focusRequester(registry.requesterFor(itemKey))
+                                .tvFocusItem(registry, itemKey)
                                 .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                             onFocused = {
                                 focusMemory.save(
@@ -382,7 +383,7 @@ private fun TvVideoRootDirectoryList(
                         title = node.name.ifBlank { "扫描源 #${node.sourceId ?: 0}" },
                         subtitle = if (node.count > 0) "${node.count} 部视频" else "点击浏览目录",
                         modifier = Modifier
-                            .focusRequester(registry.requesterFor(itemKey))
+                            .tvFocusItem(registry, itemKey)
                             .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                         onFocused = {
                             focusMemory.save(
@@ -543,7 +544,7 @@ private fun TvVideoAllListPane(
                         isCompleted = watch?.status == PersistedWatchStatus.COMPLETED,
                         progressFraction = watch?.progressFraction ?: 0f,
                         modifier = Modifier
-                            .focusRequester(registry.requesterFor(itemKey))
+                            .tvFocusItem(registry, itemKey)
                             .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                         onFocused = {
                             registry.markFocused(itemKey)
@@ -600,7 +601,7 @@ private fun TvVideoAllListPane(
                         display = display,
                         watchRecord = watch,
                         modifier = Modifier
-                            .focusRequester(registry.requesterFor(itemKey))
+                            .tvFocusItem(registry, itemKey)
                             .focusProperties { left = leftRailFocusRequester },
                         onFocused = {
                             registry.markFocused(itemKey)
@@ -950,8 +951,16 @@ private fun TvVideoDirectoryDetailPane(
             }
         }
 
-        // 第 2 行：目录工具栏（留足水平内边距保证首按钮「从头连播」与聚焦项永不裁切）
+        // 第 2 行：目录工具栏（当异步加载完成后首按钮「从头连播 / 继续观看」出现时自动复位至索引 0，杜绝首按钮被顶出左边界）
+        val toolbarRowState = rememberLazyListState()
+        val hasResumeAction = resumeAction != null
+        LaunchedEffect(dirState.ref.stableKey, hasResumeAction) {
+            if (hasResumeAction) {
+                runCatching { toolbarRowState.scrollToItem(0) }
+            }
+        }
         LazyRow(
+            state = toolbarRowState,
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1113,7 +1122,7 @@ private fun TvVideoDirectoryDetailPane(
                                 title = folder.name.ifBlank { DirectoryRef.leafNameOf(folder.path) },
                                 subtitle = if (folder.count > 0) "${folder.count} 部视频" else "子目录",
                                 modifier = Modifier
-                                    .focusRequester(registry.requesterFor(itemKey))
+                                    .tvFocusItem(registry, itemKey)
                                     .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                                 onFocused = {
                                     registry.markFocused(itemKey)
@@ -1150,7 +1159,7 @@ private fun TvVideoDirectoryDetailPane(
                                 onClick = { videoVm.loadPreviousDirectoryPage() },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .focusRequester(registry.requesterFor(TvDirectoryLayoutMapper.PREV_PAGE_BANNER_KEY))
+                                    .tvFocusItem(registry, TvDirectoryLayoutMapper.PREV_PAGE_BANNER_KEY)
                                     .focusProperties { left = leftRailFocusRequester }
                             )
                         }
@@ -1179,7 +1188,7 @@ private fun TvVideoDirectoryDetailPane(
                             progressFraction = watch?.progressFraction ?: 0f,
                             selected = dirState.highlightMediaId == video.id,
                             modifier = Modifier
-                                .focusRequester(registry.requesterFor(itemKey))
+                                .tvFocusItem(registry, itemKey)
                                 .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                             onFocused = {
                                 registry.markFocused(itemKey)
@@ -1239,7 +1248,7 @@ private fun TvVideoDirectoryDetailPane(
                                 title = folder.name.ifBlank { DirectoryRef.leafNameOf(folder.path) },
                                 subtitle = if (folder.count > 0) "${folder.count} 部视频" else "子目录",
                                 modifier = Modifier
-                                    .focusRequester(registry.requesterFor(itemKey))
+                                    .tvFocusItem(registry, itemKey)
                                     .focusProperties { left = leftRailFocusRequester },
                                 onFocused = {
                                     registry.markFocused(itemKey)
@@ -1276,7 +1285,7 @@ private fun TvVideoDirectoryDetailPane(
                                 onClick = { videoVm.loadPreviousDirectoryPage() },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .focusRequester(registry.requesterFor(TvDirectoryLayoutMapper.PREV_PAGE_BANNER_KEY))
+                                    .tvFocusItem(registry, TvDirectoryLayoutMapper.PREV_PAGE_BANNER_KEY)
                                     .focusProperties { left = leftRailFocusRequester }
                             )
                         }

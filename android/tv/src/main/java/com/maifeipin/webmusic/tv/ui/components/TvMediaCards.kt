@@ -155,11 +155,11 @@ fun TvVideoPosterCard(
                             )
                     )
                 } else {
-                    // 无真实缩略图时的分色大字徽记 + 聚焦播放图标，远距极易区分不同剧集
+                    // 无真实缩略图时的分色大字徽记 + 聚焦播放图标，远距极易区分不同剧集（64dp 圆标确保超大字号两字不裁切）
                     Box(
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .size(if (isFocused) 64.dp else 56.dp)
+                            .size(if (isFocused) 68.dp else 64.dp)
                             .clip(CircleShape)
                             .background(
                                 if (isFocused) TvColors.AccentGreen
@@ -181,7 +181,8 @@ fun TvVideoPosterCard(
                                     color = TvColors.TextPrimary.copy(alpha = 0.92f),
                                     fontWeight = FontWeight.ExtraBold
                                 ),
-                                maxLines = 1
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }

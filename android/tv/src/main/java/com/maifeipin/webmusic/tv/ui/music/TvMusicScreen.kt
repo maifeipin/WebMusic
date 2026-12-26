@@ -64,6 +64,7 @@ import com.maifeipin.webmusic.tv.ui.focus.TvFocusMemory
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusSnapshot
 import com.maifeipin.webmusic.tv.ui.focus.TvRestoreListFocusEffect
 import com.maifeipin.webmusic.tv.ui.focus.rememberTvItemFocusRegistry
+import com.maifeipin.webmusic.tv.ui.focus.tvFocusItem
 import com.maifeipin.webmusic.tv.ui.theme.TvColors
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.tv.ui.video.TvPagingFooterButton
@@ -367,7 +368,7 @@ private fun TvMusicAllLibraryPane(
                         isFavorite = host.library.favoriteSongIds.contains(song.id),
                         indexLabel = "${idx + 1}",
                         modifier = Modifier
-                            .focusRequester(registry.requesterFor(itemKey))
+                            .tvFocusItem(registry, itemKey)
                             .focusProperties { left = leftRailFocusRequester },
                         onFocused = {
                             registry.markFocused(itemKey)
@@ -639,7 +640,7 @@ private fun TvAudioDirectoryDetail(
                             subtitle = if (folder.count > 0) "${folder.count} 首音乐" else "子目录",
                             icon = Icons.Default.Folder,
                             modifier = Modifier
-                                .focusRequester(registry.requesterFor(itemKey))
+                                .tvFocusItem(registry, itemKey)
                                 .focusProperties { left = leftRailFocusRequester },
                             onFocused = {
                                 focusMemory.save(
@@ -676,7 +677,7 @@ private fun TvAudioDirectoryDetail(
                             isFavorite = host.library.favoriteSongIds.contains(song.id),
                             indexLabel = "${idx + 1}",
                             modifier = Modifier
-                                .focusRequester(registry.requesterFor(itemKey))
+                                .tvFocusItem(registry, itemKey)
                                 .focusProperties { left = leftRailFocusRequester },
                             onFocused = {
                                 focusMemory.save(

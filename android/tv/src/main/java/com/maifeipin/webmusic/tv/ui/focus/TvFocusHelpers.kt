@@ -7,7 +7,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 
 /**
  * 目录页面布局索引映射单源真理（纯 Kotlin，JVM 单测直验）：
@@ -45,7 +48,7 @@ object TvDirectoryLayoutMapper {
  */
 internal object TvFocusRestoreLoop {
     suspend fun run(
-        maxAttempts: Int = 8,
+        maxAttempts: Int = 12,
         awaitFrame: suspend () -> Unit,
         isTargetFocused: () -> Boolean,
         hasUserMovedFocus: () -> Boolean,
@@ -61,12 +64,13 @@ internal object TvFocusRestoreLoop {
             }
             val issued = tryRequestFocus()
             if (issued) {
-                // 等待一帧确认焦点回调已落位；即使部分无 onFocused 项也能立即结束，绝不重复抢焦 8 帧
+                // 等待一帧确认真实 Compose 焦点已落位：
+                // - 常规页面切换：下一帧 isTargetFocused() 立即为 true 并立刻退出，绝不连续抢焦；
+                // - VideoPlayerDialog 关闭：Android 窗口焦点可能滞后 1-2 帧返回，未真实落位则继续重试直到获焦。
                 awaitFrame()
                 if (isTargetFocused() || hasUserMovedFocus()) {
                     return true
                 }
-                return true
             }
         }
         return false
@@ -75,7 +79,8 @@ internal object TvFocusRestoreLoop {
 
 /**
  * 可组合的按稳定键管理的子项 FocusRequester 池：
- * 同时记录当前实际获得焦点的 itemKey 与焦点变更版本号，防止恢复逻辑与用户快速遥控操作抢焦点。
+ * 同时记录当前实际获得焦点的 itemKey 与焦点变更版本号，防止恢复逻辑与用户快速遥控操作抢焦点；
+ * 失焦（如打开全屏视频 Dialog 窗口）时经由 [markUnfocused] 及时清空，杜绝退出 Dialog 后误判仍持焦。
  */
 class TvItemFocusRegistry {
     private val map = mutableStateMapOf<String, FocusRequester>()
@@ -100,11 +105,33 @@ class TvItemFocusRegistry {
         }
     }
 
+    fun markUnfocused(key: String) {
+        if (activeFocusedKey == key) {
+            activeFocusedKey = null
+        }
+    }
+
     fun clear() {
         map.clear()
         activeFocusedKey = null
     }
 }
+
+/**
+ * 为列表/网格子项统一绑定 [FocusRequester] 与真实获焦/失焦追踪，确保 Dialog 窗口切换后焦点状态准确。
+ */
+fun Modifier.tvFocusItem(
+    registry: TvItemFocusRegistry,
+    key: String
+): Modifier = this
+    .focusRequester(registry.requesterFor(key))
+    .onFocusChanged { state ->
+        if (state.isFocused || state.hasFocus) {
+            registry.markFocused(key)
+        } else {
+            registry.markUnfocused(key)
+        }
+    }
 
 @Composable
 fun rememberTvItemFocusRegistry(): TvItemFocusRegistry = remember { TvItemFocusRegistry() }
@@ -147,7 +174,7 @@ fun TvRestoreListFocusEffect(
         val targetKey = plan.targetKey
         val focused = if (targetKey != null) {
             TvFocusRestoreLoop.run(
-                maxAttempts = 8,
+                maxAttempts = 12,
                 awaitFrame = { withFrameNanos { } },
                 isTargetFocused = { registry.activeFocusedKey == targetKey },
                 hasUserMovedFocus = {
@@ -209,7 +236,7 @@ fun TvRestoreGridFocusEffect(
         val targetKey = plan.targetKey
         val focused = if (targetKey != null) {
             TvFocusRestoreLoop.run(
-                maxAttempts = 8,
+                maxAttempts = 12,
                 awaitFrame = { withFrameNanos { } },
                 isTargetFocused = { registry.activeFocusedKey == targetKey },
                 hasUserMovedFocus = {

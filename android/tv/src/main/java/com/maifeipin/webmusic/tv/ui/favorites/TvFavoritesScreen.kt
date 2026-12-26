@@ -56,6 +56,7 @@ import com.maifeipin.webmusic.tv.ui.focus.TvFocusSnapshot
 import com.maifeipin.webmusic.tv.ui.focus.TvRestoreGridFocusEffect
 import com.maifeipin.webmusic.tv.ui.focus.TvRestoreListFocusEffect
 import com.maifeipin.webmusic.tv.ui.focus.rememberTvItemFocusRegistry
+import com.maifeipin.webmusic.tv.ui.focus.tvFocusItem
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.tv.ui.video.TvPagingFooterButton
 import com.maifeipin.webmusic.ui.host.WebMusicHostState
@@ -350,7 +351,7 @@ private fun TvPagedMusicCollectionPane(
                         isFavorite = host.library.favoriteSongIds.contains(song.id),
                         indexLabel = "${idx + 1}",
                         modifier = Modifier
-                            .focusRequester(registry.requesterFor(itemKey))
+                            .tvFocusItem(registry, itemKey)
                             .focusProperties { left = leftRailFocusRequester },
                         onFocused = {
                             registry.markFocused(itemKey)
@@ -467,7 +468,7 @@ private fun TvFavoriteVideosPane(
                         isCompleted = watch?.status == PersistedWatchStatus.COMPLETED,
                         progressFraction = watch?.progressFraction ?: 0f,
                         modifier = Modifier
-                            .focusRequester(registry.requesterFor(itemKey))
+                            .tvFocusItem(registry, itemKey)
                             .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                         onFocused = {
                             registry.markFocused(itemKey)

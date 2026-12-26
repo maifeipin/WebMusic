@@ -44,6 +44,7 @@ import com.maifeipin.webmusic.tv.ui.focus.TvFocusMemory
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusSnapshot
 import com.maifeipin.webmusic.tv.ui.focus.TvRestoreListFocusEffect
 import com.maifeipin.webmusic.tv.ui.focus.rememberTvItemFocusRegistry
+import com.maifeipin.webmusic.tv.ui.focus.tvFocusItem
 import com.maifeipin.webmusic.tv.ui.theme.TvColors
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
@@ -209,7 +210,7 @@ fun TvHomePreviewScreen(
                                 posterWidthDp = layout.continueCardWidthDp,
                                 posterHeightDp = layout.continueCardHeightDp,
                                 modifier = Modifier
-                                    .focusRequester(continueRegistry.requesterFor(itemKey))
+                                    .tvFocusItem(continueRegistry, itemKey)
                                     .then(if (index == 0) Modifier.focusRequester(firstFocusRequester) else Modifier)
                                     .focusProperties {
                                         if (index == 0) left = leftRailFocusRequester

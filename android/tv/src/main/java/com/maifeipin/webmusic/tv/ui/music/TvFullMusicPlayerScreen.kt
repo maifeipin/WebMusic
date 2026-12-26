@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -84,6 +86,7 @@ import com.maifeipin.webmusic.ui.host.WebMusicHostState
  * - 左侧：大尺寸高清封面 + 曲目/歌手/音质徽标 + 局部读取高频进度条（零整页重组）+ 遥控器大按钮播控；
  * - 右侧：三档字号全适配的大字自动居中同步 LRC 歌词，支持一键切换「当前播放队列」切歌/删歌。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TvFullMusicPlayerScreen(
     host: WebMusicHostState,
@@ -307,9 +310,10 @@ fun TvFullMusicPlayerScreen(
                             )
                         }
 
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             TvActionChip(
                                 label = "-15秒",

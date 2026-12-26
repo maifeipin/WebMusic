@@ -63,6 +63,7 @@ import com.maifeipin.webmusic.tv.ui.focus.TvFocusMemory
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusSnapshot
 import com.maifeipin.webmusic.tv.ui.focus.TvRestoreListFocusEffect
 import com.maifeipin.webmusic.tv.ui.focus.rememberTvItemFocusRegistry
+import com.maifeipin.webmusic.tv.ui.focus.tvFocusItem
 import com.maifeipin.webmusic.tv.ui.theme.TvColors
 import com.maifeipin.webmusic.tv.ui.theme.TvPreferences
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
@@ -462,7 +463,7 @@ fun TvSearchScreen(
                                     watchRecord = host.library.videoViewModel.watchRecordsById[item.id],
                                     modifier = Modifier
                                         .weight(1f)
-                                        .focusRequester(registry.requesterFor(itemKey))
+                                        .tvFocusItem(registry, itemKey)
                                         .focusProperties { left = leftRailFocusRequester },
                                     onFocused = {
                                         registry.markFocused(itemKey)
@@ -525,7 +526,7 @@ fun TvSearchScreen(
                                 isPlaying = currentPlayingId == item.id && host.audio.isPlaying,
                                 isFavorite = host.library.favoriteSongIds.contains(item.id),
                                 modifier = Modifier
-                                    .focusRequester(registry.requesterFor(itemKey))
+                                    .tvFocusItem(registry, itemKey)
                                     .focusProperties { left = leftRailFocusRequester },
                                 onFocused = {
                                     registry.markFocused(itemKey)

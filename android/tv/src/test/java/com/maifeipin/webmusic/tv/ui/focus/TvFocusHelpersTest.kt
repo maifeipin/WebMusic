@@ -60,21 +60,69 @@ class TvFocusHelpersTest {
     @Test
     fun focusRestoreLoop_retriesUntilItemAttachedThenStops() = runBlocking {
         var requestCalls = 0
-        var frames = 0
+        var targetFocused = false
 
         val result = TvFocusRestoreLoop.run(
-            maxAttempts = 8,
-            awaitFrame = { frames++ },
-            isTargetFocused = { false },
+            maxAttempts = 12,
+            awaitFrame = {},
+            isTargetFocused = { targetFocused },
             hasUserMovedFocus = { false },
             tryRequestFocus = {
                 requestCalls++
-                requestCalls == 3 // 第 3 帧目标条目才完成组合挂载
+                if (requestCalls == 3) {
+                    targetFocused = true // 第 3 帧目标条目才完成组合挂载并真正获焦
+                    true
+                } else {
+                    false
+                }
             }
         )
 
         assertTrue(result)
         assertEquals(3, requestCalls)
+    }
+
+    @Test
+    fun focusRestoreLoop_retriesWhenDialogWindowFocusDelaysConfirmation() = runBlocking {
+        var requestCalls = 0
+        var targetFocused = false
+
+        val result = TvFocusRestoreLoop.run(
+            maxAttempts = 12,
+            awaitFrame = {},
+            isTargetFocused = { targetFocused },
+            hasUserMovedFocus = { false },
+            tryRequestFocus = {
+                requestCalls++
+                // 第 1 帧全屏视频 Dialog 窗口尚未完全归还窗口焦点，requestFocus 不抛异常但未真正获焦；
+                // 第 2 帧窗口焦点归还后真实获焦并立即停止重试
+                if (requestCalls >= 2) {
+                    targetFocused = true
+                }
+                true
+            }
+        )
+
+        assertTrue(result)
+        assertEquals("Dialog 关闭窗口焦点延迟 1 帧时应重试到真实获焦后立刻中止", 2, requestCalls)
+    }
+
+    @Test
+    fun itemFocusRegistry_clearsActiveKeyOnBlurForDialogDismiss() {
+        val registry = TvItemFocusRegistry()
+        registry.markFocused("vid_267292")
+        assertEquals("vid_267292", registry.activeFocusedKey)
+        val revAfterFocus = registry.focusChangeRevision
+
+        // 打开视频播放 Dialog 时，底页卡片失焦必须清空 activeFocusedKey，避免关闭 Dialog 后误判仍持焦而跳过恢复
+        registry.markUnfocused("vid_267292")
+        assertEquals(null, registry.activeFocusedKey)
+        assertEquals("失焦不应伪造用户移动焦点版本", revAfterFocus, registry.focusChangeRevision)
+
+        // 另一条目已聚焦时，旧条目的迟到失焦回调不得误清当前焦点
+        registry.markFocused("vid_267293")
+        registry.markUnfocused("vid_267292")
+        assertEquals("vid_267293", registry.activeFocusedKey)
     }
 
     @Test
