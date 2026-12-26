@@ -7,10 +7,22 @@ import android.net.Network
 import android.os.Build
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.DeviceInfo
 import androidx.media3.common.FlagSet
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Metadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -183,18 +195,83 @@ class PlaybackService : MediaSessionService() {
      * MediaSession 级转发播放器：
      * 1. 窗口化队列下拦截 repeatMode / shuffleModeEnabled，将全局循环与全局随机路由给 [BackgroundAudioQueueManager]；
      * 2. 在局部窗口首尾保持 COMMAND_SEEK_TO_NEXT / PREVIOUS 可用，让锁屏、通知栏、蓝牙与 UI 一致支持跨窗口全局首尾跳转；
-     * 3. 屏蔽底层原生 REPEAT_MODE_OFF 切换事件，避免 UI 播放模式图标被误覆写。
+     * 3. 屏蔽底层原生 REPEAT_MODE_OFF 切换事件，避免 UI 播放模式图标被误覆写；
+     * 4. 显式转发全部 [Player.Listener] 回调（禁止使用 Kotlin `by target` 委托含 Java default 方法的接口，
+     *    否则 Kotlin 编译器不会生成 default 方法转发桩，导致 onIsPlayingChanged / onPlaybackStateChanged /
+     *    onMediaMetadataChanged 等事件被静默吞掉）。
      */
-    private class WindowedQueueForwardingPlayer(
+    internal class WindowedQueueForwardingPlayer(
         wrapped: Player,
-        private val queueManager: BackgroundAudioQueueManager<MediaItem>
+        private val queueManager: BackgroundAudioQueueManager<MediaItem>,
+        private val isVideoActiveProvider: () -> Boolean = { isVideoPlayerActive }
     ) : ForwardingPlayer(wrapped) {
 
         private val listenerWrappers = ConcurrentHashMap<Player.Listener, FilteredListener>()
 
-        private inner class FilteredListener(
+        @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+        internal inner class FilteredListener(
             val target: Player.Listener
-        ) : Player.Listener by target {
+        ) : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                target.onEvents(this@WindowedQueueForwardingPlayer, events)
+            }
+
+            override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                target.onTimelineChanged(timeline, reason)
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                target.onMediaItemTransition(mediaItem, reason)
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                target.onTracksChanged(tracks)
+            }
+
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                target.onMediaMetadataChanged(mediaMetadata)
+            }
+
+            override fun onPlaylistMetadataChanged(mediaMetadata: MediaMetadata) {
+                target.onPlaylistMetadataChanged(mediaMetadata)
+            }
+
+            override fun onIsLoadingChanged(isLoading: Boolean) {
+                target.onIsLoadingChanged(isLoading)
+            }
+
+            override fun onLoadingChanged(isLoading: Boolean) {
+                target.onLoadingChanged(isLoading)
+            }
+
+            override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
+                target.onAvailableCommandsChanged(this@WindowedQueueForwardingPlayer.availableCommands)
+            }
+
+            override fun onTrackSelectionParametersChanged(parameters: TrackSelectionParameters) {
+                target.onTrackSelectionParametersChanged(parameters)
+            }
+
+            override fun onPlayerStateChanged(playWhenReady: Boolean, playbackState: Int) {
+                target.onPlayerStateChanged(playWhenReady, playbackState)
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                target.onPlaybackStateChanged(playbackState)
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                target.onPlayWhenReadyChanged(playWhenReady, reason)
+            }
+
+            override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                target.onPlaybackSuppressionReasonChanged(playbackSuppressionReason)
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                target.onIsPlayingChanged(isPlaying)
+            }
+
             override fun onRepeatModeChanged(repeatMode: Int) {
                 target.onRepeatModeChanged(this@WindowedQueueForwardingPlayer.repeatMode)
             }
@@ -203,19 +280,104 @@ class PlaybackService : MediaSessionService() {
                 target.onShuffleModeEnabledChanged(this@WindowedQueueForwardingPlayer.shuffleModeEnabled)
             }
 
-            override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
-                target.onAvailableCommandsChanged(this@WindowedQueueForwardingPlayer.availableCommands)
+            override fun onPlayerError(error: PlaybackException) {
+                target.onPlayerError(error)
             }
 
-            override fun onEvents(player: Player, events: Player.Events) {
-                target.onEvents(this@WindowedQueueForwardingPlayer, events)
+            override fun onPlayerErrorChanged(error: PlaybackException?) {
+                target.onPlayerErrorChanged(error)
             }
+
+            override fun onPositionDiscontinuity(reason: Int) {
+                target.onPositionDiscontinuity(reason)
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                target.onPositionDiscontinuity(oldPosition, newPosition, reason)
+            }
+
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                target.onPlaybackParametersChanged(playbackParameters)
+            }
+
+            override fun onSeekBackIncrementChanged(seekBackIncrementMs: Long) {
+                target.onSeekBackIncrementChanged(seekBackIncrementMs)
+            }
+
+            override fun onSeekForwardIncrementChanged(seekForwardIncrementMs: Long) {
+                target.onSeekForwardIncrementChanged(seekForwardIncrementMs)
+            }
+
+            override fun onMaxSeekToPreviousPositionChanged(maxSeekToPreviousPositionMs: Long) {
+                target.onMaxSeekToPreviousPositionChanged(maxSeekToPreviousPositionMs)
+            }
+
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                target.onAudioSessionIdChanged(audioSessionId)
+            }
+
+            override fun onAudioAttributesChanged(audioAttributes: AudioAttributes) {
+                target.onAudioAttributesChanged(audioAttributes)
+            }
+
+            override fun onVolumeChanged(volume: Float) {
+                target.onVolumeChanged(volume)
+            }
+
+            override fun onSkipSilenceEnabledChanged(skipSilenceEnabled: Boolean) {
+                target.onSkipSilenceEnabledChanged(skipSilenceEnabled)
+            }
+
+            override fun onDeviceInfoChanged(deviceInfo: DeviceInfo) {
+                target.onDeviceInfoChanged(deviceInfo)
+            }
+
+            override fun onDeviceVolumeChanged(volume: Int, muted: Boolean) {
+                target.onDeviceVolumeChanged(volume, muted)
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                target.onVideoSizeChanged(videoSize)
+            }
+
+            override fun onSurfaceSizeChanged(width: Int, height: Int) {
+                target.onSurfaceSizeChanged(width, height)
+            }
+
+            override fun onRenderedFirstFrame() {
+                target.onRenderedFirstFrame()
+            }
+
+            override fun onCues(cues: List<Cue>) {
+                target.onCues(cues)
+            }
+
+            override fun onCues(cueGroup: CueGroup) {
+                target.onCues(cueGroup)
+            }
+
+            override fun onMetadata(metadata: Metadata) {
+                target.onMetadata(metadata)
+            }
+
+            override fun equals(other: Any?): Boolean {
+                if (this === other) return true
+                if (other !is FilteredListener) return false
+                return target == other.target
+            }
+
+            override fun hashCode(): Int = target.hashCode()
         }
 
         override fun addListener(listener: Player.Listener) {
             val wrapper = FilteredListener(listener)
-            listenerWrappers[listener] = wrapper
-            super.addListener(wrapper)
+            if (listenerWrappers.putIfAbsent(listener, wrapper) == null) {
+                super.addListener(wrapper)
+            }
         }
 
         override fun removeListener(listener: Player.Listener) {
@@ -277,24 +439,24 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun seekToNext() {
-            if (!isVideoPlayerActive && queueManager.handleSeekNext()) return
+            if (!isVideoActiveProvider() && queueManager.handleSeekNext()) return
             super.seekToNext()
         }
 
         override fun seekToNextMediaItem() {
-            if (!isVideoPlayerActive && queueManager.handleSeekNext()) return
+            if (!isVideoActiveProvider() && queueManager.handleSeekNext()) return
             super.seekToNextMediaItem()
         }
 
         override fun seekToPrevious() {
-            if (!isVideoPlayerActive && currentPosition <= maxSeekToPreviousPosition && queueManager.handleSeekPrevious()) {
+            if (!isVideoActiveProvider() && currentPosition <= maxSeekToPreviousPosition && queueManager.handleSeekPrevious()) {
                 return
             }
             super.seekToPrevious()
         }
 
         override fun seekToPreviousMediaItem() {
-            if (!isVideoPlayerActive && queueManager.handleSeekPrevious()) return
+            if (!isVideoActiveProvider() && queueManager.handleSeekPrevious()) return
             super.seekToPreviousMediaItem()
         }
 
