@@ -96,4 +96,27 @@ class TvLayoutSpecTest {
         assertEquals(270, normal.widthPx)
         assertEquals(270, normal.heightPx)
     }
+
+    @Test
+    fun directoryBrowserSpec_adaptsTreeWidthAndFullWidthColumnsAcrossCanvasAndFontTiers() {
+        val skyStd = TvLayoutSpec.compute(1280f, 720f, TvFontScale.STANDARD)
+        assertEquals(360f, skyStd.directoryTreeWidthDp, 0.01f)
+        assertEquals(3, skyStd.directoryContentGridColumns)
+        assertEquals(4, skyStd.directoryFullWidthGridColumns)
+
+        val skyXl = TvLayoutSpec.compute(1280f, 720f, TvFontScale.EXTRA_LARGE)
+        assertEquals(380f, skyXl.directoryTreeWidthDp, 0.01f)
+        assertEquals(2, skyXl.directoryContentGridColumns)
+        assertEquals(3, skyXl.directoryFullWidthGridColumns)
+
+        val compactXl = TvLayoutSpec.compute(960f, 540f, TvFontScale.EXTRA_LARGE)
+        assertEquals(300f, compactXl.directoryTreeWidthDp, 0.01f)
+        assertEquals(1, compactXl.directoryContentGridColumns)
+        assertEquals(2, compactXl.directoryFullWidthGridColumns)
+
+        val wideStd = TvLayoutSpec.compute(1920f, 1080f, TvFontScale.STANDARD)
+        assertEquals(420f, wideStd.directoryTreeWidthDp, 0.01f)
+        assertEquals(4, wideStd.directoryContentGridColumns)
+        assertEquals(5, wideStd.directoryFullWidthGridColumns)
+    }
 }

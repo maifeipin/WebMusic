@@ -40,7 +40,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.maifeipin.webmusic.core.network.ActiveRouteKind
 import com.maifeipin.webmusic.core.network.ResolvedNetworkRoute
+import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
+import com.maifeipin.webmusic.ui.directory.DirectoryLocateRequest
+import com.maifeipin.webmusic.ui.directory.DirectoryMediaFilter
+import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import com.maifeipin.webmusic.tv.ui.auth.TvQrLoginScreen
 import com.maifeipin.webmusic.tv.ui.directories.TvDirectoriesScreen
 import com.maifeipin.webmusic.tv.ui.favorites.TvFavoritesScreen
@@ -211,36 +215,76 @@ private fun TvAuthenticatedShell(
     val focusMemory = remember { TvFocusMemory() }
     val searchState = remember(tvPrefs) { TvSearchStateHolder(shellScope, tvPrefs) }
 
-    // 记录从「搜索 / 收藏 / 首页」定位进入视频或音频目录时的返回锚点，形成完整闭环：
-    // 搜索 → 定位目录 → 播放 → 返回目录 → 返回原搜索结果及焦点
+    // 记录从「搜索 / 收藏 / 首页」定位进入视频、音频或统一目录浏览器时的返回锚点，形成完整闭环：
+    // 搜索 → 定位目录 → 自动展开祖先并高亮 → 播放 → 返回目录 → 返回原搜索结果及焦点
     var videoReturnOrigin by remember { mutableStateOf<Pair<TvNavDestination, Int>?>(null) }
     var audioReturnOrigin by remember { mutableStateOf<Pair<TvNavDestination, Int>?>(null) }
+    var pendingDirectoryLocate by remember { mutableStateOf<DirectoryLocateRequest?>(null) }
+    var directoryReturnOrigin by remember { mutableStateOf<TvNavDestination?>(null) }
+    var directoryReturnEntryKey by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(host.auth.sessionRevision) {
         if (!host.auth.isAuthenticated) {
             searchState.resetOnSessionCleared()
             videoReturnOrigin = null
             audioReturnOrigin = null
+            pendingDirectoryLocate = null
+            directoryReturnOrigin = null
+            directoryReturnEntryKey = null
         }
     }
 
-    fun locateVideoFrom(origin: TvNavDestination, video: com.maifeipin.webmusic.core.network.MediaFileDto) {
-        val videoVm = host.library.videoViewModel
-        val sizeBefore = videoVm.navStack.entries.size
-        videoVm.openVideoParentDirectory(video)
-        val sizeAfter = videoVm.navStack.entries.size
-        val returnAt = if (sizeAfter > sizeBefore) sizeBefore else (sizeAfter - 1).coerceAtLeast(1)
-        videoReturnOrigin = origin to returnAt
-        selectedDestination = TvNavDestination.VIDEO
+    fun locateMediaInDirectoryBrowser(
+        origin: TvNavDestination,
+        media: com.maifeipin.webmusic.core.network.MediaFileDto,
+        preferredFilter: DirectoryMediaFilter
+    ) {
+        val rawDir = media.parentPath?.takeIf { it.isNotBlank() }
+            ?: VideoEpisodeSorter.parentDirectoryOf(media.filePath)
+            ?: ""
+        val norm = DirectoryRef.normalizeDirPath(rawDir)
+        val ref = DirectoryRef(
+            sourceId = media.scanSourceId,
+            path = norm,
+            displayName = if (norm.isEmpty()) "根目录" else DirectoryRef.leafNameOf(norm),
+            parentPath = norm.substringBeforeLast('/', "").ifEmpty { null }
+        )
+        directoryReturnOrigin = origin
+        directoryReturnEntryKey = ref.stableKey
+        pendingDirectoryLocate = DirectoryLocateRequest(
+            targetRef = ref,
+            highlightMediaId = media.id,
+            mediaFilter = preferredFilter,
+            originRouteKey = origin.id
+        )
+        selectedDestination = TvNavDestination.DIRECTORIES
         onBumpFocusRestore()
     }
 
-    fun locateAudioFrom(origin: TvNavDestination, song: com.maifeipin.webmusic.core.network.MediaFileDto) {
-        host.library.musicDirectoryViewModel.openSongParentDirectory(song)
-        audioReturnOrigin = origin to 0
-        musicSubTab = TvMusicSubTab.DIRECTORY
-        selectedDestination = TvNavDestination.MUSIC
+    fun openDirectoryRefFrom(
+        origin: TvNavDestination,
+        ref: DirectoryRef,
+        highlightId: Int? = null,
+        preferredFilter: DirectoryMediaFilter = DirectoryMediaFilter.ALL
+    ) {
+        directoryReturnOrigin = origin
+        directoryReturnEntryKey = ref.stableKey
+        pendingDirectoryLocate = DirectoryLocateRequest(
+            targetRef = ref,
+            highlightMediaId = highlightId,
+            mediaFilter = preferredFilter,
+            originRouteKey = origin.id
+        )
+        selectedDestination = TvNavDestination.DIRECTORIES
         onBumpFocusRestore()
+    }
+
+    fun locateVideoFrom(origin: TvNavDestination, video: com.maifeipin.webmusic.core.network.MediaFileDto) {
+        locateMediaInDirectoryBrowser(origin, video, DirectoryMediaFilter.ALL)
+    }
+
+    fun locateAudioFrom(origin: TvNavDestination, song: com.maifeipin.webmusic.core.network.MediaFileDto) {
+        locateMediaInDirectoryBrowser(origin, song, DirectoryMediaFilter.ALL)
     }
 
     val railFocusRequesters = remember {
@@ -272,9 +316,8 @@ private fun TvAuthenticatedShell(
         }
     }
 
-    // 分层系统返回键：内容区聚焦 → 先回左侧导航；侧栏非首页 → 回首页；侧栏在首页 → 双击退出
-    // 注：视频目录钻取栈、音乐目录钻取栈、歌单详情栈各自内部注册更内层的 BackHandler，会优先拦截逐级返回。
-    BackHandler(enabled = host.video.activeSong == null) {
+    // 分层系统返回键：目录浏览器在自身内部接管完整返回状态机；其余栏目维持既有逐层退出逻辑
+    BackHandler(enabled = host.video.activeSong == null && selectedDestination != TvNavDestination.DIRECTORIES) {
         if (isFocusInContent) {
             runCatching { currentRailRequester.requestFocus() }
         } else if (selectedDestination != TvNavDestination.HOME) {
@@ -291,6 +334,46 @@ private fun TvAuthenticatedShell(
         }
     }
 
+    // 「目录」栏目进入沉浸式双栏画布（自动隐藏 208dp 固定侧栏，内部顶栏 ☰ 与左键可随时呼出全栏目导航浮层）
+    if (selectedDestination == TvNavDestination.DIRECTORIES) {
+        TvDirectoriesScreen(
+            host = host,
+            navItems = navItems,
+            railFocusRequesters = railFocusRequesters,
+            currentAudioSong = currentAudioSong,
+            clockText = clockText,
+            focusMemory = focusMemory,
+            focusRestoreToken = focusRestoreToken,
+            pendingLocateRequest = pendingDirectoryLocate,
+            hasReturnOrigin = directoryReturnOrigin != null,
+            returnEntryNodeKey = directoryReturnEntryKey,
+            onConsumePendingLocate = { pendingDirectoryLocate = null },
+            onReturnToOrigin = {
+                val origin = directoryReturnOrigin ?: TvNavDestination.HOME
+                directoryReturnOrigin = null
+                directoryReturnEntryKey = null
+                selectedDestination = origin
+                onBumpFocusRestore()
+            },
+            onSelectDestination = { nextDest ->
+                directoryReturnOrigin = null
+                directoryReturnEntryKey = null
+                videoReturnOrigin = null
+                audioReturnOrigin = null
+                selectedDestination = nextDest
+                onBumpFocusRestore()
+            },
+            onOpenGlobalSearch = {
+                directoryReturnOrigin = null
+                directoryReturnEntryKey = null
+                selectedDestination = TvNavDestination.SEARCH
+                onBumpFocusRestore()
+            },
+            onOpenFullMusicPlayer = onOpenFullMusicPlayer
+        )
+        return
+    }
+
     Row(modifier = Modifier.fillMaxSize()) {
         // 左侧固定自适应导航栏（常显图标 + 文字）
         TvLeftNavRail(
@@ -302,6 +385,8 @@ private fun TvAuthenticatedShell(
             onSelectDestination = { nextDest ->
                 videoReturnOrigin = null
                 audioReturnOrigin = null
+                directoryReturnOrigin = null
+                directoryReturnEntryKey = null
                 selectedDestination = nextDest
                 onBumpFocusRestore()
             },
@@ -361,14 +446,12 @@ private fun TvAuthenticatedShell(
                             onBumpFocusRestore()
                         },
                         onOpenVideoDirectory = { ref, highlightId ->
-                            val videoVm = host.library.videoViewModel
-                            val sizeBefore = videoVm.navStack.entries.size
-                            videoVm.openDirectory(ref = ref, highlightMediaId = highlightId)
-                            val sizeAfter = videoVm.navStack.entries.size
-                            val returnAt = if (sizeAfter > sizeBefore) sizeBefore else (sizeAfter - 1).coerceAtLeast(1)
-                            videoReturnOrigin = TvNavDestination.HOME to returnAt
-                            selectedDestination = TvNavDestination.VIDEO
-                            onBumpFocusRestore()
+                            openDirectoryRefFrom(
+                                origin = TvNavDestination.HOME,
+                                ref = ref,
+                                highlightId = highlightId,
+                                preferredFilter = DirectoryMediaFilter.ALL
+                            )
                         },
                         onNavigateToDirectories = {
                             selectedDestination = TvNavDestination.DIRECTORIES
@@ -435,28 +518,7 @@ private fun TvAuthenticatedShell(
                             locateAudioFrom(TvNavDestination.FAVORITES, song)
                         }
                     )
-                    TvNavDestination.DIRECTORIES -> TvDirectoriesScreen(
-                        host = host,
-                        firstFocusRequester = currentContentRequester,
-                        leftRailFocusRequester = currentRailRequester,
-                        onOpenVideoDirectory = { ref ->
-                            val videoVm = host.library.videoViewModel
-                            val sizeBefore = videoVm.navStack.entries.size
-                            videoVm.openDirectory(ref = ref)
-                            val sizeAfter = videoVm.navStack.entries.size
-                            val returnAt = if (sizeAfter > sizeBefore) sizeBefore else (sizeAfter - 1).coerceAtLeast(1)
-                            videoReturnOrigin = TvNavDestination.DIRECTORIES to returnAt
-                            selectedDestination = TvNavDestination.VIDEO
-                            onBumpFocusRestore()
-                        },
-                        onOpenAudioRootSource = { node ->
-                            host.library.musicDirectoryViewModel.openRootSource(node)
-                            audioReturnOrigin = TvNavDestination.DIRECTORIES to 0
-                            musicSubTab = TvMusicSubTab.DIRECTORY
-                            selectedDestination = TvNavDestination.MUSIC
-                            onBumpFocusRestore()
-                        }
-                    )
+                    TvNavDestination.DIRECTORIES -> Unit
                     TvNavDestination.SEARCH -> TvSearchScreen(
                         host = host,
                         searchState = searchState,

@@ -40,7 +40,10 @@ data class TvLayoutSpec(
     val listRowMinHeightDp: Float,
     val qrSizeDp: Float,
     val baseBodySp: Float,
-    val screenFontFactor: Float
+    val screenFontFactor: Float,
+    val directoryTreeWidthDp: Float,
+    val directoryContentGridColumns: Int,
+    val directoryFullWidthGridColumns: Int
 ) {
     /** 最终字号缩放倍率 = 画布密度补偿 × 用户三档手动字号。 */
     val effectiveFontMultiplier: Float
@@ -134,6 +137,23 @@ data class TvLayoutSpec(
             val listRowMinHeight = (72f * screenFontFactor * fontScale.multiplier).coerceIn(68f, 108f)
             val qrSize = (safeH * 0.44f).coerceIn(220f, 360f)
 
+            // 沉浸式目录浏览器布局（严格按逻辑画布与字号档位派生，绝不硬编码物理分辨率或电视英寸）
+            val directoryTreeWidth = when (screenClass) {
+                TvScreenClass.COMPACT -> if (isExtraLarge) 300f else 280f
+                TvScreenClass.STANDARD -> if (isExtraLarge) 380f else 360f
+                TvScreenClass.WIDE -> if (isExtraLarge) 450f else 420f
+            }
+            val directoryContentGridColumns = when (screenClass) {
+                TvScreenClass.COMPACT -> if (isExtraLarge) 1 else 2
+                TvScreenClass.STANDARD -> if (isExtraLarge) 2 else 3
+                TvScreenClass.WIDE -> if (isExtraLarge) 3 else 4
+            }
+            val directoryFullWidthGridColumns = when (screenClass) {
+                TvScreenClass.COMPACT -> if (fontScale == TvFontScale.STANDARD) 3 else 2
+                TvScreenClass.STANDARD -> if (fontScale == TvFontScale.STANDARD) 4 else 3
+                TvScreenClass.WIDE -> if (isExtraLarge) 4 else 5
+            }
+
             return TvLayoutSpec(
                 screenWidthDp = safeW,
                 screenHeightDp = safeH,
@@ -157,7 +177,10 @@ data class TvLayoutSpec(
                 listRowMinHeightDp = listRowMinHeight,
                 qrSizeDp = qrSize,
                 baseBodySp = baseBodySp,
-                screenFontFactor = screenFontFactor
+                screenFontFactor = screenFontFactor,
+                directoryTreeWidthDp = directoryTreeWidth,
+                directoryContentGridColumns = directoryContentGridColumns,
+                directoryFullWidthGridColumns = directoryFullWidthGridColumns
             )
         }
     }

@@ -76,8 +76,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class TvSearchFilter(val label: String, val apiMediaType: String?) {
-    ALL("全部", null),
+enum class TvSearchFilter(val label: String, val apiMediaType: String) {
+    ALL("全部", "all"),
     VIDEO("视频", "video"),
     AUDIO("音乐", "audio")
 }
