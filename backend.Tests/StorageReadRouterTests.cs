@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using SMBLibrary;
 using SMBLibrary.Client;
 using WebMusic.Backend.Controllers;
@@ -1264,6 +1265,105 @@ public class StorageReadRouterTests
 
         AssertParsedMetadata(traces);
         await AssertZeroWritesAsync(env);
+    }
+
+    [Fact]
+    public void OpenFile_FallsBackToShareRootSiblingFolder_InLocalAndSmb_WhileBlockingTraversalAndCrossShare()
+    {
+        using var mountRoot = new TempDir();
+        // 物理文件位于共享根同级目录 sharedata/...（而非 media/sharedata/...）
+        var sharedataDir = System.IO.Path.Combine(mountRoot.Path, "sharedata", "MOVIE", "Hot");
+        Directory.CreateDirectory(sharedataDir);
+        var realFile = System.IO.Path.Combine(sharedataDir, "Ancient.E01.mkv");
+        var payload = "SHAREDATA_STREAM_OK"u8.ToArray();
+        File.WriteAllBytes(realFile, payload);
+
+        var source = CreateSource22();
+        var endpoint = new StorageEndpoint
+        {
+            Id = 21,
+            Host = Source22Host,
+            ShareName = Source22Share,
+            BasePath = "DataSync/media"
+        };
+        var media = new MediaFile
+        {
+            Id = 266879,
+            ScanSourceId = 22,
+            StorageEndpointId = 21,
+            StorageEndpoint = endpoint,
+            FilePath = "sharedata/MOVIE/Hot/Ancient.E01.mkv",
+            RelativePath = "sharedata/MOVIE/Hot/Ancient.E01.mkv"
+        };
+
+        // 1. Auto 本地挂载模式：主路径 media/sharedata/... 不存在时，自动回落到同共享根 sharedata/... 且不误失效挂载缓存
+        var probe = new DynamicMountProbe(mountRoot.Path, () => true);
+        var localRouter = new StorageReadRouter(
+            new StorageReadOptions
+            {
+                Mode = StorageReadMode.Auto,
+                LocalMounts = new List<LocalMountMapping> { CreateSource22Mapping(mountRoot.Path, storageEndpointId: 21) }
+            },
+            probe,
+            NullLogger<StorageReadRouter>.Instance);
+
+        var mockSmb = new Mock<ISmbService>(MockBehavior.Strict);
+        using (var opened = localRouter.OpenFile(source, media, mockSmb.Object)?.Stream)
+        {
+            Assert.NotNull(opened);
+            using var ms = new MemoryStream();
+            opened!.CopyTo(ms);
+            Assert.Equal(payload, ms.ToArray());
+        }
+        Assert.Equal(0, probe.InvalidateCount);
+
+        // 2. SMB 模式：主路径 media\sharedata\... 失败时，自动回落到同共享根 sharedata\...
+        var smbRouter = new StorageReadRouter(
+            new StorageReadOptions { Mode = StorageReadMode.Smb },
+            probe,
+            NullLogger<StorageReadRouter>.Instance);
+        var smbCalls = new List<string>();
+        var mockSmbFallback = new Mock<ISmbService>();
+        mockSmbFallback
+            .Setup(s => s.OpenFile(source, It.IsAny<string>()))
+            .Returns((ScanSource _, string p) =>
+            {
+                smbCalls.Add(p);
+                return string.Equals(p, @"sharedata\MOVIE\Hot\Ancient.E01.mkv", StringComparison.OrdinalIgnoreCase)
+                    ? new MemoryStream(payload)
+                    : null;
+            });
+
+        var smbRes = smbRouter.OpenFile(source, media, mockSmbFallback.Object);
+        Assert.NotNull(smbRes);
+        Assert.Equal(@"sharedata\MOVIE\Hot\Ancient.E01.mkv", smbRes!.ResolvedPath);
+        Assert.Equal(new[] { @"media\sharedata\MOVIE\Hot\Ancient.E01.mkv", @"sharedata\MOVIE\Hot\Ancient.E01.mkv" }, smbCalls);
+        smbRes.Stream.Dispose();
+
+        // 3. 安全护栏：路径穿越与跨共享回落仍严格拒绝
+        var traversalMedia = new MediaFile
+        {
+            Id = 999,
+            ScanSourceId = 22,
+            StorageEndpointId = 21,
+            StorageEndpoint = endpoint,
+            FilePath = "../other/secret.mkv",
+            RelativePath = "../other/secret.mkv"
+        };
+        Assert.False(StoragePathMapper.ResolveShareRootFallbackLocalPath(source, traversalMedia, CreateSource22Mapping(mountRoot.Path, 21), mountRoot.Path).Success);
+        Assert.False(StoragePathMapper.TryResolveShareRootFallbackSmbPath(source, traversalMedia, "media\\..\\other\\secret.mkv", out _));
+
+        var wrongShareMedia = new MediaFile
+        {
+            Id = 998,
+            ScanSourceId = 22,
+            StorageEndpointId = 99,
+            StorageEndpoint = new StorageEndpoint { Id = 99, Host = Source22Host, ShareName = "OtherShare", BasePath = "OtherShare/media" },
+            FilePath = "sharedata/MOVIE/Hot/Ancient.E01.mkv",
+            RelativePath = "sharedata/MOVIE/Hot/Ancient.E01.mkv"
+        };
+        Assert.False(StoragePathMapper.ResolveShareRootFallbackLocalPath(source, wrongShareMedia, CreateSource22Mapping(mountRoot.Path, 21), mountRoot.Path).Success);
+        Assert.False(StoragePathMapper.TryResolveShareRootFallbackSmbPath(source, wrongShareMedia, "media\\sharedata\\MOVIE\\Hot\\Ancient.E01.mkv", out _));
     }
 
     private sealed class DynamicMountProbe : IMountProbe

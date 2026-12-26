@@ -235,8 +235,21 @@ public sealed class StorageReadRouter : IStorageReadRouter
         }
 
         var smbStream = smb.OpenFile(source, smbPath);
-        if (smbStream == null) return null;
-        return new StorageOpenResult(smbStream, StorageReadBackend.Smb, smbPath, usedEndpoint);
+        if (smbStream != null)
+        {
+            return new StorageOpenResult(smbStream, StorageReadBackend.Smb, smbPath, usedEndpoint);
+        }
+
+        if (StoragePathMapper.TryResolveShareRootFallbackSmbPath(source, media, smbPath, out var fallbackSmbPath))
+        {
+            var fallbackStream = smb.OpenFile(source, fallbackSmbPath);
+            if (fallbackStream != null)
+            {
+                return new StorageOpenResult(fallbackStream, StorageReadBackend.Smb, fallbackSmbPath, usedEndpoint);
+            }
+        }
+
+        return null;
     }
 
     public StorageOpenResult? OpenFile(ScanSource source, string filePath, ISmbService smb)
@@ -573,12 +586,51 @@ public sealed class StorageReadRouter : IStorageReadRouter
                 resolution.Identity?.UsedEndpointPath ?? false);
             return true;
         }
-        catch (FileNotFoundException)
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            // Confirm against authoritative SMB before returning 404.
+            // Historical sibling-prefix records under the same Share (e.g. DataSync/media source holding
+            // sharedata/... paths): try share-root relative path inside the same verified mount before
+            // invalidating mount cache or falling back to SMB.
+            var fallbackRes = StoragePathMapper.ResolveShareRootFallbackLocalPath(source, media, mapping, canonicalMountRoot!);
+            if (fallbackRes.Success && !string.IsNullOrEmpty(fallbackRes.LocalFullPath))
+            {
+                try
+                {
+                    var fallbackStream = _localStreamFactory(fallbackRes.LocalFullPath);
+                    result = new StorageOpenResult(
+                        fallbackStream,
+                        StorageReadBackend.Local,
+                        fallbackRes.LocalFullPath,
+                        fallbackRes.Identity?.UsedEndpointPath ?? false);
+                    return true;
+                }
+                catch (FileNotFoundException)
+                {
+                    return false;
+                }
+                catch (Exception fallbackEx) when (fallbackEx is DirectoryNotFoundException or IOException or UnauthorizedAccessException)
+                {
+                    _mountProbe.InvalidateMount(mapping.MountRoot, $"local OpenFile failed: {fallbackEx.Message}");
+                    _logger.LogWarning(
+                        "Storage read OpenFile falling back to smb: source={SourceId} reason={Error}",
+                        source.Id, fallbackEx.Message);
+                    return false;
+                }
+            }
+
+            if (ex is FileNotFoundException)
+            {
+                // Confirm against authoritative SMB before returning 404.
+                return false;
+            }
+
+            _mountProbe.InvalidateMount(mapping.MountRoot, $"local OpenFile failed: {ex.Message}");
+            _logger.LogWarning(
+                "Storage read OpenFile falling back to smb: source={SourceId} reason={Error}",
+                source.Id, ex.Message);
             return false;
         }
-        catch (Exception ex) when (ex is DirectoryNotFoundException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _mountProbe.InvalidateMount(mapping.MountRoot, $"local OpenFile failed: {ex.Message}");
             _logger.LogWarning(
@@ -905,16 +957,43 @@ public sealed class StorageReadRouter : IStorageReadRouter
                         resolution.LocalFullPath,
                         resolution.Identity?.UsedEndpointPath ?? false);
                 }
-                catch (FileNotFoundException)
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
                 {
-                    // File missing on local mount: could be stale mount or missing file; fallback to SMB
-                    // to confirm against authoritative NAS before declaring missing.
-                    throw new LocalMountReadException(
-                        $"local file not found: {resolution.LocalFullPath}",
-                        invalidateMount: false);
-                }
-                catch (DirectoryNotFoundException)
-                {
+                    var fallbackRes = StoragePathMapper.ResolveShareRootFallbackLocalPath(_source, media, _mapping, activeCanonicalRoot);
+                    if (fallbackRes.Success && !string.IsNullOrEmpty(fallbackRes.LocalFullPath))
+                    {
+                        try
+                        {
+                            var fallbackStream = _localStreamFactory(fallbackRes.LocalFullPath);
+                            return new StorageOpenResult(
+                                fallbackStream,
+                                StorageReadBackend.Local,
+                                fallbackRes.LocalFullPath,
+                                fallbackRes.Identity?.UsedEndpointPath ?? false);
+                        }
+                        catch (FileNotFoundException)
+                        {
+                            throw new LocalMountReadException(
+                                $"local file not found: {fallbackRes.LocalFullPath}",
+                                invalidateMount: false);
+                        }
+                        catch (DirectoryNotFoundException)
+                        {
+                            throw new LocalMountReadException(
+                                $"local directory not found: {fallbackRes.LocalFullPath}",
+                                invalidateMount: true);
+                        }
+                    }
+
+                    if (ex is FileNotFoundException)
+                    {
+                        // File missing on local mount: could be stale mount or missing file; fallback to SMB
+                        // to confirm against authoritative NAS before declaring missing.
+                        throw new LocalMountReadException(
+                            $"local file not found: {resolution.LocalFullPath}",
+                            invalidateMount: false);
+                    }
+
                     throw new LocalMountReadException(
                         $"local directory not found: {resolution.LocalFullPath}",
                         invalidateMount: true);
@@ -945,8 +1024,16 @@ public sealed class StorageReadRouter : IStorageReadRouter
                 throw new IOException(smbError ?? "unable to resolve SMB path");
             }
 
-            var smbStream = _smbStreamFactory(_store, smbPath);
-            return new StorageOpenResult(smbStream, StorageReadBackend.Smb, smbPath, usedEndpoint);
+            try
+            {
+                var smbStream = _smbStreamFactory(_store, smbPath);
+                return new StorageOpenResult(smbStream, StorageReadBackend.Smb, smbPath, usedEndpoint);
+            }
+            catch (IOException) when (StoragePathMapper.TryResolveShareRootFallbackSmbPath(_source, media, smbPath, out var fallbackSmbPath))
+            {
+                var fallbackStream = _smbStreamFactory(_store, fallbackSmbPath);
+                return new StorageOpenResult(fallbackStream, StorageReadBackend.Smb, fallbackSmbPath, usedEndpoint);
+            }
         }
 
         public void MarkSmbSessionSuspect()

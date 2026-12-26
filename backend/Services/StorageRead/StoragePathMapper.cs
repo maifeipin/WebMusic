@@ -274,6 +274,109 @@ public static class StoragePathMapper
             ? identity.ShareRelativePath
             : CombineWithoutDuplicateBaseDir(mapping.SourceBaseDir, identity.ShareRelativePath);
 
+        return ResolveValidatedLocalCandidate(effectiveRel, canonicalMountRoot, identity, resolveLinkTargetOverride);
+    }
+
+    /// <summary>
+    /// Resolves a share-root fallback local path for historical records stored under a sibling
+    /// top-level folder on the same Share (e.g. Share="DataSync", BasePath="DataSync/media",
+    /// RelativePath="sharedata/MOVIE/..."). Runs the exact same host/share match, traversal check,
+    /// and every-segment symlink containment inside <paramref name="canonicalMountRoot"/>.
+    /// Returns failure when the raw relative path does not differ from the primary combined path.
+    /// </summary>
+    public static LocalPathResolution ResolveShareRootFallbackLocalPath(
+        ScanSource source,
+        MediaFile media,
+        LocalMountMapping mapping,
+        string canonicalMountRoot) =>
+        ResolveShareRootFallbackLocalPath(source, media, mapping, canonicalMountRoot, resolveLinkTargetOverride: null);
+
+    internal static LocalPathResolution ResolveShareRootFallbackLocalPath(
+        ScanSource source,
+        MediaFile media,
+        LocalMountMapping mapping,
+        string canonicalMountRoot,
+        Func<string, string?>? resolveLinkTargetOverride)
+    {
+        if (!TryResolveTargetIdentity(source, media, out var identity, out var idError) || identity == null)
+        {
+            return new LocalPathResolution(false, null, idError ?? "unable to resolve target identity", null);
+        }
+
+        var expectedHost = NormalizeHost(mapping.ExpectedHost);
+        var expectedShare = NormalizeShare(mapping.ExpectedShare);
+        if (!string.Equals(identity.Host, expectedHost, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(identity.Share, expectedShare, StringComparison.OrdinalIgnoreCase))
+        {
+            return new LocalPathResolution(
+                false,
+                null,
+                $"target identity mismatch: actual={identity.Host}/{identity.Share} expected={expectedHost}/{expectedShare}",
+                identity);
+        }
+
+        var primaryRel = string.IsNullOrWhiteSpace(mapping.SourceBaseDir)
+            ? identity.ShareRelativePath
+            : CombineWithoutDuplicateBaseDir(mapping.SourceBaseDir, identity.ShareRelativePath);
+
+        var rawRel = NormalizeRelativePath(identity.UsedEndpointPath ? media.RelativePath : media.FilePath);
+        if (string.IsNullOrEmpty(rawRel) ||
+            string.Equals(rawRel, primaryRel, StringComparison.OrdinalIgnoreCase))
+        {
+            return new LocalPathResolution(false, null, "no distinct share-root fallback path", identity);
+        }
+
+        return ResolveValidatedLocalCandidate(
+            rawRel,
+            canonicalMountRoot,
+            identity with { ShareRelativePath = rawRel },
+            resolveLinkTargetOverride);
+    }
+
+    /// <summary>
+    /// Resolves a share-root fallback SMB path when an endpoint-backed record's <c>BasePath + RelativePath</c>
+    /// does not exist on the share because <c>RelativePath</c> already starts from a sibling folder at share root.
+    /// </summary>
+    public static bool TryResolveShareRootFallbackSmbPath(
+        ScanSource source,
+        MediaFile media,
+        string primarySmbPath,
+        out string fallbackSmbPath)
+    {
+        fallbackSmbPath = string.Empty;
+        if (media.StorageEndpoint == null || string.IsNullOrWhiteSpace(media.RelativePath))
+        {
+            return false;
+        }
+
+        // Re-verify host/share alignment before authorizing any fallback inside the connected share.
+        if (!TryResolveSmbPath(source, media, out _, out _, out _))
+        {
+            return false;
+        }
+
+        var rawRel = NormalizeRelativePath(media.RelativePath);
+        if (!TryValidateRelativeSegments(rawRel, out _, out _))
+        {
+            return false;
+        }
+
+        var candidate = rawRel.Replace('/', '\\');
+        if (string.Equals(candidate, primarySmbPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        fallbackSmbPath = candidate;
+        return true;
+    }
+
+    private static LocalPathResolution ResolveValidatedLocalCandidate(
+        string effectiveRel,
+        string canonicalMountRoot,
+        StorageTargetIdentity identity,
+        Func<string, string?>? resolveLinkTargetOverride)
+    {
         if (!TryValidateRelativeSegments(effectiveRel, out var segments, out var segError))
         {
             return new LocalPathResolution(false, null, segError, identity);
