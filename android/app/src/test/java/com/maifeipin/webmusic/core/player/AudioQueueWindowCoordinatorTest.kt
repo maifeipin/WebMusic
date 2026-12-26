@@ -33,7 +33,8 @@ class AudioQueueWindowCoordinatorTest {
             initialWindowSize = 80,
             chunkSize = 50,
             leadingPadding = 15,
-            prefetchThreshold = 15
+            prefetchThreshold = 15,
+            maxWindowSize = 240
         )
         val allIds = (1..131_076).toList()
         val plan = coordinator.startSession(orderedIds = allIds, startSongId = null)
@@ -54,7 +55,8 @@ class AudioQueueWindowCoordinatorTest {
             initialWindowSize = 80,
             chunkSize = 50,
             leadingPadding = 15,
-            prefetchThreshold = 15
+            prefetchThreshold = 15,
+            maxWindowSize = 240
         )
         val allIds = (1..500).toList()
         // Clicked song #121 (0-based index 120)
@@ -78,7 +80,9 @@ class AudioQueueWindowCoordinatorTest {
         assertEquals(50, tailPlan.ids.size)
         // Duplicate call while in-flight is suppressed
         assertNull(coordinator.planExpansionIfNeeded(currentPlayerIndex = 71, currentPlayerItemCount = 80))
-        assertTrue(coordinator.commitExpansion(tailPlan))
+        val tailCommit = coordinator.commitExpansion(tailPlan, tailPlan.ids, currentPlayerIndex = 70, currentPlayerItemCount = 80)
+        assertTrue(tailCommit.accepted)
+        assertEquals(0, tailCommit.evictCount)
         assertEquals(235, coordinator.windowEnd)
 
         // Approaching head (index 5 of 130 <= 15): expands [55, 105)
@@ -87,8 +91,96 @@ class AudioQueueWindowCoordinatorTest {
         assertEquals(AudioQueueWindowCoordinator.Direction.HEAD, headPlan!!.direction)
         assertEquals(55, headPlan.rangeStart)
         assertEquals(105, headPlan.rangeEnd)
-        assertTrue(coordinator.commitExpansion(headPlan))
+        val headCommit = coordinator.commitExpansion(headPlan, headPlan.ids, currentPlayerIndex = 5, currentPlayerItemCount = 130)
+        assertTrue(headCommit.accepted)
+        assertEquals(0, headCommit.evictCount)
         assertEquals(55, coordinator.windowStart)
+    }
+
+    @Test
+    fun slidingWindowEvictsHeadWhenTailExceedsMaxWindowSize() {
+        val coordinator = AudioQueueWindowCoordinator(
+            initialWindowSize = 80,
+            chunkSize = 50,
+            leadingPadding = 15,
+            prefetchThreshold = 15,
+            maxWindowSize = 240
+        )
+        coordinator.startSession((1..500).toList(), startSongId = 1)!!
+        // Expand tail three times: 80 -> 130 -> 180 -> 230 (no eviction yet)
+        var itemCount = 80
+        repeat(3) {
+            val idx = itemCount - 10
+            val p = coordinator.planExpansionIfNeeded(idx, itemCount)!!
+            val out = coordinator.commitExpansion(p, p.ids, idx, itemCount)
+            assertTrue(out.accepted)
+            assertEquals(0, out.evictCount)
+            itemCount += p.ids.size
+        }
+        assertEquals(0, coordinator.windowStart)
+        assertEquals(230, coordinator.windowEnd)
+
+        // 4th expansion: 230 + 50 = 280 > 240 -> must evict 40 from HEAD
+        val p4 = coordinator.planExpansionIfNeeded(currentPlayerIndex = 220, currentPlayerItemCount = 230)!!
+        val out4 = coordinator.commitExpansion(p4, p4.ids, currentPlayerIndex = 220, currentPlayerItemCount = 230)
+        assertTrue(out4.accepted)
+        assertEquals(AudioQueueWindowCoordinator.Direction.HEAD, out4.evictDirection)
+        assertEquals(40, out4.evictCount)
+        assertEquals(40, coordinator.windowStart)
+        assertEquals(280, coordinator.windowEnd)
+        assertEquals(240, coordinator.activeWindowSize)
+        assertTrue(coordinator.hasMoreHead)
+    }
+
+    @Test
+    fun slidingWindowEvictsTailWhenHeadExceedsMaxWindowSize() {
+        val coordinator = AudioQueueWindowCoordinator(
+            initialWindowSize = 80,
+            chunkSize = 50,
+            leadingPadding = 15,
+            prefetchThreshold = 15,
+            maxWindowSize = 240
+        )
+        // Start near #250 -> window [234, 314)
+        coordinator.startSession((1..500).toList(), startSongId = 250)!!
+        // Expand tail 3 times: [234, 464), 230 items
+        var itemCount = 80
+        repeat(3) {
+            val idx = itemCount - 10
+            val p = coordinator.planExpansionIfNeeded(idx, itemCount)!!
+            coordinator.commitExpansion(p, p.ids, idx, itemCount)
+            itemCount += p.ids.size
+        }
+        assertEquals(234, coordinator.windowStart)
+        assertEquals(464, coordinator.windowEnd)
+
+        // Now jump near head (index 5 of 230) -> HEAD expansion [184, 234), 230+50=280 -> evicts 40 from TAIL
+        val headPlan = coordinator.planExpansionIfNeeded(currentPlayerIndex = 5, currentPlayerItemCount = 230)!!
+        assertEquals(AudioQueueWindowCoordinator.Direction.HEAD, headPlan.direction)
+        val out = coordinator.commitExpansion(headPlan, headPlan.ids, currentPlayerIndex = 5, currentPlayerItemCount = 230)
+        assertTrue(out.accepted)
+        assertEquals(AudioQueueWindowCoordinator.Direction.TAIL, out.evictDirection)
+        assertEquals(40, out.evictCount)
+        assertEquals(184, coordinator.windowStart)
+        assertEquals(424, coordinator.windowEnd)
+        assertEquals(240, coordinator.activeWindowSize)
+    }
+
+    @Test
+    fun manualInsertAndRemoveKeepWindowBoundsConsistent() {
+        val coordinator = AudioQueueWindowCoordinator(initialWindowSize = 10, chunkSize = 5, maxWindowSize = 20)
+        coordinator.startSession((1..30).toList(), startSongId = 1)!!
+        assertEquals(10, coordinator.activeWindowSize)
+
+        coordinator.onItemInsertedAt(2, song(999))
+        assertEquals(11, coordinator.activeWindowSize)
+        assertEquals(31, coordinator.totalCount)
+        assertEquals(999, coordinator.allIds[2])
+
+        coordinator.onItemRemovedAt(2)
+        assertEquals(10, coordinator.activeWindowSize)
+        assertEquals(30, coordinator.totalCount)
+        assertEquals(3, coordinator.allIds[2])
     }
 
     @Test
@@ -107,6 +199,9 @@ class AudioQueueWindowCoordinatorTest {
             fetched = listOf(song(4, mediaType = "video"), song(5, mediaType = "audio"))
         )
         assertEquals(listOf(1, 2, 3, 5), resolved.map { it.id })
+        coordinator.finalizeInitialWindow(plan, resolved.map { it.id })
+        assertEquals(4, coordinator.activeWindowSize)
+        assertEquals(4, coordinator.totalCount)
     }
 
     @Test
@@ -116,13 +211,14 @@ class AudioQueueWindowCoordinatorTest {
 
         val plan1 = coordinator.planExpansionIfNeeded(currentPlayerIndex = 18, currentPlayerItemCount = 20)!!
         coordinator.failExpansion(plan1)
-        // Retry allowed immediately after failure
+        // Retry allowed immediately after failure without advancing windowEnd
+        assertEquals(20, coordinator.windowEnd)
         val plan2 = coordinator.planExpansionIfNeeded(currentPlayerIndex = 18, currentPlayerItemCount = 20)!!
         assertEquals(plan1.ids, plan2.ids)
 
         // Resetting session invalidates in-flight expansion commit
         coordinator.reset()
-        assertFalse(coordinator.commitExpansion(plan2))
+        assertFalse(coordinator.commitExpansion(plan2, plan2.ids, 18, 20).accepted)
     }
 
     @Test

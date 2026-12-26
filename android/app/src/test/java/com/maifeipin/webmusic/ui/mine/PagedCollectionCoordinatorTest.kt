@@ -342,4 +342,68 @@ class PagedCollectionCoordinatorTest {
 
         scope.cancel()
     }
+
+    @Test
+    fun unfavoriteDuringInFlightPaginationNeverResurrectsRemovedItem() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var state = PagedListState<FakeRow>()
+        val page2Gate = CompletableDeferred<PageFetchResult<FakeRow>>()
+
+        val coordinator = PagedCollectionCoordinator<FakeRow>(
+            scope = scope,
+            pageSize = 3,
+            ioDispatcher = Dispatchers.Unconfined,
+            keySelector = { it.id },
+            errorPrefix = "加载收藏失败",
+            fetcher = { page, _ ->
+                when (page) {
+                    1 -> PageFetchResult(
+                        total = 6,
+                        page = 1,
+                        items = listOf(FakeRow(1, "S1"), FakeRow(2, "S2"), FakeRow(3, "S3"))
+                    )
+                    2 -> page2Gate.await()
+                    else -> PageFetchResult(total = 6, page = page, items = emptyList())
+                }
+            },
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        coordinator.loadFirstPageIfNeeded()
+        assertEquals(listOf(1, 2, 3), state.items.map { it.id })
+        assertEquals(6, state.total)
+
+        // Start loading page 2 (suspends mid-flight)
+        coordinator.loadNextPage()
+        assertTrue(state.isLoadingMore)
+
+        // While page 2 is in-flight, user unfavorites song #2 (which was inside page 1)
+        val snap = coordinator.removeLocalReturningSnapshot { it.id == 2 }
+        assertNotNull(snap)
+        assertEquals(listOf(1, 3), state.items.map { it.id })
+        assertEquals(5, state.total)
+
+        // Now page 2 completes (even including a shifted overlap with #2 or #3):
+        // song #2 must NEVER be resurrected at the end of the list!
+        page2Gate.complete(
+            PageFetchResult(
+                total = 6,
+                page = 2,
+                items = listOf(FakeRow(2, "S2-stale"), FakeRow(4, "S4"), FakeRow(5, "S5"), FakeRow(6, "S6"))
+            )
+        )
+
+        assertFalse(state.isLoadingMore)
+        assertEquals(listOf(1, 3, 4, 5, 6), state.items.map { it.id })
+        assertEquals(5, state.total)
+        assertFalse(state.items.any { it.id == 2 })
+
+        // If the unfavorite API call later fails, restoreRemoved puts #2 back cleanly at index 1
+        coordinator.restoreRemoved(snap!!)
+        assertEquals(listOf(1, 2, 3, 4, 5, 6), state.items.map { it.id })
+        assertEquals(6, state.total)
+
+        scope.cancel()
+    }
 }

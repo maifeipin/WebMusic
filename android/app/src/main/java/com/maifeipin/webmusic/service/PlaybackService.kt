@@ -4,15 +4,29 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.maifeipin.webmusic.R
 import com.maifeipin.webmusic.WebMusicApplication
+import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.TokenManager
+import com.maifeipin.webmusic.core.network.WebMusicApi
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
+import com.maifeipin.webmusic.core.player.AudioQueueItemBuilder
+import com.maifeipin.webmusic.core.player.AudioQueueWindowSnapshot
+import com.maifeipin.webmusic.core.player.BackgroundAudioQueueManager
+import com.maifeipin.webmusic.core.player.Media3AudioQueuePlayerPort
 import com.maifeipin.webmusic.core.player.Media3PlayerAdapter
 import com.maifeipin.webmusic.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 class PlaybackService : MediaSessionService() {
 
@@ -20,12 +34,27 @@ class PlaybackService : MediaSessionService() {
     lateinit var playerAdapter: Media3PlayerAdapter
         private set
 
+    private lateinit var tokenManager: TokenManager
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var queueManager: BackgroundAudioQueueManager<MediaItem>
+
     override fun onCreate() {
         super.onCreate()
-        val tokenManager = TokenManager(this)
+        tokenManager = TokenManager(this)
         val okHttpClient = WebMusicNetwork.createClient(tokenManager)
         playerAdapter = Media3PlayerAdapter(this, okHttpClient)
         activeService = this
+
+        queueManager = BackgroundAudioQueueManager(
+            serviceScope = serviceScope,
+            playerPort = Media3AudioQueuePlayerPort(playerAdapter.getPlayer()),
+            fetchSongsByIds = { ids -> AudioQueueItemBuilder.fetchSongsByIdsWithApi(tokenManager, ids) },
+            buildItems = { songs -> AudioQueueItemBuilder.buildMediaItemsWithOfflinePreference(applicationContext, tokenManager, songs) },
+            onQueueMutated = {
+                _queueWindowState.value = queueManager.currentSnapshot
+            }
+        )
+
         com.maifeipin.webmusic.core.update.PlaybackSnapshot.restore(this, playerAdapter.getPlayer())
 
         val sessionActivityIntent = Intent(this, MainActivity::class.java)
@@ -40,11 +69,22 @@ class PlaybackService : MediaSessionService() {
             .setSessionActivity(pendingIntent)
             .build()
 
-        // 绑定音频均衡器至当前 ExoPlayer audioSessionId
+        // 绑定音频均衡器与前台服务级队列自动扩展监听（MainActivity 被系统销毁后仍可靠跨窗口连播）
         com.maifeipin.webmusic.core.audio.EqualizerManager.attachAudioSession(this, playerAdapter.audioSessionId)
-        playerAdapter.getPlayer().addListener(object : androidx.media3.common.Player.Listener {
+        playerAdapter.getPlayer().addListener(object : Player.Listener {
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 com.maifeipin.webmusic.core.audio.EqualizerManager.attachAudioSession(this@PlaybackService, audioSessionId)
+            }
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (isVideoPlayerActive || mediaItem?.mediaId?.startsWith("video_") == true) return
+                queueManager.onPlayerPositionChanged()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying && !isVideoPlayerActive) {
+                    queueManager.retryPendingExpansionIfNeeded()
+                }
             }
         })
 
@@ -72,6 +112,11 @@ class PlaybackService : MediaSessionService() {
         if (activeService === this) activeService = null
         isVideoPlayerActive = false
         activeVideoPlayer = null
+        if (::queueManager.isInitialized) {
+            queueManager.reset()
+        }
+        _queueWindowState.value = AudioQueueWindowSnapshot()
+        serviceScope.cancel()
         // 统一所有权释放，避免重复 release
         mediaSession?.run {
             runCatching { player = playerAdapter.getPlayer() }
@@ -87,9 +132,52 @@ class PlaybackService : MediaSessionService() {
         private var activeService: PlaybackService? = null
         private var activeVideoPlayer: Player? = null
 
+        private val _queueWindowState = MutableStateFlow(AudioQueueWindowSnapshot())
+        val queueWindowState: StateFlow<AudioQueueWindowSnapshot> = _queueWindowState.asStateFlow()
+
         @Volatile
         var isVideoPlayerActive: Boolean = false
             private set
+
+        /**
+         * 交由前台服务直接起播普通队列（曲库 / 离线 / 歌单），自动重置旧滑动窗口。
+         * @return true 表示服务已接管；false 表示服务尚未就绪（调用方可走兜底）。
+         */
+        fun playDirectQueue(songs: List<MediaFileDto>, startIndex: Int): Boolean {
+            val service = activeService ?: return false
+            detachVideoPlayer()
+            service.queueManager.playDirectQueue(songs, startIndex)
+            return true
+        }
+
+        /**
+         * 交由前台服务启动轻量 ID 索引有限滑动窗口播放（目录 / 收藏 / 历史）。
+         * 扩展与淘汰完全托管在 PlaybackService 内部，Activity 被销毁后后台仍无缝连播。
+         */
+        fun playWindowedIdQueue(
+            seedSongs: List<MediaFileDto>,
+            startSongId: Int?,
+            idLoader: suspend (WebMusicApi) -> List<Int>
+        ): Boolean {
+            val service = activeService ?: return false
+            detachVideoPlayer()
+            service.queueManager.playWindowedIdQueue(
+                seedSongs = seedSongs,
+                startSongId = startSongId,
+                idLoader = {
+                    val tm = service.tokenManager
+                    if (tm.token.isNullOrBlank()) emptyList()
+                    else idLoader(WebMusicNetwork.createApi(tm))
+                }
+            )
+            return true
+        }
+
+        /** 退出登录或清空会话时重置服务级队列窗口与在途扩展任务。 */
+        fun clearQueueSession() {
+            activeService?.queueManager?.reset()
+            _queueWindowState.value = AudioQueueWindowSnapshot()
+        }
 
         /**
          * 视频播放器打开时接管唯一 MediaSession：
@@ -132,6 +220,7 @@ class PlaybackService : MediaSessionService() {
             val service = activeService ?: error("播放服务尚未连接，请稍后重试")
             com.maifeipin.webmusic.core.update.PlaybackSnapshot.save(service, service.playerAdapter.getPlayer())
         }
+
         const val NOTIFICATION_ID = 1001
     }
 }

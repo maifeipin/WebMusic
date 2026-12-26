@@ -74,7 +74,7 @@ import com.google.common.util.concurrent.MoreExecutors
 import com.maifeipin.webmusic.core.lyrics.LyricLine
 import com.maifeipin.webmusic.core.lyrics.LyricsParser
 import com.maifeipin.webmusic.core.network.*
-import com.maifeipin.webmusic.core.player.AudioQueueWindowCoordinator
+import com.maifeipin.webmusic.core.player.AudioQueueItemBuilder
 import com.maifeipin.webmusic.core.player.PlaybackMode
 import com.maifeipin.webmusic.core.player.PlaybackTimeline
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
@@ -205,12 +205,8 @@ class MainActivity : ComponentActivity() {
     // 歌词防竞态异步 Job
     private var lyricsJob: Job? = null
 
-    // 播放队列注入任务（快速连续点击时只保留最后一次）
+    // 播放队列兜底注入任务（仅当 PlaybackService 尚未完成绑定时使用）
     private var playQueueJob: Job? = null
-
-    // 轻量 ID 索引窗口化音频队列协调器（面向 13 万首级大曲库/目录/收藏/历史按需补充队列）
-    private val audioQueueWindow = AudioQueueWindowCoordinator()
-    private var queueExpandJob: Job? = null
 
     private var onTreeUriSelected: ((Uri) -> Unit)? = null
     private var onMultipleDocumentsSelected: ((List<Uri>) -> Unit)? = null
@@ -299,10 +295,12 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onRemoveQueueIndex = { index ->
-                        mediaController?.let { c ->
-                            if (index in 0 until c.mediaItemCount) {
-                                c.removeMediaItem(index)
-                                syncQueueItems(c)
+                        if (!PlaybackService.removeQueueItemAt(index)) {
+                            mediaController?.let { c ->
+                                if (index in 0 until c.mediaItemCount) {
+                                    c.removeMediaItem(index)
+                                    syncQueueItems(c, forceRebuild = true)
+                                }
                             }
                         }
                     },
@@ -424,7 +422,7 @@ class MainActivity : ComponentActivity() {
                         return
                     }
                     currentMediaItemState.value = mediaItem
-                    syncQueueItems(controller)
+                    syncQueueItems(controller, forceRebuild = false)
                     PlaybackTimeline.onTransition(mediaItem?.mediaId)
                     // 切歌瞬间即时清零：新曲在 prepare 完成前拿不到时长，
                     // 若沿用上一曲的时长/位置，进度条与 seek 计算都会基于错误基准。
@@ -436,12 +434,11 @@ class MainActivity : ComponentActivity() {
                     } else {
                         lyricsState.value = emptyList()
                     }
-                    maybeExpandAudioQueueWindow(controller)
                 }
 
                 override fun onTimelineChanged(timeline: Timeline, reason: Int) {
                     if (PlaybackService.isVideoPlayerActive) return
-                    syncQueueItems(controller)
+                    syncQueueItems(controller, forceRebuild = true)
                 }
 
                 override fun onRepeatModeChanged(repeatMode: Int) {
@@ -513,19 +510,18 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * 将整个播放队列交付底层 ExoPlayer 统一管理
-     * 解决 Activity 销毁断连、锁屏切歌无感知问题
-     * 注入无碰撞 SHA-256 隔离缓存键 (ServerUrl + Username + MediaId + FileHash/SizeBytes)
-     *
-     * 本地优先：播放队列在入队前先批量查本地离线库，命中且文件仍存在时直接用 file:// 播放，
-     * 绕开服务端首包偶发的 SMB 冷读超时（实测单次 5~6 秒，叠加播放器退避会放大到十几秒）。
+     * 将普通播放队列交由 [PlaybackService] 统一管理（自动脱离 Activity 生命周期）。
+     * 离线优先与无碰撞 SHA-256 缓存键由 [AudioQueueItemBuilder] 统一构造。
      */
     private fun playQueue(songList: List<MediaFileDto>, startIndex: Int) {
+        if (songList.isEmpty()) return
+        playQueueJob?.cancel()
+        if (PlaybackService.playDirectQueue(songList, startIndex)) {
+            return
+        }
+        // 兜底：若前台服务尚未完成 onCreate（极罕见冷启动竞态），通过 MediaController 注入
         PlaybackService.detachVideoPlayer()
         val controller = mediaController ?: return
-        if (songList.isEmpty()) return
-        queueExpandJob?.cancel()
-        audioQueueWindow.reset()
         val currentSong = songList.getOrNull(startIndex)
         val audioList = songList.filter { !it.isVideo() }
         if (audioList.isEmpty()) return
@@ -536,297 +532,72 @@ class MainActivity : ComponentActivity() {
             startIndex.coerceIn(0, audioList.lastIndex)
         }
         PlaybackTimeline.onClick(audioList.size)
-        val storageServerUrl = tokenManager.serverUrl
-        val activeServerUrl = tokenManager.activeServerUrl
-        val username = tokenManager.username
-
-        // 快速连续点不同歌单时，只保留最后一次队列注入
-        playQueueJob?.cancel()
         playQueueJob = lifecycleScope.launch {
-            val mediaItems = buildQueueMediaItemsWithOfflinePreference(
-                audioList = audioList,
-                activeServerUrl = activeServerUrl,
-                storageServerUrl = storageServerUrl,
-                username = username
-            )
+            val mediaItems = withContext(Dispatchers.IO) {
+                AudioQueueItemBuilder.buildMediaItemsWithOfflinePreference(
+                    context = this@MainActivity,
+                    tokenManager = tokenManager,
+                    songs = audioList
+                )
+            }
             PlaybackTimeline.onQueueBuilt()
-
-            // 注入默认模式：保证首次播放默认享受列表循环
             if (controller.repeatMode == Player.REPEAT_MODE_OFF && !controller.shuffleModeEnabled) {
                 controller.repeatMode = Player.REPEAT_MODE_ALL
             }
-
             controller.setMediaItems(mediaItems, safeStartIndex, 0L)
             controller.prepare()
             controller.play()
-            syncQueueItems(controller)
+            syncQueueItems(controller, forceRebuild = true)
             PlaybackTimeline.onPrepared()
         }
     }
 
     /**
-     * 轻量 ID 索引窗口化起播（音乐目录 / 收藏 / 历史）：
-     * 1. 先获取完整有序音频 ID 索引（避免十万级 DTO/MediaItem 内存峰值）；
-     * 2. 仅按需水化初始活跃窗口（默认 80 首）并优先复用已加载页面的曲目元数据；
-     * 3. 切歌接近窗口头尾边界时由 [maybeExpandAudioQueueWindow] 无感按批补全；
-     * 4. 若弱网/离线导致 ID 索引拉取失败，自动降级为使用已加载种子列表起播，不中断体验。
+     * 轻量 ID 索引有限滑动窗口起播（音乐目录 / 收藏 / 历史）：
+     * 队列窗口协调、按需双向扩展、远端淘汰与弱网退避重试均已下沉至 [PlaybackService]，
+     * 彻底解耦 MainActivity 生命周期，后台销毁 Activity 后仍可无缝跨窗口连播。
      */
     private fun playQueueFromIdSource(
         seedSongs: List<MediaFileDto>,
         startSongId: Int?,
         idLoader: suspend (WebMusicApi) -> List<Int>
     ) {
-        PlaybackService.detachVideoPlayer()
-        val controller = mediaController ?: return
-        val audioSeeds = seedSongs.filter { !it.isVideo() }
-        val storageServerUrl = tokenManager.serverUrl
-        val activeServerUrl = tokenManager.activeServerUrl
-        val username = tokenManager.username
-
         playQueueJob?.cancel()
-        queueExpandJob?.cancel()
-        audioQueueWindow.reset()
-
-        if (tokenManager.token.isNullOrBlank()) {
-            if (audioSeeds.isNotEmpty()) {
-                val idx = startSongId?.let { id -> audioSeeds.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
-                playQueue(audioSeeds, idx)
-            }
+        if (PlaybackService.playWindowedIdQueue(seedSongs, startSongId, idLoader)) {
             return
         }
-
-        playQueueJob = lifecycleScope.launch {
-            val orderedIds = withContext(Dispatchers.IO) {
-                runCatching {
-                    val api = WebMusicNetwork.createApi(tokenManager)
-                    idLoader(api)
-                }.getOrDefault(emptyList())
-            }
-
-            if (orderedIds.isEmpty()) {
-                if (audioSeeds.isNotEmpty()) {
-                    val idx = startSongId?.let { id -> audioSeeds.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
-                    playQueue(audioSeeds, idx)
-                }
-                return@launch
-            }
-
-            val plan = audioQueueWindow.startSession(
-                orderedIds = orderedIds,
-                startSongId = startSongId,
-                seedSongs = audioSeeds
-            ) ?: return@launch
-
-            val missingIds = audioQueueWindow.missingMetadataIds(plan.windowIds)
-            val fetched = if (missingIds.isNotEmpty()) {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val api = WebMusicNetwork.createApi(tokenManager)
-                        api.getSongsByIds(missingIds)
-                    }.getOrDefault(emptyList())
-                }
-            } else {
-                emptyList()
-            }
-
-            if (plan.sessionVersion != audioQueueWindow.sessionVersion) return@launch
-
-            val windowSongs = audioQueueWindow.resolveOrderedSongs(plan.windowIds, fetched)
-            if (windowSongs.isEmpty()) {
-                if (audioSeeds.isNotEmpty()) {
-                    val idx = startSongId?.let { id -> audioSeeds.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
-                    playQueue(audioSeeds, idx)
-                }
-                return@launch
-            }
-
-            val safeStartIdx = startSongId?.let { id ->
-                windowSongs.indexOfFirst { it.id == id }.takeIf { it >= 0 }
-            } ?: plan.localStartIndex.coerceIn(0, windowSongs.lastIndex)
-
-            PlaybackTimeline.onClick(plan.totalCount)
-            val mediaItems = buildQueueMediaItemsWithOfflinePreference(
-                audioList = windowSongs,
-                activeServerUrl = activeServerUrl,
-                storageServerUrl = storageServerUrl,
-                username = username
-            )
-            if (plan.sessionVersion != audioQueueWindow.sessionVersion) return@launch
-
-            PlaybackTimeline.onQueueBuilt()
-            if (controller.repeatMode == Player.REPEAT_MODE_OFF && !controller.shuffleModeEnabled) {
-                controller.repeatMode = Player.REPEAT_MODE_ALL
-            }
-            controller.setMediaItems(mediaItems, safeStartIdx, 0L)
-            controller.prepare()
-            controller.play()
-            syncQueueItems(controller)
-            PlaybackTimeline.onPrepared()
-        }
-    }
-
-    /** 切歌接近窗口边界时按需水化下一批 / 上一批曲目并无感注入 ExoPlayer 队列。 */
-    private fun maybeExpandAudioQueueWindow(controller: MediaController) {
-        if (!audioQueueWindow.isActive || tokenManager.token.isNullOrBlank()) return
-        val plan = audioQueueWindow.planExpansionIfNeeded(
-            currentPlayerIndex = controller.currentMediaItemIndex,
-            currentPlayerItemCount = controller.mediaItemCount
-        ) ?: return
-
-        val storageServerUrl = tokenManager.serverUrl
-        val activeServerUrl = tokenManager.activeServerUrl
-        val username = tokenManager.username
-
-        queueExpandJob?.cancel()
-        queueExpandJob = lifecycleScope.launch {
-            try {
-                val missing = audioQueueWindow.missingMetadataIds(plan.ids)
-                val fetched = if (missing.isNotEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        val api = WebMusicNetwork.createApi(tokenManager)
-                        api.getSongsByIds(missing)
-                    }
-                } else {
-                    emptyList()
-                }
-                if (plan.sessionVersion != audioQueueWindow.sessionVersion) return@launch
-
-                val songs = audioQueueWindow.resolveOrderedSongs(plan.ids, fetched)
-                val mediaItems = if (songs.isNotEmpty()) {
-                    buildQueueMediaItemsWithOfflinePreference(
-                        audioList = songs,
-                        activeServerUrl = activeServerUrl,
-                        storageServerUrl = storageServerUrl,
-                        username = username
-                    )
-                } else {
-                    emptyList()
-                }
-                if (plan.sessionVersion != audioQueueWindow.sessionVersion) return@launch
-
-                val activeController = mediaController ?: return@launch
-                if (mediaItems.isNotEmpty()) {
-                    when (plan.direction) {
-                        AudioQueueWindowCoordinator.Direction.TAIL -> activeController.addMediaItems(mediaItems)
-                        AudioQueueWindowCoordinator.Direction.HEAD -> activeController.addMediaItems(0, mediaItems)
-                    }
-                }
-                audioQueueWindow.commitExpansion(plan)
-                syncQueueItems(activeController)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                audioQueueWindow.failExpansion(plan)
-            }
-        }
-    }
-
-    private suspend fun buildQueueMediaItemsWithOfflinePreference(
-        audioList: List<MediaFileDto>,
-        activeServerUrl: String,
-        storageServerUrl: String,
-        username: String?
-    ): List<MediaItem> {
-        val localPaths = withContext(Dispatchers.IO) {
-            runCatching {
-                LocalSongDatabase.getInstance(this@MainActivity).getLocalPathsWithImports(
-                    LocalSongDatabase.computeServerHash(storageServerUrl),
-                    LocalSongDatabase.computeUserHash(username),
-                    audioList.map { it.id }
-                )
-            }.getOrDefault(emptyMap())
-        }
-        val verifiedLocalPaths = withContext(Dispatchers.IO) {
-            if (localPaths.isEmpty()) {
-                emptyMap<Int, String>()
-            } else {
-                localPaths.filterValues { path ->
-                    if (path.startsWith("content://")) {
-                        runCatching {
-                            contentResolver.openInputStream(Uri.parse(path))?.use { true } ?: false
-                        }.getOrDefault(false)
-                    } else {
-                        runCatching { File(path).exists() }.getOrDefault(false)
-                    }
-                }
-            }
-        }
-        return audioList.map { song ->
-            buildQueueMediaItem(activeServerUrl, storageServerUrl, username, song, verifiedLocalPaths[song.id])
+        val audioSeeds = seedSongs.filter { !it.isVideo() }
+        if (audioSeeds.isNotEmpty()) {
+            val idx = startSongId?.let { id -> audioSeeds.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+            playQueue(audioSeeds, idx)
         }
     }
 
     /** 将曲目插入当前播放队列的下一首位置；若当前无队列则直接起播。 */
     private fun playNextInQueue(song: MediaFileDto) {
         if (song.isVideo()) return
+        if (PlaybackService.insertNextInQueue(song)) {
+            Toast.makeText(this@MainActivity, "已添加到下一首播放", Toast.LENGTH_SHORT).show()
+            return
+        }
         val controller = mediaController ?: return
         if (controller.mediaItemCount == 0) {
             playQueue(listOf(song), 0)
             return
         }
-        val activeServerUrl = tokenManager.activeServerUrl
-        val storageServerUrl = tokenManager.serverUrl
-        val username = tokenManager.username
         lifecycleScope.launch {
-            val localPath = withContext(Dispatchers.IO) {
-                val downloaded = OfflineDownloadManager.getDownloadedSong(
-                    this@MainActivity,
-                    storageServerUrl,
-                    username,
-                    song.id
-                )
-                val p = downloaded?.localFilePath ?: return@withContext null
-                val exists = if (p.startsWith("content://")) {
-                    runCatching { contentResolver.openInputStream(Uri.parse(p))?.use { true } ?: false }.getOrDefault(false)
-                } else {
-                    runCatching { File(p).exists() }.getOrDefault(false)
-                }
-                if (exists) p else null
-            }
-            val item = buildQueueMediaItem(activeServerUrl, storageServerUrl, username, song, localPath)
+            val item = withContext(Dispatchers.IO) {
+                AudioQueueItemBuilder.buildMediaItemsWithOfflinePreference(
+                    context = this@MainActivity,
+                    tokenManager = tokenManager,
+                    songs = listOf(song)
+                ).firstOrNull()
+            } ?: return@launch
             val insertIdx = (controller.currentMediaItemIndex + 1).coerceIn(0, controller.mediaItemCount)
             controller.addMediaItem(insertIdx, item)
-            syncQueueItems(controller)
+            syncQueueItems(controller, forceRebuild = true)
             Toast.makeText(this@MainActivity, "已添加到下一首播放", Toast.LENGTH_SHORT).show()
         }
-    }
-
-    private fun buildQueueMediaItem(
-        activeServerUrl: String,
-        storageServerUrl: String,
-        username: String?,
-        song: MediaFileDto,
-        localPath: String?
-    ): MediaItem {
-        val coverUrl = WebMusicNetwork.buildCoverUrl(activeServerUrl, song.coverArt)
-        val metadata = MediaMetadata.Builder()
-            .setTitle(song.title ?: "未知曲目 #${song.id}")
-            .setArtist(song.artist ?: "未知艺术家")
-            .setAlbumTitle(song.album ?: "未知专辑")
-            .apply {
-                if (!coverUrl.isNullOrBlank()) {
-                    setArtworkUri(Uri.parse(coverUrl))
-                }
-            }
-            .build()
-
-        val uri = if (localPath != null) {
-            MediaImportFilter.toPlayableUri(localPath)
-        } else {
-            Uri.parse(WebMusicNetwork.buildStreamUrl(activeServerUrl, song.id))
-        }
-
-        return MediaItem.Builder()
-            .setUri(uri)
-            .setMediaId(song.id.toString())
-            .apply {
-                if (localPath == null) {
-                    val safeCacheKey = WebMusicNetwork.generateSafeCacheKey(storageServerUrl, username, song)
-                    setCustomCacheKey(safeCacheKey)
-                }
-            }
-            .setMediaMetadata(metadata)
-            .build()
     }
 
     /**
@@ -935,8 +706,7 @@ class MainActivity : ComponentActivity() {
         getSharedPreferences("upgrade_playback", MODE_PRIVATE).edit().clear().commit()
         lyricsJob?.cancel()
         playQueueJob?.cancel()
-        queueExpandJob?.cancel()
-        audioQueueWindow.reset()
+        PlaybackService.clearQueueSession()
         mediaController?.let { controller ->
             controller.stop()
             controller.clearMediaItems()
@@ -948,13 +718,25 @@ class MainActivity : ComponentActivity() {
         lyricsState.value = emptyList()
     }
 
-    private fun syncQueueItems(controller: MediaController?) {
+    private fun syncQueueItems(controller: MediaController?, forceRebuild: Boolean = true) {
         if (controller == null) {
             queueItemsState.value = emptyList()
             return
         }
         val count = controller.mediaItemCount
         val currentIdx = controller.currentMediaItemIndex
+        val existing = queueItemsState.value
+        if (!forceRebuild && existing.size == count && count > 0) {
+            val currentMediaId = if (currentIdx in 0 until count) controller.getMediaItemAt(currentIdx).mediaId else null
+            if (currentMediaId == null || existing.getOrNull(currentIdx)?.mediaId == currentMediaId) {
+                val updated = existing.mapIndexed { idx, item ->
+                    val shouldBeCurrent = idx == currentIdx
+                    if (item.isCurrent == shouldBeCurrent) item else item.copy(isCurrent = shouldBeCurrent)
+                }
+                queueItemsState.value = updated
+                return
+            }
+        }
         val list = ArrayList<PlaybackQueueItem>(count)
         for (i in 0 until count) {
             val item = controller.getMediaItemAt(i)
