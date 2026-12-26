@@ -52,6 +52,7 @@ import com.maifeipin.webmusic.tv.ui.music.TvMusicSubTab
 import com.maifeipin.webmusic.tv.ui.navigation.TvLeftNavRail
 import com.maifeipin.webmusic.tv.ui.navigation.TvNavDestination
 import com.maifeipin.webmusic.tv.ui.navigation.TvNavRegistry
+import com.maifeipin.webmusic.tv.ui.player.TvVideoPlayerScreen
 import com.maifeipin.webmusic.tv.ui.remote.LocalTvRemoteCommandBus
 import com.maifeipin.webmusic.tv.ui.remote.TvRemoteCommandBus
 import com.maifeipin.webmusic.tv.ui.search.TvSearchScreen
@@ -64,7 +65,6 @@ import com.maifeipin.webmusic.tv.ui.theme.TvPreferences
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.tv.ui.theme.TvVideoViewMode
 import com.maifeipin.webmusic.tv.ui.video.TvVideoScreen
-import com.maifeipin.webmusic.ui.components.VideoPlayerDialog
 import com.maifeipin.webmusic.ui.host.WebMusicHostState
 import com.maifeipin.webmusic.ui.video.VideoHomeTab
 import kotlinx.coroutines.delay
@@ -143,12 +143,12 @@ fun TvAppRoot(
                 )
             }
 
-            // 全屏视频播放浮层（阶段 3.1E-3 将升级为 TvVideoPlayerOverlay，本阶段保持双内核播放能力并完善退出焦点恢复）
+            // TV 专属全屏遥控视频播放器（复用共享 VideoPlayerCoreHost，双内核/MediaSession/进度/完播统一收口）
             val activeVideo = host.video.activeSong
             if (activeVideo != null) {
                 val currentCtx = host.video.activeContext ?: VideoPlaybackContext.forMediaItem(activeVideo)
                 Box(modifier = Modifier.fillMaxSize()) {
-                    VideoPlayerDialog(
+                    TvVideoPlayerScreen(
                         song = activeVideo,
                         serverUrl = host.auth.activeServerUrl,
                         token = host.auth.tokenManager.token,
