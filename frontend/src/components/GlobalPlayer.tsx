@@ -11,7 +11,7 @@ import EditSongModal from './EditSongModal';
 export default function GlobalPlayer() {
     const {
         currentSong, isPlaying, togglePlay, showTranscodePrompt, confirmTranscode, transcodeMode, nextSong, prevSong,
-        isFavorite, toggleLike, updateCurrentSong, restoredTime, saveProgress, queue, playQueue, currentIndex
+        isFavorite, toggleLike, updateCurrentSong, restoredTime, saveProgress, queue, playQueueIndex, currentIndex, queueWindowStart, totalQueueCount
     } = usePlayer();
     const { isAuthenticated, authType } = useAuth();
     const audioRef = useRef<HTMLAudioElement>(null);
@@ -271,13 +271,13 @@ export default function GlobalPlayer() {
                                 {showQueue && !isMinimized && (
                                     <div className="mt-4 bg-black/40 rounded-lg p-2 max-h-48 overflow-y-auto custom-scrollbar border border-white/5" onMouseDown={e => e.stopPropagation()}>
                                         <div className="text-xs text-gray-400 mb-2 px-1 flex justify-between">
-                                            <span>Queue ({queue.length})</span>
+                                            <span>Queue ({totalQueueCount || queue.length})</span>
                                             <button onClick={() => setShowQueue(false)}>Close</button>
                                         </div>
                                         <div className="space-y-1">
                                             {queue.map((song, idx) => (
-                                                <div key={`${song.id}-${idx}`} onClick={() => playQueue(queue, idx)} className={`text-sm py-1.5 px-2 rounded cursor-pointer truncate flex items-center justify-between group ${idx === currentIndex ? 'bg-blue-600/30 text-blue-200 font-medium' : 'hover:bg-white/5 text-gray-300'}`}>
-                                                    <span className="truncate flex-1">{idx + 1}. {song.title}</span>
+                                                <div key={`${song.id}-${idx}`} onClick={() => playQueueIndex(idx)} className={`text-sm py-1.5 px-2 rounded cursor-pointer truncate flex items-center justify-between group ${idx === currentIndex ? 'bg-blue-600/30 text-blue-200 font-medium' : 'hover:bg-white/5 text-gray-300'}`}>
+                                                    <span className="truncate flex-1">{queueWindowStart + idx + 1}. {song.title}</span>
                                                     <span className="text-xs text-gray-500 ml-2 group-hover:block hidden">{song.artist}</span>
                                                 </div>
                                             ))}
@@ -369,10 +369,10 @@ export default function GlobalPlayer() {
                                         {queue.map((song, idx) => (
                                             <div
                                                 key={`${song.id}-${idx}-mb`}
-                                                onClick={() => playQueue(queue, idx)}
+                                                onClick={() => playQueueIndex(idx)}
                                                 className={`flex items-center gap-3 p-2 rounded-lg ${idx === currentIndex ? 'bg-blue-500/20 text-blue-400' : 'text-gray-400'}`}
                                             >
-                                                <span className="text-sm font-mono w-6 opacity-50">{idx + 1}</span>
+                                                <span className="text-sm font-mono w-8 opacity-50">{queueWindowStart + idx + 1}</span>
                                                 <div className="flex-1 min-w-0">
                                                     <div className="font-medium truncate text-base">{song.title}</div>
                                                     <div className="text-sm opacity-60 truncate">{song.artist}</div>

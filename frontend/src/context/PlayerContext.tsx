@@ -1,6 +1,7 @@
-import { createContext, useContext, useState, useEffect, type ReactNode } from 'react';
+import { createContext, useContext, useState, useEffect, useRef, useCallback, type ReactNode } from 'react';
 import * as api from '../services/api';
 import { useAuth } from './AuthContext';
+import { WebQueueWindow, type WebQueueSnapshot } from '../utils/webQueueWindow';
 
 // Song Interface
 export interface Song {
@@ -27,11 +28,15 @@ interface PlayerContextType {
     prevSong: () => void;
     playNext: () => void;
     playPrev: () => void;
-    // Queue
+    // Queue (bounded active window + full ordered ID metadata)
     queue: Song[];
     currentIndex: number;
+    queueWindowStart: number;
+    totalQueueCount: number;
+    globalCurrentIndex: number;
     addToQueue: (song: Song) => void;
     playQueue: (songs: Song[], startIndex?: number) => void;
+    playQueueIndex: (localIndex: number) => void;
     playQueueByIds: (ids: number[], startSongId?: number) => Promise<boolean>;
     // Transcoding
     showTranscodePrompt: boolean;
@@ -56,10 +61,21 @@ export const usePlayer = () => {
     return context;
 };
 
+function normalizeSongDto(raw: any): Song {
+    return {
+        ...raw,
+        duration: raw.totalSeconds || raw.duration || 0,
+    };
+}
+
 export function PlayerProvider({ children }: { children: ReactNode }) {
+    const queueWindowRef = useRef<WebQueueWindow<Song>>(new WebQueueWindow<Song>());
     const [currentSong, setCurrentSong] = useState<Song | null>(null);
     const [queue, setQueue] = useState<Song[]>([]);
     const [currentIndex, setCurrentIndex] = useState<number>(-1);
+    const [queueWindowStart, setQueueWindowStart] = useState<number>(0);
+    const [totalQueueCount, setTotalQueueCount] = useState<number>(0);
+    const [globalCurrentIndex, setGlobalCurrentIndex] = useState<number>(-1);
     const [isPlaying, setIsPlaying] = useState(false);
     const [showTranscodePrompt, setShowTranscodePrompt] = useState(false);
     const [pendingSong, setPendingSong] = useState<Song | null>(null);
@@ -67,19 +83,76 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const [favorites, setFavorites] = useState<Set<number>>(new Set());
     const [restoredTime, setRestoredTime] = useState(0);
 
-    // Initial Restore
+    const fetchWindowSongs = useCallback(async (ids: number[]): Promise<Song[]> => {
+        if (!ids.length) return [];
+        const res = await api.getSongsByIds(ids);
+        const rawSongs: any[] = Array.isArray(res.data) ? res.data : [];
+        return rawSongs
+            .filter(s => (s.mediaType || 'audio') !== 'video')
+            .map(normalizeSongDto);
+    }, []);
+
+    const applyWindowSnapshot = useCallback((snap: WebQueueSnapshot<Song>) => {
+        setQueue(snap.activeSongs);
+        setCurrentIndex(snap.localIndex);
+        setQueueWindowStart(snap.windowStart);
+        setTotalQueueCount(snap.totalCount);
+        setGlobalCurrentIndex(snap.globalIndex);
+    }, []);
+
+    const prefetchSurroundingWindow = useCallback(() => {
+        queueWindowRef.current
+            .ensureWindowAroundCurrent(fetchWindowSongs)
+            .then(updated => {
+                if (updated) {
+                    applyWindowSnapshot(updated);
+                }
+            })
+            .catch(err => {
+                console.warn('Background web queue window prefetch failed (will retry on demand)', err);
+            });
+    }, [fetchWindowSongs, applyWindowSnapshot]);
+
+    const persistPlayerState = useCallback((allIds: number[], activeSongId: number | undefined, currentTime = 0) => {
+        if (!allIds.length) return;
+        const deviceId = localStorage.getItem('webmusic_device_id');
+        const buildPayload = (idsToSave: number[]) =>
+            JSON.stringify({
+                version: 2,
+                songIds: idsToSave,
+                currentSongId: activeSongId,
+                currentTime,
+                deviceId,
+                lastUpdated: Date.now(),
+            });
+
+        try {
+            localStorage.setItem('webmusic_player_state', buildPayload(allIds));
+        } catch {
+            // Fallback only if browser localStorage quota is exceeded on 100k+ ID arrays
+            const center = activeSongId != null ? Math.max(0, allIds.indexOf(activeSongId)) : 0;
+            const start = Math.max(0, center - 2500);
+            const fallbackSlice = allIds.slice(start, start + 5000);
+            try {
+                localStorage.setItem('webmusic_player_state', buildPayload(fallbackSlice));
+            } catch (e) {
+                console.warn('Failed to persist player state to localStorage', e);
+            }
+        }
+    }, []);
+
+    // Initial Restore (hydrates only a bounded window around the saved song even for 5,001+ saved IDs)
     useEffect(() => {
         const init = async () => {
             // 1. Device ID
             let deviceId = localStorage.getItem('webmusic_device_id');
             if (!deviceId) {
-                // Polyfill for randomUUID
                 if (typeof crypto !== 'undefined' && crypto.randomUUID) {
                     deviceId = crypto.randomUUID();
                 } else {
-                    // Simple replacement for non-secure contexts
                     deviceId = 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
-                        var r = Math.random() * 16 | 0, v = c === 'x' ? r : (r & 0x3 | 0x8);
+                        const r = (Math.random() * 16) | 0;
+                        const v = c === 'x' ? r : (r & 0x3) | 0x8;
                         return v.toString(16);
                     });
                 }
@@ -91,65 +164,50 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             if (raw) {
                 try {
                     const state = JSON.parse(raw);
-                    if (state.songIds && state.songIds.length > 0) {
-                        // Fetch full song details
-                        const res = await api.getSongsByIds(state.songIds);
-                        if (res.data && res.data.length > 0) {
-                            setQueue(res.data);
-                            // Restore index and time
-                            if (state.currentSongId) {
-                                const idx = res.data.findIndex((s: Song) => s.id === state.currentSongId);
-                                if (idx !== -1) {
-                                    setCurrentIndex(idx);
-                                    // Important: set currentSong explicitly to trigger UI
-                                    setCurrentSong(res.data[idx]);
-                                    setRestoredTime(state.currentTime || 0);
-                                    // Do NOT auto play
-                                    setIsPlaying(false);
-                                }
-                            } else {
-                                setCurrentIndex(0);
-                                setCurrentSong(res.data[0]);
+                    if (Array.isArray(state.songIds) && state.songIds.length > 0) {
+                        const snap = await queueWindowRef.current.startWithIds(
+                            state.songIds,
+                            state.currentSongId,
+                            fetchWindowSongs
+                        );
+                        if (snap && snap.currentSong) {
+                            applyWindowSnapshot(snap);
+                            setCurrentSong(snap.currentSong);
+                            if (state.currentSongId && snap.currentSong.id === state.currentSongId) {
+                                setRestoredTime(state.currentTime || 0);
                             }
+                            setIsPlaying(false);
                         }
                     }
                 } catch (e) {
-                    console.error("Failed to restore player state", e);
+                    console.error('Failed to restore player state', e);
                 }
             }
         };
         init();
-    }, []);
+    }, [fetchWindowSongs, applyWindowSnapshot]);
 
-    // Save State on Change
+    // Save State on Queue / Current Song Change (preserves complete ordered IDs)
     useEffect(() => {
-        if (queue.length === 0) return;
-
-        const state = {
-            version: 1,
-            songIds: queue.map(s => s.id),
-            currentSongId: currentSong?.id,
-            currentTime: 0, // Gets updated by GlobalPlayer separately or we assume 0 here
-            deviceId: localStorage.getItem('webmusic_device_id'),
-            lastUpdated: Date.now()
-        };
-        // We only save structure here. Time saving needs to be triggered by audio events.
-        localStorage.setItem('webmusic_player_state', JSON.stringify(state));
-    }, [queue, currentSong]);
+        const allIds = queueWindowRef.current.getAllIds();
+        if (allIds.length === 0) return;
+        persistPlayerState(allIds, currentSong?.id, 0);
+    }, [queue, totalQueueCount, currentSong?.id, persistPlayerState]);
 
     // Helper to update just the time in local storage (called by GlobalPlayer)
     const saveProgress = (time: number) => {
         const raw = localStorage.getItem('webmusic_player_state');
         if (raw) {
-            const state = JSON.parse(raw);
-            state.currentTime = time;
-            state.lastUpdated = Date.now();
-            localStorage.setItem('webmusic_player_state', JSON.stringify(state));
+            try {
+                const state = JSON.parse(raw);
+                state.currentTime = time;
+                state.lastUpdated = Date.now();
+                localStorage.setItem('webmusic_player_state', JSON.stringify(state));
+            } catch {
+                // Ignore storage quota errors during periodic progress writes
+            }
         }
     };
-
-    // ... existing loadFavorites ...
-
 
     // Use Auth Context to react to login/logout
     const { isAuthenticated } = useAuth();
@@ -157,7 +215,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     useEffect(() => {
         const loadFavorites = async () => {
             if (!isAuthenticated) {
-                setFavorites(new Set()); // Clear favorites on logout
+                setFavorites(new Set());
                 return;
             }
 
@@ -166,7 +224,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
                 setFavorites(new Set(res.data));
             } catch (e: any) {
                 if (e.response?.status !== 401) {
-                    console.warn("Failed to load favorites", e);
+                    console.warn('Failed to load favorites', e);
                 }
             }
         };
@@ -175,10 +233,10 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     // Record History on Song Change
     useEffect(() => {
-        if (currentSong && isPlaying) { // Only record if playing
-            api.addToHistory(currentSong.id).catch(err => console.error("History log failed", err));
+        if (currentSong && isPlaying) {
+            api.addToHistory(currentSong.id).catch(err => console.error('History log failed', err));
         }
-    }, [currentSong?.id]); // Only on ID change
+    }, [currentSong?.id]);
 
     const isFavorite = (id: number) => favorites.has(id);
 
@@ -195,71 +253,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             await api.toggleFavorite(id);
             return !wasFav;
         } catch (e) {
-            // Roll back optimistic state on failure and rethrow so callers can revert list UI too
             setFavorites(prev => {
                 const reverted = new Set(prev);
                 if (wasFav) reverted.add(id);
                 else reverted.delete(id);
                 return reverted;
             });
-            console.error("Failed to toggle favorite", e);
+            console.error('Failed to toggle favorite', e);
             throw e;
         }
     };
 
-    const playSong = (song: Song) => {
-        setRestoredTime(0); // Reset restore time on manual play
-        playQueue([song], 0);
-    };
-
-    const playQueue = (songs: Song[], startIndex: number = 0) => {
-        if (!songs.length) return;
-        const safeIndex = Math.max(0, Math.min(startIndex, songs.length - 1));
-        setRestoredTime(0);
-        setQueue(songs);
-        setCurrentIndex(safeIndex);
-        loadSong(songs[safeIndex]);
-    };
-
-    const playQueueByIds = async (ids: number[], startSongId?: number): Promise<boolean> => {
-        if (!ids.length) return false;
-        // Guard extremely large root folders (e.g. 130,000 tracks) while supporting full 1,000+ queues smoothly.
-        const MAX_WEB_HYDRATED_QUEUE = 2000;
-        let effectiveIds = ids;
-        if (ids.length > MAX_WEB_HYDRATED_QUEUE) {
-            const startIdx = startSongId != null ? Math.max(0, ids.indexOf(startSongId)) : 0;
-            const sliceStart = Math.max(0, startIdx - 100);
-            effectiveIds = ids.slice(sliceStart, sliceStart + MAX_WEB_HYDRATED_QUEUE);
-        }
-
-        const res = await api.getSongsByIds(effectiveIds);
-        const rawSongs: any[] = Array.isArray(res.data) ? res.data : [];
-        const audioSongs: Song[] = rawSongs
-            .filter(s => (s.mediaType || 'audio') !== 'video')
-            .map(s => ({
-                ...s,
-                duration: s.totalSeconds || s.duration || 0
-            }));
-        if (audioSongs.length === 0) return false;
-
-        const targetIdx = startSongId != null
-            ? Math.max(0, audioSongs.findIndex(s => s.id === startSongId))
-            : 0;
-        playQueue(audioSongs, targetIdx);
-        return true;
-    };
-
-    const addToQueue = (song: Song) => {
-        setQueue(prev => [...prev, song]);
-    };
-
-    const loadSong = (song: Song) => {
-        // 1. Check Format
+    const loadSong = useCallback((song: Song) => {
         const ext = song.filePath ? song.filePath.split('.').pop()?.toLowerCase() : '';
         const supported = ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac'];
-        // Known problematic: wma, ape, dsf
-        // Force transcode if duration is missing/zero (fixes problematic files)
-        const webSafe = supported.includes(ext || '') && (song.duration > 0);
+        const webSafe = supported.includes(ext || '') && song.duration > 0;
 
         if (webSafe) {
             setTranscodeMode(false);
@@ -269,6 +277,46 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             setPendingSong(song);
             setShowTranscodePrompt(true);
         }
+    }, []);
+
+    const playSong = (song: Song) => {
+        setRestoredTime(0);
+        playQueue([song], 0);
+    };
+
+    const playQueue = (songs: Song[], startIndex = 0) => {
+        if (!songs.length) return;
+        const normalized = songs.map(normalizeSongDto);
+        const snap = queueWindowRef.current.startWithSongs(normalized, startIndex);
+        if (!snap.currentSong) return;
+        setRestoredTime(0);
+        applyWindowSnapshot(snap);
+        loadSong(snap.currentSong);
+    };
+
+    const playQueueIndex = (localIdx: number) => {
+        const snap = queueWindowRef.current.jumpToLocalIndex(localIdx);
+        if (!snap || !snap.currentSong) return;
+        setRestoredTime(0);
+        applyWindowSnapshot(snap);
+        loadSong(snap.currentSong);
+        prefetchSurroundingWindow();
+    };
+
+    const playQueueByIds = async (ids: number[], startSongId?: number): Promise<boolean> => {
+        if (!ids.length) return false;
+        const snap = await queueWindowRef.current.startWithIds(ids, startSongId, fetchWindowSongs);
+        if (!snap || !snap.currentSong) return false;
+        setRestoredTime(0);
+        applyWindowSnapshot(snap);
+        loadSong(snap.currentSong);
+        prefetchSurroundingWindow();
+        return true;
+    };
+
+    const addToQueue = (song: Song) => {
+        const snap = queueWindowRef.current.addSongToTail(normalizeSongDto(song));
+        applyWindowSnapshot(snap);
     };
 
     const confirmTranscode = (shouldTranscode: boolean) => {
@@ -288,56 +336,70 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         if (currentSong) {
             const updated = { ...currentSong, ...updates };
             setCurrentSong(updated);
-            // Also update in queue if present
-            setQueue(prev => prev.map(s => s.id === updated.id ? updated : s));
+            const snap = queueWindowRef.current.updateSong(updated);
+            applyWindowSnapshot(snap);
         }
     };
 
     const togglePlay = () => setIsPlaying(!isPlaying);
 
-    const nextSong = () => {
-        if (currentIndex < queue.length - 1) {
-            const nextIdx = currentIndex + 1;
-            setRestoredTime(0);
-            setCurrentIndex(nextIdx);
-            loadSong(queue[nextIdx]);
-        }
-    };
+    const nextSong = useCallback(() => {
+        queueWindowRef.current
+            .stepNext(fetchWindowSongs)
+            .then(snap => {
+                if (!snap || !snap.currentSong) return;
+                setRestoredTime(0);
+                applyWindowSnapshot(snap);
+                loadSong(snap.currentSong);
+                prefetchSurroundingWindow();
+            })
+            .catch(err => console.error('Failed to advance web queue window', err));
+    }, [fetchWindowSongs, applyWindowSnapshot, loadSong, prefetchSurroundingWindow]);
 
-    const prevSong = () => {
-        if (currentIndex > 0) {
-            const prevIdx = currentIndex - 1;
-            setRestoredTime(0);
-            setCurrentIndex(prevIdx);
-            loadSong(queue[prevIdx]);
-        }
-    };
+    const prevSong = useCallback(() => {
+        queueWindowRef.current
+            .stepPrev(fetchWindowSongs)
+            .then(snap => {
+                if (!snap || !snap.currentSong) return;
+                setRestoredTime(0);
+                applyWindowSnapshot(snap);
+                loadSong(snap.currentSong);
+                prefetchSurroundingWindow();
+            })
+            .catch(err => console.error('Failed to step back web queue window', err));
+    }, [fetchWindowSongs, applyWindowSnapshot, loadSong, prefetchSurroundingWindow]);
 
     return (
-        <PlayerContext.Provider value={{
-            currentSong,
-            isPlaying,
-            playSong,
-            togglePlay,
-            nextSong,
-            prevSong,
-            playNext: nextSong, // Alias
-            playPrev: prevSong, // Alias
-            showTranscodePrompt,
-            confirmTranscode,
-            transcodeMode,
-            playQueue,
-            playQueueByIds,
-            queue,
-            currentIndex,
-            addToQueue,
-            isFavorite,
-            toggleLike,
-            updateCurrentSong,
-            restoredTime, // Exposed for GlobalPlayer
-            saveProgress  // Exposed for GlobalPlayer
-        }}>
+        <PlayerContext.Provider
+            value={{
+                currentSong,
+                isPlaying,
+                playSong,
+                togglePlay,
+                nextSong,
+                prevSong,
+                playNext: nextSong,
+                playPrev: prevSong,
+                showTranscodePrompt,
+                confirmTranscode,
+                transcodeMode,
+                playQueue,
+                playQueueIndex,
+                playQueueByIds,
+                queue,
+                currentIndex,
+                queueWindowStart,
+                totalQueueCount,
+                globalCurrentIndex,
+                addToQueue,
+                isFavorite,
+                toggleLike,
+                updateCurrentSong,
+                restoredTime,
+                saveProgress,
+            }}
+        >
             {children}
         </PlayerContext.Provider>
     );
-};
+}

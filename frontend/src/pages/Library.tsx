@@ -1,7 +1,7 @@
 import { useEffect, useState, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { usePlayer } from '../context/PlayerContext';
-import { getDirectoryIds, getFiles, getGroups, getSongsByIds } from '../services/api';
+import { getDirectoryIds, getFiles, getGroups } from '../services/api';
 import { Play, Music, Folder, List, Grid, ChevronRight, ChevronDown, ArrowUp, ArrowDown, CheckSquare, Square, X, ListPlus, HardDrive, Heart, ListMusic, SlidersHorizontal, Eye, EyeOff, Lock } from 'lucide-react';
 import DirectoryTree, { makeFolderKey } from '../components/DirectoryTree';
 import AddToPlaylistModal from '../components/AddToPlaylistModal';
@@ -668,14 +668,11 @@ export default function Library() {
             return;
         }
 
-        // Resolve for mixed selection (batched via getSongsByIds, supports >500 songs cleanly)
+        // Resolve for mixed selection (uses on-demand windowed queue so 5,000+ selections never truncate or spike memory)
         const ids = await resolveSelection();
         if (ids.length > 0) {
             try {
-                const res = await getSongsByIds(ids);
-                if (res.data.length > 0) {
-                    playQueue(res.data, 0);
-                }
+                await playQueueByIds(ids);
             } catch (e) { console.error(e); }
         }
     };
