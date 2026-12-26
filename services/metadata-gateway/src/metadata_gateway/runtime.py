@@ -25,6 +25,8 @@ from metadata_gateway.core.security import (
     raise_error,
 )
 from metadata_gateway.core.singleflight import SingleFlight
+from metadata_gateway.domains.video.service import VideoMetadataService
+from metadata_gateway.providers.douban import create_douban_provider
 from metadata_gateway.providers.imdb_tsv import ImdbTsvSyncer
 from metadata_gateway.providers.tmdb import TmdbProvider
 from metadata_gateway.providers.wikidata import WikidataMappingProvider
@@ -64,9 +66,11 @@ class GatewayRuntime:
         self.imdb_syncer = ImdbTsvSyncer(settings, self.db, self.imdb_repo)
         self.wikidata_provider = WikidataMappingProvider(settings, self.db, self.mapping_repo)
 
-        # Plugged in during 3.3C-4 / 3.3C-5
-        self.douban_provider: Any = None
-        self.video_service: Any = None
+        # Douban pluggable provider & video aggregator service (3.3C-4)
+        self.douban_provider = create_douban_provider(settings)
+        self.video_service = VideoMetadataService(self)
+
+        # Plugged in during 3.3C-5
         self.image_proxy: Any = None
 
         self._background_tasks: set[asyncio.Task[Any]] = set()
