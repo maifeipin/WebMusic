@@ -2,6 +2,8 @@ package com.maifeipin.webmusic.service
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
@@ -31,6 +33,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 @OptIn(UnstableApi::class)
@@ -44,6 +47,8 @@ class PlaybackService : MediaSessionService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var queueManager: BackgroundAudioQueueManager<MediaItem>
     private lateinit var sessionPlayer: WindowedQueueForwardingPlayer
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -61,6 +66,11 @@ class PlaybackService : MediaSessionService() {
                 _queueWindowState.value = queueManager.currentSnapshot
                 if (::sessionPlayer.isInitialized) {
                     sessionPlayer.notifyCommandsChanged()
+                }
+            },
+            onPlaybackModeChanged = {
+                if (::sessionPlayer.isInitialized) {
+                    sessionPlayer.notifyModeAndCommandsChanged()
                 }
             }
         )
@@ -105,6 +115,25 @@ class PlaybackService : MediaSessionService() {
             }
         })
 
+        // 网络恢复监听：弱网导致窗口末曲结束暂停等待时，网络一恢复即自动补齐并续播下一首
+        runCatching {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        serviceScope.launch {
+                            if (!isVideoPlayerActive) {
+                                queueManager.retryPendingExpansionIfNeeded()
+                            }
+                        }
+                    }
+                }
+                cm.registerDefaultNetworkCallback(cb)
+                connectivityManager = cm
+                networkCallback = cb
+            }
+        }
+
         startForegroundNotification()
     }
 
@@ -129,6 +158,11 @@ class PlaybackService : MediaSessionService() {
         if (activeService === this) activeService = null
         isVideoPlayerActive = false
         activeVideoPlayer = null
+        runCatching {
+            networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
+        }
+        networkCallback = null
+        connectivityManager = null
         if (::queueManager.isInitialized) {
             queueManager.reset()
         }
@@ -277,7 +311,7 @@ class PlaybackService : MediaSessionService() {
             }
         }
 
-        private fun notifyModeAndCommandsChanged() {
+        fun notifyModeAndCommandsChanged() {
             val rMode = repeatMode
             val sEnabled = shuffleModeEnabled
             val cmds = availableCommands

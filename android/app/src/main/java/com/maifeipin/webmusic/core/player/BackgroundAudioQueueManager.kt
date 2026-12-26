@@ -43,6 +43,7 @@ interface AudioQueuePlayerPort<TItem> {
     fun insertAt(index: Int, item: TItem)
     fun removeAt(index: Int)
     fun replaceSurroundingItems(beforeItems: List<TItem>, afterItems: List<TItem>)
+    fun seekToIndexAndPlay(index: Int)
     fun setNativePlaybackMode(repeatMode: Int, shuffleEnabled: Boolean)
 }
 
@@ -126,6 +127,14 @@ class Media3AudioQueuePlayerPort(
         }
     }
 
+    override fun seekToIndexAndPlay(index: Int) {
+        if (player.mediaItemCount == 0) return
+        val safeIdx = index.coerceIn(0, player.mediaItemCount - 1)
+        player.seekToDefaultPosition(safeIdx)
+        player.prepare()
+        player.play()
+    }
+
     override fun setNativePlaybackMode(repeatMode: Int, shuffleEnabled: Boolean) {
         if (player.repeatMode != repeatMode) {
             player.repeatMode = repeatMode
@@ -152,10 +161,18 @@ class BackgroundAudioQueueManager<TItem>(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val retryDelayMs: Long = 5_000L,
     private val random: Random = Random.Default,
-    private val onQueueMutated: () -> Unit = {}
+    private val onQueueMutated: () -> Unit = {},
+    private val onPlaybackModeChanged: () -> Unit = {}
 ) {
     companion object {
         private const val TAG = "BgAudioQueueManager"
+    }
+
+    private enum class PendingBoundaryAction {
+        ADVANCE_NEXT,
+        ADVANCE_PREVIOUS,
+        WRAP_START,
+        WRAP_END
     }
 
     private var startJob: Job? = null
@@ -166,6 +183,9 @@ class BackgroundAudioQueueManager<TItem>(
 
     @Volatile
     private var hasPendingRetry: Boolean = false
+
+    @Volatile
+    private var pendingBoundaryAction: PendingBoundaryAction? = null
 
     @Volatile
     var logicalRepeatMode: Int = Player.REPEAT_MODE_ALL
@@ -199,6 +219,7 @@ class BackgroundAudioQueueManager<TItem>(
         modeJob = null
         jumpJob = null
         hasPendingRetry = false
+        pendingBoundaryAction = null
         coordinator.reset()
         publishState()
     }
@@ -247,16 +268,22 @@ class BackgroundAudioQueueManager<TItem>(
      */
     fun handleSeekNext(): Boolean {
         if (!coordinator.isActive || coordinator.totalCount == 0) return false
-        if (playerPort.currentIndex < playerPort.itemCount - 1) return false
+        if (playerPort.currentIndex < playerPort.itemCount - 1) {
+            pendingBoundaryAction = null
+            return false
+        }
 
         if (coordinator.hasMoreTail) {
-            // 弱网导致尾部尚未及时预取完成：立即触发扩展，避免误回绕
+            // 弱网导致尾部尚未及时预取完成：保留待续播下一首意图，网络恢复并补齐后自动切歌播放
+            pendingBoundaryAction = PendingBoundaryAction.ADVANCE_NEXT
+            hasPendingRetry = true
             onPlayerPositionChanged()
             return true
         }
 
         if (logicalRepeatMode == Player.REPEAT_MODE_ALL) {
             if (coordinator.hasMoreHead || logicalShuffleEnabled) {
+                pendingBoundaryAction = PendingBoundaryAction.WRAP_START
                 jumpToGlobalIndexInternal(
                     targetGlobalIndex = 0,
                     reshuffleIfShuffleEnabled = logicalShuffleEnabled,
@@ -274,14 +301,20 @@ class BackgroundAudioQueueManager<TItem>(
      */
     fun handleSeekPrevious(): Boolean {
         if (!coordinator.isActive || coordinator.totalCount == 0) return false
-        if (playerPort.currentIndex > 0) return false
+        if (playerPort.currentIndex > 0) {
+            pendingBoundaryAction = null
+            return false
+        }
 
         if (coordinator.hasMoreHead) {
+            pendingBoundaryAction = PendingBoundaryAction.ADVANCE_PREVIOUS
+            hasPendingRetry = true
             onPlayerPositionChanged()
             return true
         }
 
         if (logicalRepeatMode == Player.REPEAT_MODE_ALL && coordinator.hasMoreTail) {
+            pendingBoundaryAction = PendingBoundaryAction.WRAP_END
             jumpToGlobalIndexInternal(
                 targetGlobalIndex = coordinator.totalCount - 1,
                 reshuffleIfShuffleEnabled = false,
@@ -294,12 +327,15 @@ class BackgroundAudioQueueManager<TItem>(
 
     /**
      * 当 ExoPlayer 播放至窗口末曲自然结束（STATE_ENDED）时由 PlaybackService 回调：
-     * 自动执行全局循环回绕（例如第 1052 首播完后无缝从第 1 首继续播放）。
+     * - 若尾部仍有未加载曲目（弱网导致预取未完成）：保留 ADVANCE_NEXT 意图，网络恢复后自动续播下一首；
+     * - 若已达全量末曲且处于列表循环：自动执行全局循环回绕（如第 1052 首播完后无缝回到第 1 首）。
      */
     fun onPlaybackEnded() {
         if (!coordinator.isActive || coordinator.totalCount == 0) return
-        if (logicalRepeatMode == Player.REPEAT_MODE_ALL) {
-            handleSeekNext()
+        if (playerPort.currentIndex >= playerPort.itemCount - 1) {
+            if (coordinator.hasMoreTail || logicalRepeatMode == Player.REPEAT_MODE_ALL) {
+                handleSeekNext()
+            }
         }
     }
 
@@ -496,6 +532,23 @@ class BackgroundAudioQueueManager<TItem>(
                 logI(
                     "Window ${plan.direction} expanded +${items.size}, evicted ${outcome.evictDirection ?: "NONE"} -${outcome.evictCount}, now=[${coordinator.windowStart},${coordinator.windowEnd})/${coordinator.totalCount} active=${playerPort.itemCount}"
                 )
+                // 若此前在窗口边缘断网等待切歌/自然结束续播，补齐后自动切入下一首/上一首无需用户再点
+                val pending = pendingBoundaryAction
+                if (items.isNotEmpty()) {
+                    if (pending == PendingBoundaryAction.ADVANCE_NEXT &&
+                        plan.direction == AudioQueueWindowCoordinator.Direction.TAIL &&
+                        playerPort.currentIndex + 1 < playerPort.itemCount
+                    ) {
+                        pendingBoundaryAction = null
+                        playerPort.seekToIndexAndPlay(playerPort.currentIndex + 1)
+                    } else if (pending == PendingBoundaryAction.ADVANCE_PREVIOUS &&
+                        plan.direction == AudioQueueWindowCoordinator.Direction.HEAD &&
+                        playerPort.currentIndex > 0
+                    ) {
+                        pendingBoundaryAction = null
+                        playerPort.seekToIndexAndPlay(playerPort.currentIndex - 1)
+                    }
+                }
                 if (items.isEmpty() && (coordinator.hasMoreTail || coordinator.hasMoreHead)) {
                     onPlayerPositionChanged()
                 }
@@ -510,9 +563,27 @@ class BackgroundAudioQueueManager<TItem>(
         }
     }
 
-    /** 播放恢复或网络回归时触发一次待补齐重试。 */
+    /** 播放恢复或网络回归时触发一次待补齐/待全局跳转重试（若窗口末曲已结束则自动续播下一首）。 */
     fun retryPendingExpansionIfNeeded() {
-        if (hasPendingRetry && coordinator.isActive) {
+        if (!coordinator.isActive) return
+        val pending = pendingBoundaryAction
+        if (pending == PendingBoundaryAction.WRAP_START) {
+            jumpToGlobalIndexInternal(
+                targetGlobalIndex = 0,
+                reshuffleIfShuffleEnabled = logicalShuffleEnabled,
+                reason = "GLOBAL_WRAP_START_RETRY"
+            )
+            return
+        }
+        if (pending == PendingBoundaryAction.WRAP_END) {
+            jumpToGlobalIndexInternal(
+                targetGlobalIndex = coordinator.totalCount - 1,
+                reshuffleIfShuffleEnabled = false,
+                reason = "GLOBAL_WRAP_END_RETRY"
+            )
+            return
+        }
+        if (hasPendingRetry || pending == PendingBoundaryAction.ADVANCE_NEXT || pending == PendingBoundaryAction.ADVANCE_PREVIOUS) {
             onPlayerPositionChanged()
         }
     }
@@ -582,7 +653,8 @@ class BackgroundAudioQueueManager<TItem>(
 
     private fun applyGlobalShuffle(enabled: Boolean) {
         val currentSongId = playerPort.currentMediaId?.toIntOrNull()
-        val plan = coordinator.planShuffleToggle(
+        // 先只读预备，拉取与构建全部成功后再原子提交；断网失败自动回滚，绝不破坏当前播放队列
+        val prepared = coordinator.prepareShuffleToggle(
             enabled = enabled,
             currentSongId = currentSongId,
             random = random
@@ -592,22 +664,24 @@ class BackgroundAudioQueueManager<TItem>(
         retryJob?.cancel()
         jumpJob?.cancel()
         modeJob?.cancel()
+        coordinator.cancelInFlight()
         hasPendingRetry = false
+        pendingBoundaryAction = null
 
         modeJob = serviceScope.launch {
             try {
-                val neededIds = plan.beforeIds + plan.afterIds
+                val neededIds = prepared.beforeIds + prepared.afterIds
                 val missing = coordinator.missingMetadataIds(neededIds)
                 val fetched = if (missing.isNotEmpty()) {
                     withContext(ioDispatcher) { fetchSongsByIds(missing) }
                 } else {
                     emptyList()
                 }
-                if (plan.sessionVersion != coordinator.sessionVersion) return@launch
+                if (prepared.baseSessionVersion != coordinator.sessionVersion) return@launch
 
                 val resolvedById = coordinator.resolveOrderedSongs(neededIds, fetched).associateBy { it.id }
-                val beforeSongs = plan.beforeIds.mapNotNull { resolvedById[it] }
-                val afterSongs = plan.afterIds.mapNotNull { resolvedById[it] }
+                val beforeSongs = prepared.beforeIds.mapNotNull { resolvedById[it] }
+                val afterSongs = prepared.afterIds.mapNotNull { resolvedById[it] }
 
                 val beforeItems = if (beforeSongs.isNotEmpty()) {
                     withContext(ioDispatcher) { buildItems(beforeSongs) }
@@ -619,9 +693,9 @@ class BackgroundAudioQueueManager<TItem>(
                 } else {
                     emptyList()
                 }
-                if (plan.sessionVersion != coordinator.sessionVersion) return@launch
+                if (prepared.baseSessionVersion != coordinator.sessionVersion) return@launch
 
-                if (!coordinator.finalizeRewindow(plan, beforeSongs.map { it.id }, afterSongs.map { it.id })) {
+                if (!coordinator.commitPreparedShuffleToggle(prepared, beforeSongs.map { it.id }, afterSongs.map { it.id })) {
                     return@launch
                 }
                 playerPort.replaceSurroundingItems(beforeItems, afterItems)
@@ -629,12 +703,18 @@ class BackgroundAudioQueueManager<TItem>(
                 publishState()
                 onQueueMutated()
                 logI(
-                    "Global shuffle=${enabled} applied around song=${plan.anchorSongId}: window=[${coordinator.windowStart},${coordinator.windowEnd})/${coordinator.totalCount} active=${playerPort.itemCount} sampleNext=${afterSongs.take(5).map { it.id }}"
+                    "Global shuffle=${enabled} applied around song=${prepared.anchorSongId}: window=[${coordinator.windowStart},${coordinator.windowEnd})/${coordinator.totalCount} active=${playerPort.itemCount} sampleNext=${afterSongs.take(5).map { it.id }}"
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                logW("applyGlobalShuffle($enabled) failed: ${e.message}")
+                // 失败回滚：协调器与 ExoPlayer 均未被改写，仅恢复逻辑随机开关并通知 UI/MediaSession
+                logW("applyGlobalShuffle($enabled) failed, rolling back to ${coordinator.isShuffleEnabled}: ${e.message}")
+                if (prepared.baseSessionVersion == coordinator.sessionVersion) {
+                    logicalShuffleEnabled = coordinator.isShuffleEnabled
+                    syncNativePlaybackMode()
+                    onPlaybackModeChanged()
+                }
             }
         }
     }
@@ -645,7 +725,8 @@ class BackgroundAudioQueueManager<TItem>(
         reason: String
     ) {
         if (jumpJob?.isActive == true) return
-        val plan = coordinator.planJumpToGlobalIndex(
+        // 先只读预备，网络拉取与 MediaItem 构建全部成功后才提交，失败保留原队列 100% 一致
+        val prepared = coordinator.prepareJumpToGlobalIndex(
             targetGlobalIndex = targetGlobalIndex,
             reshuffleIfShuffleEnabled = reshuffleIfShuffleEnabled,
             random = random
@@ -654,26 +735,32 @@ class BackgroundAudioQueueManager<TItem>(
         expandJob?.cancel()
         retryJob?.cancel()
         modeJob?.cancel()
+        coordinator.cancelInFlight()
         hasPendingRetry = false
 
         jumpJob = serviceScope.launch {
             try {
-                val missing = coordinator.missingMetadataIds(plan.windowIds)
+                val missing = coordinator.missingMetadataIds(prepared.windowIds)
                 val fetched = if (missing.isNotEmpty()) {
                     withContext(ioDispatcher) { fetchSongsByIds(missing) }
                 } else {
                     emptyList()
                 }
-                if (plan.sessionVersion != coordinator.sessionVersion) return@launch
+                if (prepared.baseSessionVersion != coordinator.sessionVersion) return@launch
 
-                val songs = coordinator.resolveOrderedSongs(plan.windowIds, fetched)
-                if (songs.isEmpty()) return@launch
-                coordinator.finalizeInitialWindow(plan, songs.map { it.id })
+                val songs = coordinator.resolveOrderedSongs(prepared.windowIds, fetched)
+                if (songs.isEmpty()) {
+                    throw IllegalStateException("目标全局窗口无可播放曲目")
+                }
 
                 val items = withContext(ioDispatcher) { buildItems(songs) }
-                if (plan.sessionVersion != coordinator.sessionVersion || items.isEmpty()) return@launch
+                if (prepared.baseSessionVersion != coordinator.sessionVersion || items.isEmpty()) return@launch
 
-                val startIdx = plan.localStartIndex.coerceIn(0, items.lastIndex)
+                if (!coordinator.commitPreparedJump(prepared, songs.map { it.id })) {
+                    return@launch
+                }
+                pendingBoundaryAction = null
+                val startIdx = prepared.localStartIndex.coerceIn(0, items.lastIndex)
                 syncNativePlaybackMode()
                 playerPort.setItemsAndPlay(items, startIdx)
                 publishState()
@@ -685,7 +772,12 @@ class BackgroundAudioQueueManager<TItem>(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                logW("Window $reason failed: ${e.message}")
+                // 失败保留原队列与原窗口边界不变，保留待重试意图等待网络恢复
+                logW("Window $reason failed (kept original queue intact, will retry): ${e.message}")
+                if (prepared.baseSessionVersion == coordinator.sessionVersion) {
+                    hasPendingRetry = true
+                    scheduleRetryIfStillNeeded(prepared.baseSessionVersion)
+                }
             }
         }
     }
@@ -709,8 +801,12 @@ class BackgroundAudioQueueManager<TItem>(
         retryJob?.cancel()
         retryJob = serviceScope.launch {
             delay(retryDelayMs)
-            if (expectedVersion == coordinator.sessionVersion && hasPendingRetry && playerPort.isPlaying) {
-                onPlayerPositionChanged()
+            // 注意：窗口末曲自然结束后 playerPort.isPlaying 为 false，但 pendingBoundaryAction != null 时仍须自动重试续播
+            if (expectedVersion == coordinator.sessionVersion &&
+                (hasPendingRetry || pendingBoundaryAction != null) &&
+                (playerPort.isPlaying || pendingBoundaryAction != null)
+            ) {
+                retryPendingExpansionIfNeeded()
             }
         }
     }

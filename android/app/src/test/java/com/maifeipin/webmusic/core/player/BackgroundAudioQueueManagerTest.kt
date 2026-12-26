@@ -97,9 +97,20 @@ class BackgroundAudioQueueManagerTest {
             _currentIndex = beforeItems.size
         }
 
+        override fun seekToIndexAndPlay(index: Int) {
+            if (items.isEmpty()) return
+            _currentIndex = index.coerceIn(0, items.lastIndex)
+            _isPlaying = true
+            onTransitionListener?.invoke()
+        }
+
         override fun setNativePlaybackMode(repeatMode: Int, shuffleEnabled: Boolean) {
             nativeRepeatMode = repeatMode
             nativeShuffleEnabled = shuffleEnabled
+        }
+
+        fun simulateTrackEnded() {
+            _isPlaying = false
         }
 
         fun next(): Boolean {
@@ -516,6 +527,135 @@ class BackgroundAudioQueueManagerTest {
         // 切到下一首立即播放最后插播的 9025
         assertTrue(player.next())
         assertEquals(9025, player.currentItem?.id)
+        scope.cancel()
+    }
+
+    @Test
+    fun globalWrapAndShuffleFailureRollsBackCleanlyWithoutCorruptingQueue() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val player = FakeAudioQueuePlayerPort()
+        val coordinator = AudioQueueWindowCoordinator(
+            initialWindowSize = 80,
+            chunkSize = 50,
+            leadingPadding = 15,
+            prefetchThreshold = 15,
+            maxWindowSize = 240
+        )
+        val allIds = (1..1052).toList()
+        val networkDown = AtomicBoolean(false)
+        var modeRollbackCallbacks = 0
+
+        val manager = BackgroundAudioQueueManager(
+            serviceScope = scope,
+            playerPort = player,
+            fetchSongsByIds = { ids ->
+                if (networkDown.get()) throw IOException("simulated offline")
+                ids.map { song(it) }
+            },
+            buildItems = { songs -> songs.map { FakeQueueItem(it.id, it.title ?: "") } },
+            coordinator = coordinator,
+            ioDispatcher = Dispatchers.Unconfined,
+            retryDelayMs = 0L,
+            random = Random(99),
+            onPlaybackModeChanged = { modeRollbackCallbacks++ }
+        )
+        player.onTransitionListener = { manager.onPlayerPositionChanged() }
+
+        manager.playWindowedIdQueue(seedSongs = emptyList(), startSongId = 1, idLoader = { allIds })
+        assertEquals(0, coordinator.windowStart)
+        assertEquals(80, coordinator.windowEnd)
+
+        // 1. 断网状态下切换全局随机：必须完整回滚，协调器与播放器队列保持原样一致
+        networkDown.set(true)
+        manager.setPlaybackMode(Player.REPEAT_MODE_ALL, shuffleEnabled = true)
+        assertFalse(coordinator.isShuffleEnabled)
+        assertFalse(manager.logicalShuffleEnabled)
+        assertEquals(1, modeRollbackCallbacks)
+        assertEquals(0, coordinator.windowStart)
+        assertEquals(80, coordinator.windowEnd)
+        assertEquals(80, player.itemCount)
+        assertEquals(1, player.currentItem?.id)
+
+        // 2. 恢复网络走到全量末曲 #1052（窗口 [812, 1052)），再断网触发全局循环回绕
+        networkDown.set(false)
+        while (player.next()) { /* walk to #1052 */ }
+        assertEquals(1052, player.currentItem?.id)
+        assertEquals(812, coordinator.windowStart)
+        assertEquals(1052, coordinator.windowEnd)
+
+        networkDown.set(true)
+        player.simulateTrackEnded()
+        manager.onPlaybackEnded()
+        // 断网全局回绕失败：原队列与窗口边界不得被污染（仍严格保持 [812, 1052) 与 240 条）
+        assertEquals(812, coordinator.windowStart)
+        assertEquals(1052, coordinator.windowEnd)
+        assertEquals(240, player.itemCount)
+        assertEquals(1052, player.currentItem?.id)
+
+        // 3. 网络恢复后自动重试全局回绕：无缝回到全局 #1 并自动起播
+        networkDown.set(false)
+        manager.retryPendingExpansionIfNeeded()
+        assertEquals(1, player.currentItem?.id)
+        assertTrue(player.isPlaying)
+        assertEquals(0, coordinator.windowStart)
+        assertEquals(80, coordinator.windowEnd)
+        scope.cancel()
+    }
+
+    @Test
+    fun weakNetworkAtWindowTailNaturalEndAutoAdvancesToNextTrackOnNetworkRecovery() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val player = FakeAudioQueuePlayerPort()
+        val coordinator = AudioQueueWindowCoordinator(
+            initialWindowSize = 80,
+            chunkSize = 50,
+            leadingPadding = 15,
+            prefetchThreshold = 15,
+            maxWindowSize = 240
+        )
+        val allIds = (1..198).toList()
+        val networkDown = AtomicBoolean(false)
+
+        val manager = BackgroundAudioQueueManager(
+            serviceScope = scope,
+            playerPort = player,
+            fetchSongsByIds = { ids ->
+                if (networkDown.get()) throw IOException("simulated offline")
+                ids.map { song(it) }
+            },
+            buildItems = { songs -> songs.map { FakeQueueItem(it.id, it.title ?: "") } },
+            coordinator = coordinator,
+            ioDispatcher = Dispatchers.Unconfined,
+            retryDelayMs = 0L
+        )
+        player.onTransitionListener = { manager.onPlayerPositionChanged() }
+
+        manager.playWindowedIdQueue(seedSongs = (1..50).map { song(it) }, startSongId = 1, idLoader = { allIds })
+        // 播到 #64（尚未触发预取），随后断网
+        repeat(63) { assertTrue(player.next()) }
+        assertEquals(64, player.currentItem?.id)
+        networkDown.set(true)
+
+        // 依靠已缓存曲目一路播完局部窗口末曲 #80（第 80 首），预取 [81..130] 全部失败
+        repeat(16) { assertTrue(player.next()) }
+        assertEquals(80, player.currentItem?.id)
+        assertEquals(80, coordinator.windowEnd)
+        assertEquals(80, player.itemCount)
+
+        // 第 80 首自然播放结束（STATE_ENDED，isPlaying=false），此时仍断网：保留待续播下一首意图
+        player.simulateTrackEnded()
+        manager.onPlaybackEnded()
+        assertFalse(player.isPlaying)
+        assertEquals(80, player.currentItem?.id)
+        assertEquals(80, coordinator.windowEnd)
+
+        // 网络恢复触发自动重试：无需用户再次点击，自动补齐 [81..130] 并直接切到 #81 开始播放！
+        networkDown.set(false)
+        manager.retryPendingExpansionIfNeeded()
+        assertEquals(130, coordinator.windowEnd)
+        assertEquals(130, player.itemCount)
+        assertEquals(81, player.currentItem?.id)
+        assertTrue("Expected player to auto-resume playing #81 after network recovery", player.isPlaying)
         scope.cancel()
     }
 }
