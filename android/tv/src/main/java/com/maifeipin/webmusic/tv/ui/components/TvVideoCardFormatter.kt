@@ -9,10 +9,10 @@ import kotlin.math.abs
 
 /**
  * TV 视频卡片标准化展示模型：
- * - 统一主标题与副标题去重（避免标题和副标题重复显示超长文件名）；
+ * - 统一主标题与副标题去重（忽略纯季目录如「第一季」与同义压制目录名，避免重复显示超长文件名）；
  * - 优先提取剧名、季号（S01 / 第一季）、集号（E05 / 第05集），便于客厅长辈和儿童远距识别；
  * - 预留真实缩略图接口（thumbnailUrl），供阶段 3.3 FFmpeg 视频抽帧缩略图零改造接入；
- * - 在尚无缩略图时按剧集/目录名稳定分配色板索引与视觉徽记，避免全屏一模一样的占位图标。
+ * - 在尚无缩略图时按剧集名稳定分配色板索引与视觉徽记（优先取剧名双字，不取「第一」或纯数字前缀）。
  */
 data class TvVideoCardDisplay(
     val primaryTitle: String,
@@ -32,6 +32,11 @@ object TvVideoCardFormatter {
     private val EP_ONLY_REGEX = Regex("(?i)(?:^|[\\s._\\-\\[（(])E(?:P)?(\\d{1,4})(?:$|[\\s._\\-\\]）)])")
     private val CN_SEASON_REGEX = Regex("第([0-9一二三四五六七八九十百零两]{1,4})季")
     private val CN_EPISODE_REGEX = Regex("第([0-9一二三四五六七八九十百零两]{1,4})[集话話期回]")
+    private val PURE_SEASON_DIR_REGEX = Regex(
+        "^(?:第[0-9一二三四五六七八九十百零两]{1,4}季|S\\d{1,2}|Season\\s*\\d{1,2})$",
+        RegexOption.IGNORE_CASE
+    )
+    private val LEADING_INDEX_NOISE_REGEX = Regex("^(?:\\d{1,4}\\s*[集话期、._\\-\\s]+|!\\s*HR[^:：]*[:：]?\\s*)")
     private val BRACKET_NUM_REGEX = Regex("(?:\\[|【|\\(|（)(\\d{1,3})(?:\\]|】|\\)|）)")
     private val RELEASE_NOISE_REGEX = Regex(
         "(?i)(?:\\b(?:1080p|2160p|4k|720p|480p|x264|x265|h264|h265|hevc|avc|aac|ac3|dts|web-?dl|bluray|bdrip|dvdrip|hdrip|remux|10bit|8bit|mp3|flac)\\b)"
@@ -100,6 +105,8 @@ object TvVideoCardFormatter {
         val cleanDir = dirLeaf?.trim()?.takeIf {
             it.isNotEmpty() && !it.equals("目录", ignoreCase = true) && !it.equals("sharedata", ignoreCase = true) && !it.equals("media", ignoreCase = true)
         }
+        val isPureSeasonDir = cleanDir != null && PURE_SEASON_DIR_REGEX.matches(cleanDir)
+        val cleanedDirReadable = cleanDir?.let { cleanupReadableTitle(stripExtension(it)) }
 
         val parsed = parseSeasonEpisode(stripped, cleanDir)
         val episodeBadge = formatEpisodeBadge(parsed.season, parsed.episode)
@@ -109,15 +116,23 @@ object TvVideoCardFormatter {
 
         val durationLabel = if (durationMs > 0L) formatDurationCompact(durationMs) else null
 
-        // 副标题严格去重：若目录名已被主标题包含（忽略大小写/空格），不再重复拼接
+        // 副标题严格去重：
+        // 1. 纯季名目录（如「第一季」/ S01）已归入 episodeBadge，不再重复追加；
+        // 2. 目录名或其去噪后名称与主标题重叠（如 Moon.2009.1080p.BluRay.DTS.x264-WiKi vs Moon 2009 -WiKi），不再重复拼接。
         val subtitleParts = mutableListOf<String>()
         if (episodeBadge != null && !containsTokenLoose(displayTitle, episodeBadge)) {
             subtitleParts.add(episodeBadge)
         }
-        if (cleanDir != null &&
-            !containsTokenLoose(displayTitle, cleanDir) &&
-            !containsTokenLoose(cleanDir, displayTitle)
-        ) {
+        val dirDuplicatesBadge = isPureSeasonDir && episodeBadge != null && containsTokenLoose(episodeBadge, cleanDir!!)
+        val dirDuplicatesTitle = cleanDir != null && (
+            containsTokenLoose(displayTitle, cleanDir) ||
+                containsTokenLoose(cleanDir, displayTitle) ||
+                (cleanedDirReadable != null && (
+                    containsTokenLoose(displayTitle, cleanedDirReadable) ||
+                        containsTokenLoose(cleanedDirReadable, displayTitle)
+                    ))
+            )
+        if (cleanDir != null && !dirDuplicatesBadge && !dirDuplicatesTitle) {
             subtitleParts.add(cleanDir)
         }
         if (durationLabel != null) {
@@ -129,9 +144,13 @@ object TvVideoCardFormatter {
         val secondarySubtitle = subtitleParts.distinctBy { it.lowercase() }.joinToString(" · ")
             .ifEmpty { "视频" }
 
-        val seedSource = (cleanDir ?: displayTitle).lowercase()
+        val meaningfulSeriesLabel = when {
+            cleanDir != null && !isPureSeasonDir && !dirDuplicatesTitle -> cleanDir
+            else -> displayTitle
+        }
+        val seedSource = meaningfulSeriesLabel.lowercase()
         val paletteIndex = abs(seedSource.hashCode()) % 6
-        val monogram = extractMonogram(cleanDir ?: displayTitle, episodeBadge)
+        val monogram = extractMonogram(meaningfulSeriesLabel, episodeBadge)
 
         return TvVideoCardDisplay(
             primaryTitle = displayTitle,
@@ -196,10 +215,11 @@ object TvVideoCardFormatter {
     }
 
     private fun extractMonogram(label: String, episodeBadge: String?): String {
-        val cleaned = label.replace(Regex("[\\s\\-_\\[\\]()（）【】.·]"), "")
-        if (cleaned.isNotEmpty()) {
-            val firstTwo = cleaned.take(2)
-            return firstTwo.uppercase()
+        val withoutPrefix = LEADING_INDEX_NOISE_REGEX.replace(label.trim(), "")
+        val cleaned = withoutPrefix.replace(Regex("[\\s\\-_\\[\\]()（）【】.·、:：!]"), "")
+        val candidate = if (cleaned.length >= 2) cleaned else label.replace(Regex("[\\s\\-_\\[\\]()（）【】.·]"), "")
+        if (candidate.isNotEmpty()) {
+            return candidate.take(2).uppercase()
         }
         return episodeBadge?.take(4) ?: "TV"
     }

@@ -215,6 +215,7 @@ fun TvHomePreviewScreen(
                                         if (index == 0) left = leftRailFocusRequester
                                     },
                                 onFocused = {
+                                    continueRegistry.markFocused(itemKey)
                                     focusMemory.save(
                                         TvFocusSnapshot(
                                             routeKey = "home_continue",

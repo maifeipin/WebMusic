@@ -66,6 +66,7 @@ import com.maifeipin.webmusic.tv.ui.components.TvVideoCardFormatter
 import com.maifeipin.webmusic.tv.ui.components.TvVideoListRow
 import com.maifeipin.webmusic.tv.ui.components.TvVideoPosterCard
 import com.maifeipin.webmusic.tv.ui.focus.TvConfirmDialog
+import com.maifeipin.webmusic.tv.ui.focus.TvDirectoryLayoutMapper
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusButton
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusMemory
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusSnapshot
@@ -99,6 +100,7 @@ fun TvVideoScreen(
     firstFocusRequester: FocusRequester,
     leftRailFocusRequester: FocusRequester,
     focusRestoreToken: Long,
+    onDirectoryPopBack: () -> Unit = { host.library.videoViewModel.popBack() },
     onOpenGlobalSearch: () -> Unit
 ) {
     val videoVm = host.library.videoViewModel
@@ -109,9 +111,9 @@ fun TvVideoScreen(
         }
     }
 
-    // 目录钻取栈内按系统返回键：逐级退回上级目录，绝不直接跳出视频栏目
+    // 目录钻取栈内按系统返回键：逐级退回上级目录；若由搜索/收藏定位进入，退完该目录后自动回退至原页面与焦点
     BackHandler(enabled = host.video.activeSong == null && videoVm.navStack.canPop) {
-        videoVm.popBack()
+        onDirectoryPopBack()
     }
 
     val currentRoute = videoVm.navStack.current
@@ -128,6 +130,7 @@ fun TvVideoScreen(
             firstFocusRequester = firstFocusRequester,
             leftRailFocusRequester = leftRailFocusRequester,
             focusRestoreToken = focusRestoreToken,
+            onDirectoryPopBack = onDirectoryPopBack,
             onOpenGlobalSearch = onOpenGlobalSearch
         )
     } else {
@@ -518,7 +521,7 @@ private fun TvVideoAllListPane(
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Fixed(cols),
-                contentPadding = PaddingValues(top = 8.dp, bottom = 40.dp),
+                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 40.dp),
                 horizontalArrangement = Arrangement.spacedBy(layout.itemSpacingDp.dp),
                 verticalArrangement = Arrangement.spacedBy(layout.itemSpacingDp.dp),
                 modifier = Modifier.fillMaxSize()
@@ -543,6 +546,7 @@ private fun TvVideoAllListPane(
                             .focusRequester(registry.requesterFor(itemKey))
                             .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                         onFocused = {
+                            registry.markFocused(itemKey)
                             focusMemory.save(
                                 TvFocusSnapshot(
                                     routeKey = routeKey,
@@ -582,7 +586,7 @@ private fun TvVideoAllListPane(
         else -> {
             LazyColumn(
                 state = listState,
-                contentPadding = PaddingValues(top = 6.dp, bottom = 40.dp),
+                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 40.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
@@ -599,6 +603,7 @@ private fun TvVideoAllListPane(
                             .focusRequester(registry.requesterFor(itemKey))
                             .focusProperties { left = leftRailFocusRequester },
                         onFocused = {
+                            registry.markFocused(itemKey)
                             focusMemory.save(
                                 TvFocusSnapshot(
                                     routeKey = routeKey,
@@ -795,6 +800,7 @@ private fun TvVideoDirectoryDetailPane(
     firstFocusRequester: FocusRequester,
     leftRailFocusRequester: FocusRequester,
     focusRestoreToken: Long,
+    onDirectoryPopBack: () -> Unit,
     onOpenGlobalSearch: () -> Unit
 ) {
     val context = LocalContext.current
@@ -818,25 +824,34 @@ private fun TvVideoDirectoryDetailPane(
     val subfolders = dirState.subfolders
     val videos = dirState.videos
 
-    // 构建统一键顺序（子目录 + 视频），供深分页焦点恢复定位
-    val allItemKeys = remember(dirState.ref.stableKey, subfolders, videos) {
-        buildList {
-            subfolders.forEach { add("dir_${it.sourceId}_${it.path}") }
-            videos.forEach { add("vid_${it.id}") }
-        }
+    // 使用 TvDirectoryLayoutMapper 统一构建真实 Compose 布局键序列（含可选前序分页按钮），彻底消除第 300 集深分页索引偏移
+    val allItemKeys = remember(dirState.ref.stableKey, subfolders, dirState.hasPrevPage, videos) {
+        TvDirectoryLayoutMapper.buildLayoutKeys(
+            subfolderKeys = subfolders.map { "dir_${it.sourceId}_${it.path}" },
+            hasPrevPage = dirState.hasPrevPage,
+            videoKeys = videos.map { "vid_${it.id}" }
+        )
     }
     val highlightKey = dirState.highlightMediaId?.let { id ->
         val k = "vid_$id"
         if (k in allItemKeys) k else null
     }
-    // 只有首次进入该目录带 highlightMediaId、或者播放器刚退出（focusRestoreToken 变化）才触发滚回
+    // 只有首次进入该目录带 highlightMediaId、或者播放器刚退出 / 视图或列数切换时触发滚回
     var consumedHighlightId by remember(dirState.ref.stableKey) { mutableStateOf<Int?>(null) }
     val explicitTargetKey = if (highlightKey != null && consumedHighlightId != dirState.highlightMediaId) {
         highlightKey
     } else null
 
-    val effectiveRestoreToken = remember(dirState.ref.stableKey, focusRestoreToken, explicitTargetKey, dirState.isLoading) {
-        "${dirState.ref.stableKey}|$focusRestoreToken|$explicitTargetKey|${dirState.isLoading}"
+    val effectiveRestoreToken = remember(
+        dirState.ref.stableKey,
+        focusRestoreToken,
+        explicitTargetKey,
+        dirState.isLoading,
+        dirState.loadedStartPage,
+        viewMode,
+        layout.videoGridColumns
+    ) {
+        "${dirState.ref.stableKey}|$focusRestoreToken|$explicitTargetKey|${dirState.isLoading}|p${dirState.loadedStartPage}|$viewMode|c${layout.videoGridColumns}"
     }
 
     // 主动切换排序/递归条件时回到顶部
@@ -895,9 +910,10 @@ private fun TvVideoDirectoryDetailPane(
             .padding(horizontal = 20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 第 1 行：返回上级 + 面包屑层级导航
+        // 第 1 行：返回上级 + 面包屑层级导航（留足水平内边距，避免首按钮裁切）
         val breadcrumbs = remember(dirState.ref) { dirState.ref.breadcrumbSegments() }
         LazyRow(
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
@@ -909,7 +925,7 @@ private fun TvVideoDirectoryDetailPane(
                     modifier = Modifier
                         .focusRequester(firstFocusRequester)
                         .focusProperties { left = leftRailFocusRequester },
-                    onClick = { videoVm.popBack() }
+                    onClick = { onDirectoryPopBack() }
                 )
             }
             item(key = "bc_root") {
@@ -934,8 +950,9 @@ private fun TvVideoDirectoryDetailPane(
             }
         }
 
-        // 第 2 行：目录工具栏（继续播放 / 视图切换 / 含子目录 / 排序 / 固定 / 清除进度 / 搜索）
+        // 第 2 行：目录工具栏（留足水平内边距保证首按钮「从头连播」与聚焦项永不裁切）
         LazyRow(
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth()
@@ -1084,7 +1101,7 @@ private fun TvVideoDirectoryDetailPane(
                 LazyVerticalGrid(
                     state = gridState,
                     columns = GridCells.Fixed(cols),
-                    contentPadding = PaddingValues(top = 6.dp, bottom = 44.dp),
+                    contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 44.dp),
                     horizontalArrangement = Arrangement.spacedBy(layout.itemSpacingDp.dp),
                     verticalArrangement = Arrangement.spacedBy(layout.itemSpacingDp.dp),
                     modifier = Modifier.fillMaxSize()
@@ -1099,11 +1116,12 @@ private fun TvVideoDirectoryDetailPane(
                                     .focusRequester(registry.requesterFor(itemKey))
                                     .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                                 onFocused = {
+                                    registry.markFocused(itemKey)
                                     focusMemory.save(
                                         TvFocusSnapshot(
                                             routeKey = routeKey,
                                             itemKey = itemKey,
-                                            itemIndex = idx,
+                                            itemIndex = TvDirectoryLayoutMapper.subfolderLayoutIndex(idx),
                                             firstVisibleIndex = gridState.firstVisibleItemIndex,
                                             scrollOffset = gridState.firstVisibleItemScrollOffset
                                         )
@@ -1125,13 +1143,14 @@ private fun TvVideoDirectoryDetailPane(
                     }
 
                     if (dirState.hasPrevPage) {
-                        item(span = { GridItemSpan(cols) }, key = "dir_prev_page") {
+                        item(span = { GridItemSpan(cols) }, key = TvDirectoryLayoutMapper.PREV_PAGE_BANNER_KEY) {
                             TvFocusButton(
                                 text = if (dirState.isLoadingPrev) "正在加载前面剧集..." else "▲ 加载前面剧集（当前从第 ${dirState.loadedStartPage} 页起）",
                                 enabled = !dirState.isLoadingPrev,
                                 onClick = { videoVm.loadPreviousDirectoryPage() },
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .focusRequester(registry.requesterFor(TvDirectoryLayoutMapper.PREV_PAGE_BANNER_KEY))
                                     .focusProperties { left = leftRailFocusRequester }
                             )
                         }
@@ -1163,11 +1182,16 @@ private fun TvVideoDirectoryDetailPane(
                                 .focusRequester(registry.requesterFor(itemKey))
                                 .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                             onFocused = {
+                                registry.markFocused(itemKey)
                                 focusMemory.save(
                                     TvFocusSnapshot(
                                         routeKey = routeKey,
                                         itemKey = itemKey,
-                                        itemIndex = subfolders.size + idx,
+                                        itemIndex = TvDirectoryLayoutMapper.videoLayoutIndex(
+                                            subfolderCount = subfolders.size,
+                                            hasPrevPage = dirState.hasPrevPage,
+                                            videoIndex = idx
+                                        ),
                                         firstVisibleIndex = gridState.firstVisibleItemIndex,
                                         scrollOffset = gridState.firstVisibleItemScrollOffset
                                     )
@@ -1204,7 +1228,7 @@ private fun TvVideoDirectoryDetailPane(
             else -> {
                 LazyColumn(
                     state = listState,
-                    contentPadding = PaddingValues(top = 6.dp, bottom = 44.dp),
+                    contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 44.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
@@ -1218,11 +1242,12 @@ private fun TvVideoDirectoryDetailPane(
                                     .focusRequester(registry.requesterFor(itemKey))
                                     .focusProperties { left = leftRailFocusRequester },
                                 onFocused = {
+                                    registry.markFocused(itemKey)
                                     focusMemory.save(
                                         TvFocusSnapshot(
                                             routeKey = routeKey,
                                             itemKey = itemKey,
-                                            itemIndex = idx,
+                                            itemIndex = TvDirectoryLayoutMapper.subfolderLayoutIndex(idx),
                                             firstVisibleIndex = listState.firstVisibleItemIndex,
                                             scrollOffset = listState.firstVisibleItemScrollOffset
                                         )
@@ -1244,13 +1269,14 @@ private fun TvVideoDirectoryDetailPane(
                     }
 
                     if (dirState.hasPrevPage) {
-                        item(key = "dir_prev_page") {
+                        item(key = TvDirectoryLayoutMapper.PREV_PAGE_BANNER_KEY) {
                             TvFocusButton(
                                 text = if (dirState.isLoadingPrev) "正在加载前面剧集..." else "▲ 加载前面剧集（当前从第 ${dirState.loadedStartPage} 页起）",
                                 enabled = !dirState.isLoadingPrev,
                                 onClick = { videoVm.loadPreviousDirectoryPage() },
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .focusRequester(registry.requesterFor(TvDirectoryLayoutMapper.PREV_PAGE_BANNER_KEY))
                                     .focusProperties { left = leftRailFocusRequester }
                             )
                         }
@@ -1275,11 +1301,16 @@ private fun TvVideoDirectoryDetailPane(
                                 .focusRequester(registry.requesterFor(itemKey))
                                 .focusProperties { left = leftRailFocusRequester },
                             onFocused = {
+                                registry.markFocused(itemKey)
                                 focusMemory.save(
                                     TvFocusSnapshot(
                                         routeKey = routeKey,
                                         itemKey = itemKey,
-                                        itemIndex = subfolders.size + idx,
+                                        itemIndex = TvDirectoryLayoutMapper.videoLayoutIndex(
+                                            subfolderCount = subfolders.size,
+                                            hasPrevPage = dirState.hasPrevPage,
+                                            videoIndex = idx
+                                        ),
                                         firstVisibleIndex = listState.firstVisibleItemIndex,
                                         scrollOffset = listState.firstVisibleItemScrollOffset
                                     )

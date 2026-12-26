@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -54,6 +55,7 @@ import com.maifeipin.webmusic.tv.ui.navigation.TvNavRegistry
 import com.maifeipin.webmusic.tv.ui.remote.LocalTvRemoteCommandBus
 import com.maifeipin.webmusic.tv.ui.remote.TvRemoteCommandBus
 import com.maifeipin.webmusic.tv.ui.search.TvSearchScreen
+import com.maifeipin.webmusic.tv.ui.search.TvSearchStateHolder
 import com.maifeipin.webmusic.tv.ui.settings.TvSettingsScreen
 import com.maifeipin.webmusic.tv.ui.theme.TvColors
 import com.maifeipin.webmusic.tv.ui.theme.TvFontScale
@@ -202,10 +204,44 @@ private fun TvAuthenticatedShell(
 ) {
     val context = LocalContext.current
     val layout = TvTheme.layout
+    val shellScope = rememberCoroutineScope()
     val navItems = remember { TvNavRegistry.defaultItems() }
     var selectedDestination by remember { mutableStateOf(TvNavDestination.HOME) }
     var musicSubTab by remember { mutableStateOf(TvMusicSubTab.ALL) }
     val focusMemory = remember { TvFocusMemory() }
+    val searchState = remember(tvPrefs) { TvSearchStateHolder(shellScope, tvPrefs) }
+
+    // 记录从「搜索 / 收藏 / 首页」定位进入视频或音频目录时的返回锚点，形成完整闭环：
+    // 搜索 → 定位目录 → 播放 → 返回目录 → 返回原搜索结果及焦点
+    var videoReturnOrigin by remember { mutableStateOf<Pair<TvNavDestination, Int>?>(null) }
+    var audioReturnOrigin by remember { mutableStateOf<Pair<TvNavDestination, Int>?>(null) }
+
+    LaunchedEffect(host.auth.sessionRevision) {
+        if (!host.auth.isAuthenticated) {
+            searchState.resetOnSessionCleared()
+            videoReturnOrigin = null
+            audioReturnOrigin = null
+        }
+    }
+
+    fun locateVideoFrom(origin: TvNavDestination, video: com.maifeipin.webmusic.core.network.MediaFileDto) {
+        val videoVm = host.library.videoViewModel
+        val sizeBefore = videoVm.navStack.entries.size
+        videoVm.openVideoParentDirectory(video)
+        val sizeAfter = videoVm.navStack.entries.size
+        val returnAt = if (sizeAfter > sizeBefore) sizeBefore else (sizeAfter - 1).coerceAtLeast(1)
+        videoReturnOrigin = origin to returnAt
+        selectedDestination = TvNavDestination.VIDEO
+        onBumpFocusRestore()
+    }
+
+    fun locateAudioFrom(origin: TvNavDestination, song: com.maifeipin.webmusic.core.network.MediaFileDto) {
+        host.library.musicDirectoryViewModel.openSongParentDirectory(song)
+        audioReturnOrigin = origin to 0
+        musicSubTab = TvMusicSubTab.DIRECTORY
+        selectedDestination = TvNavDestination.MUSIC
+        onBumpFocusRestore()
+    }
 
     val railFocusRequesters = remember {
         TvNavDestination.values().associateWith { FocusRequester() }
@@ -264,6 +300,8 @@ private fun TvAuthenticatedShell(
             currentAudioSong = currentAudioSong,
             isAudioPlaying = host.audio.isPlaying,
             onSelectDestination = { nextDest ->
+                videoReturnOrigin = null
+                audioReturnOrigin = null
                 selectedDestination = nextDest
                 onBumpFocusRestore()
             },
@@ -323,7 +361,12 @@ private fun TvAuthenticatedShell(
                             onBumpFocusRestore()
                         },
                         onOpenVideoDirectory = { ref, highlightId ->
-                            host.library.videoViewModel.openDirectory(ref = ref, highlightMediaId = highlightId)
+                            val videoVm = host.library.videoViewModel
+                            val sizeBefore = videoVm.navStack.entries.size
+                            videoVm.openDirectory(ref = ref, highlightMediaId = highlightId)
+                            val sizeAfter = videoVm.navStack.entries.size
+                            val returnAt = if (sizeAfter > sizeBefore) sizeBefore else (sizeAfter - 1).coerceAtLeast(1)
+                            videoReturnOrigin = TvNavDestination.HOME to returnAt
                             selectedDestination = TvNavDestination.VIDEO
                             onBumpFocusRestore()
                         },
@@ -344,7 +387,18 @@ private fun TvAuthenticatedShell(
                         firstFocusRequester = currentContentRequester,
                         leftRailFocusRequester = currentRailRequester,
                         focusRestoreToken = focusRestoreToken,
+                        onDirectoryPopBack = {
+                            val videoVm = host.library.videoViewModel
+                            videoVm.popBack()
+                            val origin = videoReturnOrigin
+                            if (origin != null && videoVm.navStack.entries.size <= origin.second) {
+                                videoReturnOrigin = null
+                                selectedDestination = origin.first
+                                onBumpFocusRestore()
+                            }
+                        },
                         onOpenGlobalSearch = {
+                            videoReturnOrigin = null
                             selectedDestination = TvNavDestination.SEARCH
                         }
                     )
@@ -356,6 +410,16 @@ private fun TvAuthenticatedShell(
                         firstFocusRequester = currentContentRequester,
                         leftRailFocusRequester = currentRailRequester,
                         focusRestoreToken = focusRestoreToken,
+                        onAudioDirectoryPopBack = {
+                            val musicDirVm = host.library.musicDirectoryViewModel
+                            val popped = musicDirVm.popBack()
+                            val origin = audioReturnOrigin
+                            if (origin != null && (!popped || musicDirVm.navStack.entries.size <= origin.second)) {
+                                audioReturnOrigin = null
+                                selectedDestination = origin.first
+                                onBumpFocusRestore()
+                            }
+                        },
                         onOpenFullLyricsPlayer = onOpenFullMusicPlayer
                     )
                     TvNavDestination.FAVORITES -> TvFavoritesScreen(
@@ -365,15 +429,10 @@ private fun TvAuthenticatedShell(
                         leftRailFocusRequester = currentRailRequester,
                         focusRestoreToken = focusRestoreToken,
                         onLocateVideoInDirectory = { video ->
-                            host.library.videoViewModel.openVideoParentDirectory(video)
-                            selectedDestination = TvNavDestination.VIDEO
-                            onBumpFocusRestore()
+                            locateVideoFrom(TvNavDestination.FAVORITES, video)
                         },
                         onLocateAudioInDirectory = { song ->
-                            host.library.musicDirectoryViewModel.openSongParentDirectory(song)
-                            musicSubTab = TvMusicSubTab.DIRECTORY
-                            selectedDestination = TvNavDestination.MUSIC
-                            onBumpFocusRestore()
+                            locateAudioFrom(TvNavDestination.FAVORITES, song)
                         }
                     )
                     TvNavDestination.DIRECTORIES -> TvDirectoriesScreen(
@@ -381,12 +440,18 @@ private fun TvAuthenticatedShell(
                         firstFocusRequester = currentContentRequester,
                         leftRailFocusRequester = currentRailRequester,
                         onOpenVideoDirectory = { ref ->
-                            host.library.videoViewModel.openDirectory(ref = ref)
+                            val videoVm = host.library.videoViewModel
+                            val sizeBefore = videoVm.navStack.entries.size
+                            videoVm.openDirectory(ref = ref)
+                            val sizeAfter = videoVm.navStack.entries.size
+                            val returnAt = if (sizeAfter > sizeBefore) sizeBefore else (sizeAfter - 1).coerceAtLeast(1)
+                            videoReturnOrigin = TvNavDestination.DIRECTORIES to returnAt
                             selectedDestination = TvNavDestination.VIDEO
                             onBumpFocusRestore()
                         },
                         onOpenAudioRootSource = { node ->
                             host.library.musicDirectoryViewModel.openRootSource(node)
+                            audioReturnOrigin = TvNavDestination.DIRECTORIES to 0
                             musicSubTab = TvMusicSubTab.DIRECTORY
                             selectedDestination = TvNavDestination.MUSIC
                             onBumpFocusRestore()
@@ -394,21 +459,16 @@ private fun TvAuthenticatedShell(
                     )
                     TvNavDestination.SEARCH -> TvSearchScreen(
                         host = host,
-                        tvPrefs = tvPrefs,
+                        searchState = searchState,
                         focusMemory = focusMemory,
                         firstFocusRequester = currentContentRequester,
                         leftRailFocusRequester = currentRailRequester,
                         focusRestoreToken = focusRestoreToken,
                         onLocateVideoInDirectory = { video ->
-                            host.library.videoViewModel.openVideoParentDirectory(video)
-                            selectedDestination = TvNavDestination.VIDEO
-                            onBumpFocusRestore()
+                            locateVideoFrom(TvNavDestination.SEARCH, video)
                         },
                         onLocateAudioInDirectory = { song ->
-                            host.library.musicDirectoryViewModel.openSongParentDirectory(song)
-                            musicSubTab = TvMusicSubTab.DIRECTORY
-                            selectedDestination = TvNavDestination.MUSIC
-                            onBumpFocusRestore()
+                            locateAudioFrom(TvNavDestination.SEARCH, song)
                         }
                     )
                     TvNavDestination.SETTINGS -> TvSettingsScreen(

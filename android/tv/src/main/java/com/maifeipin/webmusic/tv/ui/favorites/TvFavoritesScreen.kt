@@ -353,6 +353,7 @@ private fun TvPagedMusicCollectionPane(
                             .focusRequester(registry.requesterFor(itemKey))
                             .focusProperties { left = leftRailFocusRequester },
                         onFocused = {
+                            registry.markFocused(itemKey)
                             focusMemory.save(
                                 TvFocusSnapshot(
                                     routeKey = routeKey,
@@ -469,6 +470,7 @@ private fun TvFavoriteVideosPane(
                             .focusRequester(registry.requesterFor(itemKey))
                             .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
                         onFocused = {
+                            registry.markFocused(itemKey)
                             focusMemory.save(
                                 TvFocusSnapshot(
                                     routeKey = routeKey,

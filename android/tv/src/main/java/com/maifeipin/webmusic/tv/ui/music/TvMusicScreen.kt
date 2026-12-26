@@ -99,6 +99,7 @@ fun TvMusicScreen(
     firstFocusRequester: FocusRequester,
     leftRailFocusRequester: FocusRequester,
     focusRestoreToken: Long,
+    onAudioDirectoryPopBack: () -> Unit = { host.library.musicDirectoryViewModel.popBack() },
     onOpenFullLyricsPlayer: () -> Unit
 ) {
     val context = LocalContext.current
@@ -159,7 +160,7 @@ fun TvMusicScreen(
             selectedPlaylist = null
             playlistDetail = null
         } else if (activeSubTab == TvMusicSubTab.DIRECTORY) {
-            musicDirVm.popBack()
+            onAudioDirectoryPopBack()
         }
     }
 
@@ -229,6 +230,7 @@ fun TvMusicScreen(
                     leftRailFocusRequester = leftRailFocusRequester,
                     firstFocusRequester = firstFocusRequester,
                     focusRestoreToken = focusRestoreToken,
+                    onAudioDirectoryPopBack = onAudioDirectoryPopBack,
                     onMenuSong = { menuSong = it }
                 )
             }
@@ -368,6 +370,7 @@ private fun TvMusicAllLibraryPane(
                             .focusRequester(registry.requesterFor(itemKey))
                             .focusProperties { left = leftRailFocusRequester },
                         onFocused = {
+                            registry.markFocused(itemKey)
                             focusMemory.save(
                                 TvFocusSnapshot(
                                     routeKey = routeKey,
@@ -417,6 +420,7 @@ private fun TvMusicDirectoryPane(
     leftRailFocusRequester: FocusRequester,
     firstFocusRequester: FocusRequester,
     focusRestoreToken: Long,
+    onAudioDirectoryPopBack: () -> Unit,
     onMenuSong: (MediaFileDto) -> Unit
 ) {
     val dirState = musicDirVm.directoryState
@@ -476,6 +480,7 @@ private fun TvMusicDirectoryPane(
             leftRailFocusRequester = leftRailFocusRequester,
             firstFocusRequester = firstFocusRequester,
             focusRestoreToken = focusRestoreToken,
+            onAudioDirectoryPopBack = onAudioDirectoryPopBack,
             onMenuSong = onMenuSong
         )
     }
@@ -491,6 +496,7 @@ private fun TvAudioDirectoryDetail(
     leftRailFocusRequester: FocusRequester,
     firstFocusRequester: FocusRequester,
     focusRestoreToken: Long,
+    onAudioDirectoryPopBack: () -> Unit,
     onMenuSong: (MediaFileDto) -> Unit
 ) {
     val typography = TvTheme.typography
@@ -525,6 +531,7 @@ private fun TvAudioDirectoryDetail(
         // 面包屑栏
         val breadcrumbs = remember(dirState.ref) { dirState.ref.breadcrumbSegments() }
         LazyRow(
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -533,7 +540,7 @@ private fun TvAudioDirectoryDetail(
                     label = "返回上级",
                     icon = Icons.AutoMirrored.Filled.ArrowBack,
                     modifier = Modifier.focusProperties { left = leftRailFocusRequester },
-                    onClick = { musicDirVm.popBack() }
+                    onClick = { onAudioDirectoryPopBack() }
                 )
             }
             item(key = "abc_root") {

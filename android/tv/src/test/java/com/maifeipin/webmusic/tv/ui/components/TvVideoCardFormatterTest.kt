@@ -88,4 +88,62 @@ class TvVideoCardFormatterTest {
         assertEquals("05:09", TvVideoCardFormatter.formatDurationCompact(309_000L))
         assertEquals("1:12:05", TvVideoCardFormatter.formatDurationCompact(4_325_000L))
     }
+
+    @Test
+    fun formatMedia_skipsPureSeasonDirRepetitionAndExtractsShowMonogram() {
+        val dto = MediaFileDto(
+            id = 271970,
+            filePath = "/sharedata/儿童动画/米奇妙妙屋/第一季/111集米奇[迪士尼][牧羊女黛西][01].avi",
+            parentPath = "sharedata/儿童动画/米奇妙妙屋/第一季",
+            scanSourceId = 19,
+            title = "111集米奇[迪士尼][牧羊女黛西][01]",
+            artist = null,
+            album = null,
+            genre = "儿童动画",
+            year = null,
+            duration = "1382",
+            totalSeconds = 1382.0,
+            sizeBytes = 120_000_000L,
+            fileHash = "m1",
+            mediaType = "video",
+            coverArt = null,
+            container = "avi"
+        )
+
+        val display = TvVideoCardFormatter.formatMedia(dto, "https://music.maifeipin.com")
+        assertEquals("第一季 · 第01集", display.episodeBadge)
+        // 副标题绝不应出现 "第一季 · 第01集 · 第一季 · 23:02" 的重复
+        assertEquals("第一季 · 第01集 · 23:02", display.secondarySubtitle)
+        // 双字徽记应取剧名「米奇」，而非目录名「第一」或数字「11」
+        assertEquals("米奇", display.monogram)
+    }
+
+    @Test
+    fun formatMedia_deduplicatesReleaseNamedMovieDirectory() {
+        val dto = MediaFileDto(
+            id = 5002,
+            filePath = "/media/电影/Moon.2009.1080p.BluRay.DTS.x264-WiKi/Moon.2009.1080p.BluRay.DTS.x264-WiKi.mkv",
+            parentPath = "media/电影/Moon.2009.1080p.BluRay.DTS.x264-WiKi",
+            scanSourceId = 19,
+            title = "Moon.2009.1080p.BluRay.DTS.x264-WiKi.mkv",
+            artist = null,
+            album = null,
+            genre = "电影",
+            year = 2009,
+            duration = "5820",
+            totalSeconds = 5820.0,
+            sizeBytes = 8_000_000_000L,
+            fileHash = "moon",
+            mediaType = "video",
+            coverArt = null,
+            container = "mkv"
+        )
+
+        val display = TvVideoCardFormatter.formatMedia(dto, "https://music.maifeipin.com")
+        assertFalse(
+            "去噪后的同名压制目录不应重复出现在副标题中",
+            display.secondarySubtitle.contains("BluRay", ignoreCase = true)
+        )
+        assertTrue(display.secondarySubtitle.contains("1:37:00"))
+    }
 }

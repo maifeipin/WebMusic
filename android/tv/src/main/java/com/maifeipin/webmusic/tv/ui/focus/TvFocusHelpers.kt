@@ -10,19 +10,99 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.focus.FocusRequester
 
 /**
+ * 目录页面布局索引映射单源真理（纯 Kotlin，JVM 单测直验）：
+ * 当目录存在前序分页（如从搜索直达第 300 集）时，Compose LazyGrid / LazyColumn 会在子目录之后、视频之前
+ * 插入「加载前面剧集」项（[PREV_PAGE_BANNER_KEY]）。
+ * 所有焦点记忆写入（itemIndex）与焦点恢复（layoutKeys）必须统一经由本映射器，杜绝 1 项偏移。
+ */
+object TvDirectoryLayoutMapper {
+    const val PREV_PAGE_BANNER_KEY = "dir_prev_page"
+
+    fun buildLayoutKeys(
+        subfolderKeys: List<String>,
+        hasPrevPage: Boolean,
+        videoKeys: List<String>
+    ): List<String> = buildList(subfolderKeys.size + (if (hasPrevPage) 1 else 0) + videoKeys.size) {
+        addAll(subfolderKeys)
+        if (hasPrevPage) add(PREV_PAGE_BANNER_KEY)
+        addAll(videoKeys)
+    }
+
+    fun subfolderLayoutIndex(subfolderIndex: Int): Int = subfolderIndex
+
+    fun videoLayoutIndex(
+        subfolderCount: Int,
+        hasPrevPage: Boolean,
+        videoIndex: Int
+    ): Int = subfolderCount + (if (hasPrevPage) 1 else 0) + videoIndex
+}
+
+/**
+ * 纯 Kotlin 可测焦点重试协调器：
+ * - 一旦目标已实际获得焦点（[isTargetFocused] == true）立即中止，绝不继续抢焦点；
+ * - 若期间用户手动操作遥控器改变了焦点（[hasUserMovedFocus] == true），立即让出控制权，不拉回焦点；
+ * - 最多尝试 [maxAttempts] 帧，仅在目标条目尚未挂载或 requestFocus 尚未生效时继续等待下一帧。
+ */
+internal object TvFocusRestoreLoop {
+    suspend fun run(
+        maxAttempts: Int = 8,
+        awaitFrame: suspend () -> Unit,
+        isTargetFocused: () -> Boolean,
+        hasUserMovedFocus: () -> Boolean,
+        tryRequestFocus: () -> Boolean
+    ): Boolean {
+        for (attempt in 0 until maxAttempts) {
+            awaitFrame()
+            if (isTargetFocused()) {
+                return true
+            }
+            if (hasUserMovedFocus()) {
+                return true
+            }
+            val issued = tryRequestFocus()
+            if (issued) {
+                // 等待一帧确认焦点回调已落位；即使部分无 onFocused 项也能立即结束，绝不重复抢焦 8 帧
+                awaitFrame()
+                if (isTargetFocused() || hasUserMovedFocus()) {
+                    return true
+                }
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/**
  * 可组合的按稳定键管理的子项 FocusRequester 池：
- * 配合 [TvFocusMemory] 在深分页目录（如第 300 集返回 / 搜后直达定位）精确滚动后再恢复遥控器焦点。
+ * 同时记录当前实际获得焦点的 itemKey 与焦点变更版本号，防止恢复逻辑与用户快速遥控操作抢焦点。
  */
 class TvItemFocusRegistry {
     private val map = mutableStateMapOf<String, FocusRequester>()
+
+    @Volatile
+    var activeFocusedKey: String? = null
+        private set
+
+    @Volatile
+    var focusChangeRevision: Long = 0L
+        private set
 
     fun requesterFor(key: String): FocusRequester =
         map.getOrPut(key) { FocusRequester() }
 
     fun getOrNull(key: String): FocusRequester? = map[key]
 
+    fun markFocused(key: String) {
+        if (activeFocusedKey != key) {
+            activeFocusedKey = key
+            focusChangeRevision++
+        }
+    }
+
     fun clear() {
         map.clear()
+        activeFocusedKey = null
     }
 }
 
@@ -31,9 +111,9 @@ fun rememberTvItemFocusRegistry(): TvItemFocusRegistry = remember { TvItemFocusR
 
 /**
  * 列表深分页焦点恢复器：
- * 1. 先按 [TvFocusMemory.resolveRestorePlan] 滚动 LazyList 至目标位置；
- * 2. 等待最多 8 帧直到目标项完成组合挂载；
- * 3. 请求目标项焦点；若失败安全回落至 [fallbackRequester]。
+ * 1. 先按 [TvFocusMemory.resolveRestorePlan] 滚动 LazyList 至目标真实布局索引；
+ * 2. 通过 [TvFocusRestoreLoop] 最多等待 8 帧挂载，一旦聚焦成功或用户主动移动焦点立即 break 退出；
+ * 3. 若目标不可达，安全回落至 [fallbackRequester]。
  */
 @Composable
 fun TvRestoreListFocusEffect(
@@ -62,18 +142,26 @@ fun TvRestoreListFocusEffect(
             snapshot
         }
         val plan = TvFocusMemory.resolveRestorePlan(effectiveSnapshot, itemKeys) ?: return@LaunchedEffect
+        val baselineRevision = registry.focusChangeRevision
         runCatching { listState.scrollToItem(plan.scrollToIndex, plan.scrollOffset) }
-        var focused = false
         val targetKey = plan.targetKey
-        if (targetKey != null) {
-            repeat(8) {
-                withFrameNanos { }
-                val req = registry.getOrNull(targetKey)
-                if (req != null && runCatching { req.requestFocus() }.isSuccess) {
-                    focused = true
-                    return@repeat
+        val focused = if (targetKey != null) {
+            TvFocusRestoreLoop.run(
+                maxAttempts = 8,
+                awaitFrame = { withFrameNanos { } },
+                isTargetFocused = { registry.activeFocusedKey == targetKey },
+                hasUserMovedFocus = {
+                    registry.focusChangeRevision != baselineRevision &&
+                        registry.activeFocusedKey != null &&
+                        registry.activeFocusedKey != targetKey
+                },
+                tryRequestFocus = {
+                    val req = registry.getOrNull(targetKey)
+                    req != null && runCatching { req.requestFocus() }.isSuccess
                 }
-            }
+            )
+        } else {
+            false
         }
         if (!focused) {
             withFrameNanos { }
@@ -85,9 +173,9 @@ fun TvRestoreListFocusEffect(
 
 /**
  * 网格深分页焦点恢复器（适用于 2/3/4 列 16:9 视频目录网格，支持第 300 集退出播放器后原地恢复）：
- * 1. 先按 [TvFocusMemory.resolveRestorePlan] 滚动 LazyGrid 至目标格子；
- * 2. 等待最多 8 帧直到目标卡片挂载 FocusRequester；
- * 3. 请求目标卡片焦点；失败时安全回落至 [fallbackRequester]。
+ * 1. 先按 [TvFocusMemory.resolveRestorePlan] 滚动 LazyGrid 至目标真实布局索引；
+ * 2. 通过 [TvFocusRestoreLoop] 最多等待 8 帧挂载，成功后或用户主动移焦后立刻 break，绝不连续抢焦；
+ * 3. 若目标不可达，安全回落至 [fallbackRequester]。
  */
 @Composable
 fun TvRestoreGridFocusEffect(
@@ -116,18 +204,26 @@ fun TvRestoreGridFocusEffect(
             snapshot
         }
         val plan = TvFocusMemory.resolveRestorePlan(effectiveSnapshot, itemKeys) ?: return@LaunchedEffect
+        val baselineRevision = registry.focusChangeRevision
         runCatching { gridState.scrollToItem(plan.scrollToIndex, plan.scrollOffset) }
-        var focused = false
         val targetKey = plan.targetKey
-        if (targetKey != null) {
-            repeat(8) {
-                withFrameNanos { }
-                val req = registry.getOrNull(targetKey)
-                if (req != null && runCatching { req.requestFocus() }.isSuccess) {
-                    focused = true
-                    return@repeat
+        val focused = if (targetKey != null) {
+            TvFocusRestoreLoop.run(
+                maxAttempts = 8,
+                awaitFrame = { withFrameNanos { } },
+                isTargetFocused = { registry.activeFocusedKey == targetKey },
+                hasUserMovedFocus = {
+                    registry.focusChangeRevision != baselineRevision &&
+                        registry.activeFocusedKey != null &&
+                        registry.activeFocusedKey != targetKey
+                },
+                tryRequestFocus = {
+                    val req = registry.getOrNull(targetKey)
+                    req != null && runCatching { req.requestFocus() }.isSuccess
                 }
-            }
+            )
+        } else {
+            false
         }
         if (!focused) {
             withFrameNanos { }

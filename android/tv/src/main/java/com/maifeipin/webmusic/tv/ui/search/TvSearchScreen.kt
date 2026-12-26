@@ -6,15 +6,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,13 +29,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -51,6 +47,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.network.TokenManager
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.tv.ui.components.TvActionChip
@@ -72,6 +69,7 @@ import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.tv.ui.video.TvPagingFooterButton
 import com.maifeipin.webmusic.ui.host.WebMusicHostState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -84,60 +82,58 @@ enum class TvSearchFilter(val label: String, val apiMediaType: String?) {
 }
 
 /**
- * TV 全局搜索与精确目录定位页（阶段 3.1E-2 核心 P0）：
- * - 支持遥控器输入搜索 + 最近搜索历史一键复用（减少电视端反复打字）；
- * - 支持 全部 / 视频 / 音乐 过滤、真分页加载与竞态版本隔离；
- * - 视频搜索结果按实际所属目录起播，并支持一键「定位到所在目录」（即使在第 300 集也可直达目标页并落焦）；
- * - 音乐结果支持立即播放、下一首播放、收藏与定位到所在音频目录。
+ * 提升至 TvAuthenticatedShell 级常驻的 TV 搜索状态托管器：
+ * 确保「搜索 → 定位目录 → 播放 → 返回目录 → 返回搜索」整条链路中，搜索关键词、类型筛选、已加载结果与滚动位置绝不因切页离开组合而丢失。
  */
-@OptIn(ExperimentalComposeUiApi::class)
-@Composable
-fun TvSearchScreen(
-    host: WebMusicHostState,
-    tvPrefs: TvPreferences,
-    focusMemory: TvFocusMemory,
-    firstFocusRequester: FocusRequester,
-    leftRailFocusRequester: FocusRequester,
-    focusRestoreToken: Long,
-    onLocateVideoInDirectory: (MediaFileDto) -> Unit,
-    onLocateAudioInDirectory: (MediaFileDto) -> Unit
+@Stable
+class TvSearchStateHolder(
+    private val scope: CoroutineScope,
+    private val tvPrefs: TvPreferences
 ) {
-    val context = LocalContext.current
-    val typography = TvTheme.typography
-    val scope = rememberCoroutineScope()
-    val keyboardController = LocalSoftwareKeyboardController.current
+    var queryText by mutableStateOf("")
+    var submittedQuery by mutableStateOf("")
+        private set
+    var filter by mutableStateOf(TvSearchFilter.ALL)
+        private set
+    var recentSearches by mutableStateOf(tvPrefs.getRecentSearches())
+        private set
 
-    var queryText by rememberSaveable { mutableStateOf("") }
-    var submittedQuery by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf(TvSearchFilter.ALL) }
-    var recentSearches by remember { mutableStateOf(tvPrefs.getRecentSearches()) }
+    var results by mutableStateOf<List<MediaFileDto>>(emptyList())
+        private set
+    var total by mutableIntStateOf(0)
+        private set
+    var page by mutableIntStateOf(1)
+        private set
+    var isLoading by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
 
-    var results by remember { mutableStateOf<List<MediaFileDto>>(emptyList()) }
-    var total by remember { mutableIntStateOf(0) }
-    var page by remember { mutableIntStateOf(1) }
-    var isLoading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var queryVersion by remember { mutableLongStateOf(0L) }
-    var activeJob by remember { mutableStateOf<Job?>(null) }
-    var menuItem by remember { mutableStateOf<MediaFileDto?>(null) }
+    private var queryVersion by mutableLongStateOf(0L)
+    private var activeJob: Job? = null
 
-    val listState = rememberLazyListState()
-    val registry = rememberTvItemFocusRegistry()
-    val routeKey = "tv_search_results"
+    fun selectFilter(nextFilter: TvSearchFilter, tokenManager: TokenManager) {
+        if (filter == nextFilter) return
+        filter = nextFilter
+        if (submittedQuery.isNotBlank()) {
+            executeSearch(submittedQuery, nextPage = 1, append = false, tokenManager = tokenManager, selectedFilter = nextFilter)
+        }
+    }
 
-    fun executeSearch(term: String, nextPage: Int, append: Boolean, selectedFilter: TvSearchFilter = filter) {
+    fun executeSearch(
+        term: String,
+        nextPage: Int,
+        append: Boolean,
+        tokenManager: TokenManager,
+        selectedFilter: TvSearchFilter = filter
+    ) {
         val clean = term.trim()
         if (clean.isEmpty()) {
-            activeJob?.cancel()
-            results = emptyList()
-            total = 0
-            page = 1
-            error = null
-            submittedQuery = ""
-            isLoading = false
+            clearResultsOnly()
             return
         }
         if (!append) {
+            queryText = clean
             recentSearches = tvPrefs.recordRecentSearch(clean)
             submittedQuery = clean
         }
@@ -147,7 +143,7 @@ fun TvSearchScreen(
             isLoading = true
             error = null
             try {
-                val api = WebMusicNetwork.createApi(host.auth.tokenManager)
+                val api = WebMusicNetwork.createApi(tokenManager)
                 val resp = withContext(Dispatchers.IO) {
                     api.getMediaFiles(
                         page = nextPage,
@@ -180,6 +176,62 @@ fun TvSearchScreen(
         }
     }
 
+    fun clearResultsOnly() {
+        activeJob?.cancel()
+        queryVersion++
+        results = emptyList()
+        total = 0
+        page = 1
+        error = null
+        submittedQuery = ""
+        isLoading = false
+    }
+
+    fun clearQueryAndResults() {
+        queryText = ""
+        clearResultsOnly()
+    }
+
+    fun clearRecentSearches() {
+        tvPrefs.clearRecentSearches()
+        recentSearches = emptyList()
+    }
+
+    fun resetOnSessionCleared() {
+        clearQueryAndResults()
+        filter = TvSearchFilter.ALL
+        recentSearches = tvPrefs.getRecentSearches()
+    }
+}
+
+/**
+ * TV 全局搜索与精确目录定位页（阶段 3.1E-2.1 完整返回闭环版）：
+ * - 搜索状态由 [searchState] 在壳层常驻保存，从搜索「定位目录」进入目录、播放、退回目录、再按返回键可原样回到搜索结果与原焦点；
+ * - 支持最近搜索历史一键复用、全部 / 视频 / 音乐过滤、真分页加载与竞态版本隔离。
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+fun TvSearchScreen(
+    host: WebMusicHostState,
+    searchState: TvSearchStateHolder,
+    focusMemory: TvFocusMemory,
+    firstFocusRequester: FocusRequester,
+    leftRailFocusRequester: FocusRequester,
+    focusRestoreToken: Long,
+    onLocateVideoInDirectory: (MediaFileDto) -> Unit,
+    onLocateAudioInDirectory: (MediaFileDto) -> Unit
+) {
+    val context = LocalContext.current
+    val typography = TvTheme.typography
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    var menuItem by remember { mutableStateOf<MediaFileDto?>(null) }
+
+    val listState = rememberLazyListState()
+    val registry = rememberTvItemFocusRegistry()
+    val routeKey = "tv_search_results"
+
+    val results = searchState.results
     val resultKeys = remember(results) { results.map { "sr_${it.id}" } }
 
     TvRestoreListFocusEffect(
@@ -211,8 +263,8 @@ fun TvSearchScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             OutlinedTextField(
-                value = queryText,
-                onValueChange = { queryText = it },
+                value = searchState.queryText,
+                onValueChange = { searchState.queryText = it },
                 singleLine = true,
                 textStyle = typography.cardTitle,
                 placeholder = {
@@ -243,7 +295,7 @@ fun TvSearchScreen(
                 keyboardActions = KeyboardActions(
                     onSearch = {
                         keyboardController?.hide()
-                        executeSearch(queryText, nextPage = 1, append = false)
+                        searchState.executeSearch(searchState.queryText, nextPage = 1, append = false, tokenManager = host.auth.tokenManager)
                     }
                 ),
                 modifier = Modifier
@@ -257,18 +309,15 @@ fun TvSearchScreen(
                 isPrimary = true,
                 onClick = {
                     keyboardController?.hide()
-                    executeSearch(queryText, nextPage = 1, append = false)
+                    searchState.executeSearch(searchState.queryText, nextPage = 1, append = false, tokenManager = host.auth.tokenManager)
                 }
             )
 
-            if (queryText.isNotEmpty()) {
+            if (searchState.queryText.isNotEmpty()) {
                 TvActionChip(
                     label = "清空",
                     icon = Icons.Default.Clear,
-                    onClick = {
-                        queryText = ""
-                        executeSearch("", nextPage = 1, append = false)
-                    }
+                    onClick = { searchState.clearQueryAndResults() }
                 )
             }
         }
@@ -283,31 +332,24 @@ fun TvSearchScreen(
                 TvSearchFilter.values().forEachIndexed { idx, f ->
                     TvActionChip(
                         label = f.label,
-                        selected = filter == f,
+                        selected = searchState.filter == f,
                         modifier = Modifier.focusProperties {
                             if (idx == 0) left = leftRailFocusRequester
                         },
-                        onClick = {
-                            if (filter != f) {
-                                filter = f
-                                if (submittedQuery.isNotBlank()) {
-                                    executeSearch(submittedQuery, nextPage = 1, append = false, selectedFilter = f)
-                                }
-                            }
-                        }
+                        onClick = { searchState.selectFilter(f, host.auth.tokenManager) }
                     )
                 }
             }
-            if (submittedQuery.isNotBlank()) {
+            if (searchState.submittedQuery.isNotBlank()) {
                 Text(
-                    text = "「$submittedQuery」共 $total 条结果 · 菜单键可定位目录",
+                    text = "「${searchState.submittedQuery}」共 ${searchState.total} 条结果 · 菜单键可定位目录",
                     style = typography.subtitle.copy(color = TvColors.TextMuted)
                 )
             }
         }
 
-        // 最近搜索历史（未搜索或无结果时优先展示，支持遥控器一键复用）
-        if (recentSearches.isNotEmpty() && (submittedQuery.isBlank() || results.isEmpty())) {
+        // 最近搜索历史
+        if (searchState.recentSearches.isNotEmpty() && (searchState.submittedQuery.isBlank() || results.isEmpty())) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -328,26 +370,22 @@ fun TvSearchScreen(
                     }
                     TvActionChip(
                         label = "清空历史",
-                        onClick = {
-                            tvPrefs.clearRecentSearches()
-                            recentSearches = emptyList()
-                        }
+                        onClick = { searchState.clearRecentSearches() }
                     )
                 }
 
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(vertical = 4.dp)
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                 ) {
-                    itemsIndexed(recentSearches, key = { _, q -> "hist_$q" }) { idx, term ->
+                    itemsIndexed(searchState.recentSearches, key = { _, q -> "hist_$q" }) { idx, term ->
                         TvActionChip(
                             label = term,
                             modifier = Modifier.focusProperties {
                                 if (idx == 0) left = leftRailFocusRequester
                             },
                             onClick = {
-                                queryText = term
-                                executeSearch(term, nextPage = 1, append = false)
+                                searchState.executeSearch(term, nextPage = 1, append = false, tokenManager = host.auth.tokenManager)
                             }
                         )
                     }
@@ -357,30 +395,29 @@ fun TvSearchScreen(
 
         // 结果区域
         when {
-            isLoading && results.isEmpty() -> TvLoadingPane("正在全库搜索「$submittedQuery」...")
-            error != null && results.isEmpty() -> {
+            searchState.isLoading && results.isEmpty() -> TvLoadingPane("正在全库搜索「${searchState.submittedQuery}」...")
+            searchState.error != null && results.isEmpty() -> {
                 TvEmptyOrErrorCard(
                     title = "搜索失败",
-                    subtitle = error ?: "请检查网络",
+                    subtitle = searchState.error ?: "请检查网络",
                     actionLabel = "重试",
                     isError = true,
-                    onAction = { executeSearch(submittedQuery, nextPage = 1, append = false) }
+                    onAction = {
+                        searchState.executeSearch(searchState.submittedQuery, nextPage = 1, append = false, tokenManager = host.auth.tokenManager)
+                    }
                 )
             }
-            submittedQuery.isNotBlank() && results.isEmpty() -> {
+            searchState.submittedQuery.isNotBlank() && results.isEmpty() -> {
                 TvEmptyOrErrorCard(
                     title = "未找到相关内容",
                     subtitle = "尝试更换关键词，或将筛选切换为「全部」",
-                    actionLabel = if (filter != TvSearchFilter.ALL) "切到全部" else null,
-                    onAction = if (filter != TvSearchFilter.ALL) {
-                        {
-                            filter = TvSearchFilter.ALL
-                            executeSearch(submittedQuery, nextPage = 1, append = false, selectedFilter = TvSearchFilter.ALL)
-                        }
+                    actionLabel = if (searchState.filter != TvSearchFilter.ALL) "切到全部" else null,
+                    onAction = if (searchState.filter != TvSearchFilter.ALL) {
+                        { searchState.selectFilter(TvSearchFilter.ALL, host.auth.tokenManager) }
                     } else null
                 )
             }
-            submittedQuery.isBlank() -> {
+            searchState.submittedQuery.isBlank() -> {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = TvColors.Surface,
@@ -393,7 +430,7 @@ fun TvSearchScreen(
                     ) {
                         Text(text = "全库跨源检索", style = typography.sectionTitle)
                         Text(
-                            text = "支持按片名、剧集、歌手、专辑或文件名搜索。找到视频后可直接播放，或按「定位目录 / 菜单键」直达所在目录与对应集数位置（第 300 集也可一键直达）。",
+                            text = "支持按片名、剧集、歌手、专辑或文件名搜索。找到视频后可直接播放，或按「定位目录 / 菜单键」直达所在目录与对应集数位置（按返回键可原样回到当前搜索结果）。",
                             style = typography.subtitle
                         )
                     }
@@ -405,7 +442,7 @@ fun TvSearchScreen(
 
                 LazyColumn(
                     state = listState,
-                    contentPadding = PaddingValues(top = 4.dp, bottom = 44.dp),
+                    contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 44.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
@@ -428,6 +465,7 @@ fun TvSearchScreen(
                                         .focusRequester(registry.requesterFor(itemKey))
                                         .focusProperties { left = leftRailFocusRequester },
                                     onFocused = {
+                                        registry.markFocused(itemKey)
                                         focusMemory.save(
                                             TvFocusSnapshot(
                                                 routeKey = routeKey,
@@ -437,8 +475,8 @@ fun TvSearchScreen(
                                                 scrollOffset = listState.firstVisibleItemScrollOffset
                                             )
                                         )
-                                        if (idx >= results.size - 6 && results.size < total && error == null && !isLoading) {
-                                            executeSearch(submittedQuery, nextPage = page + 1, append = true)
+                                        if (idx >= results.size - 6 && results.size < searchState.total && searchState.error == null && !searchState.isLoading) {
+                                            searchState.executeSearch(searchState.submittedQuery, nextPage = searchState.page + 1, append = true, tokenManager = host.auth.tokenManager)
                                         }
                                     },
                                     onMenuAction = { menuItem = item },
@@ -453,7 +491,30 @@ fun TvSearchScreen(
                                 TvActionChip(
                                     label = "定位目录",
                                     icon = Icons.Default.FolderOpen,
-                                    onClick = { onLocateVideoInDirectory(item) }
+                                    onFocused = {
+                                        // 聚焦右侧「定位目录」按钮时也同步记忆当前行，确保返回时落回此条目
+                                        focusMemory.save(
+                                            TvFocusSnapshot(
+                                                routeKey = routeKey,
+                                                itemKey = itemKey,
+                                                itemIndex = idx,
+                                                firstVisibleIndex = listState.firstVisibleItemIndex,
+                                                scrollOffset = listState.firstVisibleItemScrollOffset
+                                            )
+                                        )
+                                    },
+                                    onClick = {
+                                        focusMemory.save(
+                                            TvFocusSnapshot(
+                                                routeKey = routeKey,
+                                                itemKey = itemKey,
+                                                itemIndex = idx,
+                                                firstVisibleIndex = listState.firstVisibleItemIndex,
+                                                scrollOffset = listState.firstVisibleItemScrollOffset
+                                            )
+                                        )
+                                        onLocateVideoInDirectory(item)
+                                    }
                                 )
                             }
                         } else {
@@ -467,6 +528,7 @@ fun TvSearchScreen(
                                     .focusRequester(registry.requesterFor(itemKey))
                                     .focusProperties { left = leftRailFocusRequester },
                                 onFocused = {
+                                    registry.markFocused(itemKey)
                                     focusMemory.save(
                                         TvFocusSnapshot(
                                             routeKey = routeKey,
@@ -476,8 +538,8 @@ fun TvSearchScreen(
                                             scrollOffset = listState.firstVisibleItemScrollOffset
                                         )
                                     )
-                                    if (idx >= results.size - 6 && results.size < total && error == null && !isLoading) {
-                                        executeSearch(submittedQuery, nextPage = page + 1, append = true)
+                                    if (idx >= results.size - 6 && results.size < searchState.total && searchState.error == null && !searchState.isLoading) {
+                                        searchState.executeSearch(searchState.submittedQuery, nextPage = searchState.page + 1, append = true, tokenManager = host.auth.tokenManager)
                                     }
                                 },
                                 onMenuAction = { menuItem = item },
@@ -489,14 +551,16 @@ fun TvSearchScreen(
                         }
                     }
 
-                    if (results.size < total || error != null) {
+                    if (results.size < searchState.total || searchState.error != null) {
                         item(key = "sr_more") {
                             TvPagingFooterButton(
-                                isLoading = isLoading,
-                                error = error,
+                                isLoading = searchState.isLoading,
+                                error = searchState.error,
                                 loaded = results.size,
-                                total = total,
-                                onLoadMore = { executeSearch(submittedQuery, nextPage = page + 1, append = true) }
+                                total = searchState.total,
+                                onLoadMore = {
+                                    searchState.executeSearch(searchState.submittedQuery, nextPage = searchState.page + 1, append = true, tokenManager = host.auth.tokenManager)
+                                }
                             )
                         }
                     }
