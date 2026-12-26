@@ -66,7 +66,8 @@ interface WebMusicApi {
         @Query("path") path: String? = "",
         @Query("sourceId") sourceId: Int? = null,
         @Query("mediaType") mediaType: String? = null,
-        @Query("foldersOnly") foldersOnly: Boolean = false
+        @Query("foldersOnly") foldersOnly: Boolean = false,
+        @Query("refresh") refresh: Boolean? = null
     ): List<DirectoryNodeDto>
 
     @GET("api/media/directory/playlist")

@@ -81,6 +81,8 @@ import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoPlaybackSource
 import com.maifeipin.webmusic.core.player.VideoProgressStore
+import com.maifeipin.webmusic.ui.directory.DirectoryBrowserViewModel
+import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import com.maifeipin.webmusic.ui.video.VideoTabContainer
 import com.maifeipin.webmusic.ui.video.VideoViewModel
 import com.maifeipin.webmusic.ui.navigation.MainBottomNavBar
@@ -210,6 +212,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                 tokenManager = host.auth.tokenManager,
                 videoViewModel = host.library.videoViewModel,
                 musicDirectoryViewModel = host.library.musicDirectoryViewModel,
+                directoryBrowserViewModel = host.library.directoryBrowserViewModel,
                 updateController = host.library.updateController,
                 oidcCallbackState = host.auth.oidcCallbackState,
                 onOidcCallbackReset = host.auth.onOidcCallbackReset,
@@ -232,6 +235,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                 onClearSession = host.audio.onClearSession,
                 onPlaySongFromList = host.audio.onPlaySongFromList,
                 onPlayDirectoryQueue = host.audio.onPlayDirectoryQueue,
+                onPlayUnifiedDirectoryAudioQueue = host.audio.onPlayUnifiedDirectoryAudioQueue,
                 onPlayFavoritesQueue = host.audio.onPlayFavoritesQueue,
                 onPlayHistoryQueue = host.audio.onPlayHistoryQueue,
                 onPlayNextSong = host.audio.onPlayNextSong,
@@ -247,6 +251,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
     private lateinit var oidcAuthViewModel: OidcAuthViewModel
     private lateinit var videoViewModel: VideoViewModel
     private lateinit var musicDirectoryViewModel: MusicDirectoryViewModel
+    private lateinit var directoryBrowserViewModel: DirectoryBrowserViewModel
     private lateinit var updateController: UpdateController
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
@@ -308,6 +313,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
         oidcAuthViewModel = ViewModelProvider(this)[OidcAuthViewModel::class.java]
         videoViewModel = ViewModelProvider(this)[VideoViewModel::class.java]
         musicDirectoryViewModel = ViewModelProvider(this)[MusicDirectoryViewModel::class.java]
+        directoryBrowserViewModel = ViewModelProvider(this)[DirectoryBrowserViewModel::class.java]
         if (supportsOidcAppLinks) captureOidcRedirectIntent(intent)
         updateController = UpdateController(this, tokenManager, lifecycleScope) {
             PlaybackService.saveForUpdate()
@@ -372,6 +378,23 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                             )
                         }
                     },
+                    onPlayUnifiedDirectoryAudioQueue = { ref, recursive, sortDescending, searchQuery, seedSongs, startSongId ->
+                        playQueueFromIdSource(
+                            seedSongs = seedSongs,
+                            startSongId = startSongId
+                        ) { api ->
+                            val q = searchQuery.trim().ifEmpty { null }
+                            api.getDirectoryIds(
+                                path = ref.normalizedPath,
+                                sourceId = ref.sourceId,
+                                recursive = recursive || q != null,
+                                mediaType = "audio",
+                                search = q,
+                                sortBy = "title",
+                                sortDirection = if (sortDescending) "desc" else "asc"
+                            )
+                        }
+                    },
                     onPlayFavoritesQueue = { seedSongs, startSongId ->
                         playQueueFromIdSource(
                             seedSongs = seedSongs,
@@ -413,6 +436,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                 tokenManager = tokenManager,
                 videoViewModel = videoViewModel,
                 musicDirectoryViewModel = musicDirectoryViewModel,
+                directoryBrowserViewModel = directoryBrowserViewModel,
                 updateController = updateController,
                 audioPlayback = audioPlayback,
                 oidcCallbackStateProvider = { oidcAuthViewModel.uiState.value },
@@ -824,6 +848,7 @@ fun MainAppScreen(
     tokenManager: TokenManager,
     videoViewModel: VideoViewModel,
     musicDirectoryViewModel: MusicDirectoryViewModel,
+    directoryBrowserViewModel: DirectoryBrowserViewModel? = null,
     updateController: UpdateController,
     oidcCallbackState: OidcCallbackUiState = OidcCallbackUiState.Idle,
     onOidcCallbackReset: () -> Unit = {},
@@ -848,6 +873,17 @@ fun MainAppScreen(
     onPlayDirectoryQueue: (AudioDirectoryViewState, Int?) -> Unit = { dir, startId ->
         val idx = startId?.let { id -> dir.songs.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
         onPlaySongFromList(dir.songs, idx)
+    },
+    onPlayUnifiedDirectoryAudioQueue: (
+        ref: DirectoryRef,
+        recursive: Boolean,
+        sortDescending: Boolean,
+        searchQuery: String,
+        seedSongs: List<MediaFileDto>,
+        startSongId: Int?
+    ) -> Unit = { _, _, _, _, seedSongs, startId ->
+        val idx = startId?.let { id -> seedSongs.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+        if (seedSongs.isNotEmpty()) onPlaySongFromList(seedSongs, idx)
     },
     onPlayFavoritesQueue: (List<MediaFileDto>, Int?) -> Unit = { list, startId ->
         val idx = startId?.let { id -> list.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
@@ -941,6 +977,7 @@ fun MainAppScreen(
             tokenManager,
             directoryTabActive = (selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.DIRECTORY)
         )
+        directoryBrowserViewModel?.bind(tokenManager)
     }
     // 仅在真正进入「视频」一级页时按需懒加载当前子页（目录/列表分别首次进入才拉取，音乐/我的页零视频请求）
     LaunchedEffect(selectedRootTab, tokenManager.token) {
@@ -2582,6 +2619,7 @@ fun MainAppScreen(
             tokenManager,
             directoryTabActive = (selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.DIRECTORY)
         )
+        directoryBrowserViewModel?.bind(tokenManager)
     }
 
     // 观察 Activity lifecycleScope 完成的 Pocket ID 回调结果（不会因重组取消兑换）
@@ -2644,6 +2682,7 @@ fun MainAppScreen(
 
                 videoViewModel.onSessionCleared()
                 musicDirectoryViewModel.onSessionCleared()
+                directoryBrowserViewModel?.onSessionCleared()
                 activeVideoSong = null
                 activeVideoLocalPath = null
                 activeVideoPlaylist = emptyList()

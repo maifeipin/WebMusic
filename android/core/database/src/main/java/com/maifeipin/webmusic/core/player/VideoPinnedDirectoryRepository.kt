@@ -13,7 +13,8 @@ data class PinnedVideoDirectory(
     val customName: String? = null,
     val sourceName: String? = null,
     val lastScrollIndex: Int = 0,
-    val pinnedAtMs: Long = 0L
+    val pinnedAtMs: Long = 0L,
+    val mediaFilter: String = "all"
 ) {
     val displayName: String
         get() = customName?.trim()?.takeIf { it.isNotEmpty() } ?: defaultName
@@ -65,7 +66,12 @@ class VideoPinnedDirectoryRepository(
     }
 
     @Synchronized
-    fun pin(canonicalServerUrl: String, username: String?, ref: DirectoryRef): List<PinnedVideoDirectory> {
+    fun pin(
+        canonicalServerUrl: String,
+        username: String?,
+        ref: DirectoryRef,
+        mediaFilter: String = "all"
+    ): List<PinnedVideoDirectory> {
         val current = getAll(canonicalServerUrl, username).toMutableList()
         val key = ref.stableKey
         if (current.none { it.stableKey == key }) {
@@ -75,7 +81,8 @@ class VideoPinnedDirectoryRepository(
                     path = ref.normalizedPath,
                     defaultName = ref.displayName.ifBlank { DirectoryRef.leafNameOf(ref.path) },
                     sourceName = ref.sourceName,
-                    pinnedAtMs = clock()
+                    pinnedAtMs = clock(),
+                    mediaFilter = mediaFilter.ifBlank { "all" }
                 )
             )
             persist(canonicalServerUrl, username, current)
@@ -141,6 +148,7 @@ class VideoPinnedDirectoryRepository(
                     addProperty("sourceName", item.sourceName ?: "")
                     addProperty("lastScrollIndex", item.lastScrollIndex)
                     addProperty("pinnedAtMs", item.pinnedAtMs)
+                    addProperty("mediaFilter", item.mediaFilter)
                 }
             )
         }
@@ -164,7 +172,8 @@ class VideoPinnedDirectoryRepository(
                             customName = obj.strOrDefault("customName", "").ifEmpty { null },
                             sourceName = obj.strOrDefault("sourceName", "").ifEmpty { null },
                             lastScrollIndex = obj.intOrDefault("lastScrollIndex", 0).coerceAtLeast(0),
-                            pinnedAtMs = obj.longOrDefault("pinnedAtMs", 0L)
+                            pinnedAtMs = obj.longOrDefault("pinnedAtMs", 0L),
+                            mediaFilter = obj.strOrDefault("mediaFilter", "all").ifBlank { "all" }
                         )
                     )
                 }

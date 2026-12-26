@@ -102,7 +102,9 @@ data class MediaFileDto(
     val parentPath: String? = null,
     val videoCodec: String? = null,
     val width: Int? = null,
-    val height: Int? = null
+    val height: Int? = null,
+    val coverVersion: String? = null,
+    val ratings: List<com.maifeipin.webmusic.ui.directory.MediaRating>? = null
 ) {
     fun isVideo(): Boolean {
         if (mediaType.equals("video", ignoreCase = true) || mediaType.equals("mv", ignoreCase = true)) return true
@@ -228,7 +230,16 @@ data class DirectoryNodeDto(
     val height: Int? = null,
     val videoCodec: String? = null,
     val count: Int = 0,
+    val hasSubfolders: Boolean = true,
+    val subfolderCount: Int = 0,
+    val directFileCount: Int = 0,
+    val videoCount: Int = 0,
+    val audioCount: Int = 0,
+    val directVideoCount: Int = 0,
+    val directAudioCount: Int = 0,
     val coverArt: String? = null,
+    val coverVersion: String? = null,
+    val coverType: String? = null,
     val mediaType: String? = null
 ) {
     fun isFolder(): Boolean = type.equals("Folder", ignoreCase = true)

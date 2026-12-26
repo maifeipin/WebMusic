@@ -42,6 +42,8 @@ import com.maifeipin.webmusic.core.storage.toMediaFileDto
 import com.maifeipin.webmusic.core.update.UpdateController
 import com.maifeipin.webmusic.ui.OidcCallbackUiState
 import com.maifeipin.webmusic.ui.components.PlaybackQueueItem
+import com.maifeipin.webmusic.ui.directory.DirectoryBrowserViewModel
+import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import com.maifeipin.webmusic.ui.mine.PageFetchResult
 import com.maifeipin.webmusic.ui.mine.PagedCollectionCoordinator
 import com.maifeipin.webmusic.ui.mine.PagedListState
@@ -307,6 +309,17 @@ class HostAudioPlaybackState(
     val onClearSession: () -> Unit,
     val onPlaySongFromList: (List<MediaFileDto>, Int) -> Unit,
     val onPlayDirectoryQueue: (AudioDirectoryViewState, Int?) -> Unit,
+    val onPlayUnifiedDirectoryAudioQueue: (
+        ref: DirectoryRef,
+        recursive: Boolean,
+        sortDescending: Boolean,
+        searchQuery: String,
+        seedSongs: List<MediaFileDto>,
+        startSongId: Int?
+    ) -> Unit = { _, _, _, _, seedSongs, startSongId ->
+        val idx = startSongId?.let { id -> seedSongs.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+        if (seedSongs.isNotEmpty()) onPlaySongFromList(seedSongs, idx)
+    },
     val onPlayFavoritesQueue: (List<MediaFileDto>, Int?) -> Unit,
     val onPlayHistoryQueue: (List<MediaFileDto>, Int?) -> Unit,
     val onPlayNextSong: (MediaFileDto) -> Unit,
@@ -425,6 +438,7 @@ class HostVideoSessionState(
 class HostLibraryState(
     val videoViewModel: VideoViewModel,
     val musicDirectoryViewModel: MusicDirectoryViewModel,
+    val directoryBrowserViewModel: DirectoryBrowserViewModel,
     val updateController: UpdateController,
     private val tokenManager: TokenManager,
     private val scope: CoroutineScope,
@@ -712,6 +726,7 @@ class HostLibraryState(
         playlistsError = null
         videoViewModel.onSessionCleared()
         musicDirectoryViewModel.onSessionCleared()
+        directoryBrowserViewModel.onSessionCleared()
     }
 }
 
@@ -734,6 +749,7 @@ fun rememberWebMusicHostState(
     tokenManager: TokenManager,
     videoViewModel: VideoViewModel,
     musicDirectoryViewModel: MusicDirectoryViewModel,
+    directoryBrowserViewModel: DirectoryBrowserViewModel,
     updateController: UpdateController,
     audioPlayback: HostAudioPlaybackState,
     oidcCallbackStateProvider: () -> OidcCallbackUiState,
@@ -745,10 +761,11 @@ fun rememberWebMusicHostState(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val host = remember(tokenManager, videoViewModel, musicDirectoryViewModel, updateController, audioPlayback) {
+    val host = remember(tokenManager, videoViewModel, musicDirectoryViewModel, directoryBrowserViewModel, updateController, audioPlayback) {
         val library = HostLibraryState(
             videoViewModel = videoViewModel,
             musicDirectoryViewModel = musicDirectoryViewModel,
+            directoryBrowserViewModel = directoryBrowserViewModel,
             updateController = updateController,
             tokenManager = tokenManager,
             scope = scope,
@@ -777,6 +794,7 @@ fun rememberWebMusicHostState(
                 library.refreshOfflineSongs()
                 videoViewModel.bind(tokenManager, isVideoTabActive = true)
                 musicDirectoryViewModel.bind(tokenManager, directoryTabActive = false)
+                directoryBrowserViewModel.bind(tokenManager)
             }
         )
         WebMusicHostState(
@@ -810,6 +828,7 @@ fun rememberWebMusicHostState(
                 host.auth.tokenManager,
                 directoryTabActive = false
             )
+            host.library.directoryBrowserViewModel.bind(host.auth.tokenManager)
             if (host.auth.isAuthenticated) {
                 host.library.loadFavoriteIds()
                 host.library.refreshOfflineSongs()
