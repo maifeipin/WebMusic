@@ -1,0 +1,793 @@
+package com.maifeipin.webmusic.ui.host
+
+import android.content.Context
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.media3.common.MediaItem
+import com.maifeipin.webmusic.core.lyrics.LyricLine
+import com.maifeipin.webmusic.core.network.FavoriteItem
+import com.maifeipin.webmusic.core.network.HistoryItem
+import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.network.PkceHelper
+import com.maifeipin.webmusic.core.network.PlaylistSummaryDto
+import com.maifeipin.webmusic.core.network.SessionAuthEvents
+import com.maifeipin.webmusic.core.network.TokenManager
+import com.maifeipin.webmusic.core.network.UserMediaItem
+import com.maifeipin.webmusic.core.network.WebMusicNetwork
+import com.maifeipin.webmusic.core.player.PlaybackMode
+import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
+import com.maifeipin.webmusic.core.player.VideoPlaybackContext
+import com.maifeipin.webmusic.core.player.VideoPlaybackSource
+import com.maifeipin.webmusic.core.storage.DownloadedSong
+import com.maifeipin.webmusic.core.storage.OfflineDownloadManager
+import com.maifeipin.webmusic.core.storage.toMediaFileDto
+import com.maifeipin.webmusic.core.update.UpdateController
+import com.maifeipin.webmusic.ui.OidcCallbackUiState
+import com.maifeipin.webmusic.ui.components.PlaybackQueueItem
+import com.maifeipin.webmusic.ui.mine.PageFetchResult
+import com.maifeipin.webmusic.ui.mine.PagedCollectionCoordinator
+import com.maifeipin.webmusic.ui.mine.PagedListState
+import com.maifeipin.webmusic.ui.music.AudioDirectoryViewState
+import com.maifeipin.webmusic.ui.music.MusicDirectoryViewModel
+import com.maifeipin.webmusic.ui.video.VideoViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * 当前网络连接形态：供设置页、顶栏状态图标与播放诊断页统一展示。
+ */
+enum class NetworkLinkMode(val shortLabel: String, val detailLabel: String) {
+    INTRANET_DIRECT("内网直连", "内网直连（Tailscale / 局域网）"),
+    PUBLIC_HTTPS("公网 HTTPS", "公网 HTTPS 中转访问")
+}
+
+/**
+ * 1) 认证与网络连接子状态（手机与 TV 100% 共享）：
+ * 统一封装会话状态、Token 静默续活、401 自动失效、扫码登录写入与安全登出。
+ */
+@Stable
+class HostAuthState(
+    val tokenManager: TokenManager,
+    oidcCallbackStateProvider: () -> OidcCallbackUiState,
+    val onOidcCallbackReset: () -> Unit,
+    private val scope: CoroutineScope,
+    private val context: Context,
+    private val onSessionInvalidated: () -> Unit,
+    private val onSessionEstablished: () -> Unit
+) {
+    private val _oidcCallbackStateProvider = oidcCallbackStateProvider
+
+    val oidcCallbackState: OidcCallbackUiState
+        get() = _oidcCallbackStateProvider()
+
+    var isAuthenticated by mutableStateOf(tokenManager.token != null)
+        private set
+
+    var username by mutableStateOf(tokenManager.username)
+        private set
+
+    var serverUrl by mutableStateOf(tokenManager.serverUrl)
+        private set
+
+    var useIntranet by mutableStateOf(tokenManager.useIntranet)
+        private set
+
+    var intranetUrl by mutableStateOf(tokenManager.intranetUrl)
+        private set
+
+    var activeServerUrl by mutableStateOf(tokenManager.activeServerUrl)
+        private set
+
+    var sessionRevision by mutableIntStateOf(0)
+        private set
+
+    val networkLinkMode: NetworkLinkMode
+        get() = if (useIntranet && intranetUrl.isNotBlank()) {
+            NetworkLinkMode.INTRANET_DIRECT
+        } else {
+            NetworkLinkMode.PUBLIC_HTTPS
+        }
+
+    fun syncFromTokenManager() {
+        isAuthenticated = tokenManager.token != null
+        username = tokenManager.username
+        serverUrl = tokenManager.serverUrl
+        useIntranet = tokenManager.useIntranet
+        intranetUrl = tokenManager.intranetUrl
+        activeServerUrl = tokenManager.activeServerUrl
+    }
+
+    fun applyTvQrLogin(token: String, user: String, expiresAtEpochSec: Long) {
+        tokenManager.token = token
+        tokenManager.username = user.ifBlank { "admin" }
+        tokenManager.tokenExpiresAtEpochSec = expiresAtEpochSec
+        syncFromTokenManager()
+        sessionRevision++
+        onSessionEstablished()
+    }
+
+    /**
+     * 更新服务器与内网直连配置（含与移动端一致的 HTTPS / 可信内网校验）。
+     * 返回 null 表示保存成功，否则返回中文错误提示。
+     */
+    fun updateConnectionConfig(
+        newServerUrl: String,
+        newUseIntranet: Boolean,
+        newIntranetUrl: String
+    ): String? {
+        var finalServer = newServerUrl.trim()
+        if (finalServer.isEmpty()) {
+            finalServer = TokenManager.DEFAULT_PUBLIC_URL
+        } else if (!finalServer.startsWith("http://") && !finalServer.startsWith("https://")) {
+            finalServer = "https://$finalServer"
+        }
+        val finalIntranet = TokenManager.normalizeIntranetUrl(newIntranetUrl)
+        if (!PkceHelper.isAllowedPublicHttpsOrigin(finalServer)) {
+            return "服务器地址必须使用 HTTPS（如 https://music.maifeipin.com）"
+        }
+        if (newUseIntranet && !PkceHelper.isTrustedIntranetUrl(finalIntranet)) {
+            return "内网直连仅允许 HTTPS 或 Tailscale (100.64.0.0/10) 地址，禁止普通局域网明文 HTTP"
+        }
+        tokenManager.serverUrl = finalServer
+        if (PkceHelper.isTrustedIntranetUrl(finalIntranet)) {
+            tokenManager.intranetUrl = finalIntranet
+        }
+        tokenManager.useIntranet = newUseIntranet
+        syncFromTokenManager()
+        sessionRevision++
+        return null
+    }
+
+    fun handleUnauthorized() {
+        if (!isAuthenticated) return
+        tokenManager.token = null
+        tokenManager.tokenExpiresAtEpochSec = 0L
+        syncFromTokenManager()
+        sessionRevision++
+        onSessionInvalidated()
+        Toast.makeText(context, "登录已过期，请重新登录", Toast.LENGTH_SHORT).show()
+    }
+
+    fun performLogout(
+        forceLocal: Boolean = false,
+        onComplete: (success: Boolean, message: String, needsForceRetry: Boolean) -> Unit
+    ) {
+        scope.launch {
+            var canClearLocal = forceLocal
+            var errorMsg = ""
+            if (!forceLocal) {
+                try {
+                    val api = WebMusicNetwork.createApi(tokenManager)
+                    val resp = withContext(Dispatchers.IO) { api.logout() }
+                    if (resp.isSuccessful || resp.code() == 401) {
+                        canClearLocal = true
+                    } else {
+                        errorMsg = "服务端退出失败 (HTTP ${resp.code()})，可重试或强制清除本机登录态"
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    errorMsg = "无法连接服务端吊销会话（${e.message ?: "网络异常"}），可重试或强制清除本机"
+                }
+            }
+            if (canClearLocal) {
+                OfflineDownloadManager.cancelAllDownloads()
+                tokenManager.clear()
+                syncFromTokenManager()
+                sessionRevision++
+                onSessionInvalidated()
+                onComplete(
+                    true,
+                    if (forceLocal) "已清除本机登录态" else "已安全退出登录",
+                    false
+                )
+            } else {
+                onComplete(false, errorMsg, true)
+            }
+        }
+    }
+
+    suspend fun refreshSessionOnStart() {
+        if (tokenManager.token.isNullOrBlank()) return
+        try {
+            val api = WebMusicNetwork.createApi(tokenManager)
+            val refreshed = withContext(Dispatchers.IO) { api.refreshToken() }
+            if (refreshed.token.isNotBlank()) {
+                tokenManager.token = refreshed.token
+                refreshed.expiresAtEpochSec?.let { tokenManager.tokenExpiresAtEpochSec = it }
+                refreshed.username?.takeIf { it.isNotBlank() }?.let { tokenManager.username = it }
+                syncFromTokenManager()
+            }
+        } catch (e: retrofit2.HttpException) {
+            if (e.code() == 401) {
+                handleUnauthorized()
+            }
+        } catch (_: Throwable) {
+            // 离线或临时网络异常：保留本地会话
+        }
+    }
+}
+
+/**
+ * 2) 音频播放子状态（手机与 TV 100% 共享）：
+ * 低频元数据（曲目/播放态/歌词/队列）与高频进度（progressState/durationMsState/currentPosMsState）严格分离，
+ * 避免 300ms 进度轮询触发整棵 UI 树重组。
+ */
+@Stable
+class HostAudioPlaybackState(
+    val isPlayingState: State<Boolean>,
+    val currentMediaItemState: State<MediaItem?>,
+    val progressState: State<Float>,
+    val durationMsState: State<Long>,
+    val currentPosMsState: State<Long>,
+    val seekEnabledState: State<Boolean>,
+    val playbackModeState: State<PlaybackMode>,
+    val lyricsState: State<List<LyricLine>>,
+    val queueItemsState: State<List<PlaybackQueueItem>>,
+    val onPlayPauseClick: () -> Unit,
+    val onPreviousClick: () -> Unit,
+    val onNextClick: () -> Unit,
+    val onSeekTo: (Long) -> Unit,
+    val onToggleMode: () -> Unit,
+    val onPlayQueueIndex: (Int) -> Unit,
+    val onRemoveQueueIndex: (Int) -> Unit,
+    val onClearSession: () -> Unit,
+    val onPlaySongFromList: (List<MediaFileDto>, Int) -> Unit,
+    val onPlayDirectoryQueue: (AudioDirectoryViewState, Int?) -> Unit,
+    val onPlayFavoritesQueue: (List<MediaFileDto>, Int?) -> Unit,
+    val onPlayHistoryQueue: (List<MediaFileDto>, Int?) -> Unit,
+    val onPlayNextSong: (MediaFileDto) -> Unit,
+    val onLyricsUpdated: (Int, String) -> Unit
+) {
+    val isPlaying: Boolean get() = isPlayingState.value
+    val currentMediaItem: MediaItem? get() = currentMediaItemState.value
+    val playbackMode: PlaybackMode get() = playbackModeState.value
+    val lyrics: List<LyricLine> get() = lyricsState.value
+    val queueItems: List<PlaybackQueueItem> get() = queueItemsState.value
+}
+
+/**
+ * 3) 视频播放会话子状态（手机与 TV 100% 共享）：
+ * 统一托管当前播放视频、离线文件命中、完整目录选集缓存拉取与断点续播入口。
+ */
+@Stable
+class HostVideoSessionState(
+    private val context: Context,
+    private val tokenManager: TokenManager,
+    private val videoViewModel: VideoViewModel
+) {
+    var activeSong by mutableStateOf<MediaFileDto?>(null)
+        private set
+    var activeLocalPath by mutableStateOf<String?>(null)
+        private set
+    var activePlaylist by mutableStateOf<List<MediaFileDto>>(emptyList())
+        private set
+    var activeContext by mutableStateOf<VideoPlaybackContext?>(null)
+        private set
+    var startFromBeginning by mutableStateOf(false)
+        private set
+
+    fun openVideo(
+        song: MediaFileDto,
+        candidates: List<MediaFileDto> = listOf(song),
+        explicitLocalPath: String? = null,
+        playbackContext: VideoPlaybackContext = VideoPlaybackContext.forMediaItem(song),
+        startFromBeginning: Boolean = false
+    ) {
+        val localPath = explicitLocalPath ?: run {
+            val downloaded = OfflineDownloadManager.getDownloadedSong(
+                context,
+                tokenManager.serverUrl,
+                tokenManager.username,
+                song.id
+            )
+            if (downloaded != null && File(downloaded.localFilePath).exists()) downloaded.localFilePath else null
+        }
+        activeSong = song
+        activeLocalPath = localPath
+        activeContext = playbackContext
+        this.startFromBeginning = startFromBeginning
+        activePlaylist = when (playbackContext.source) {
+            VideoPlaybackSource.PLAYLIST -> {
+                val vids = candidates.filter { it.isVideo() }
+                if (vids.any { it.id == song.id }) vids else listOf(song)
+            }
+            VideoPlaybackSource.DIRECTORY,
+            VideoPlaybackSource.RECURSIVE_DIRECTORY -> {
+                if (candidates.any { it.id == song.id }) candidates else listOf(song)
+            }
+            else -> VideoEpisodeSorter.buildSameDirectoryPlaylist(song, candidates)
+                .let { if (playbackContext.sortDescending) it.reversed() else it }
+        }
+    }
+
+    fun selectEpisode(next: MediaFileDto) {
+        val ctx = activeContext ?: VideoPlaybackContext.forMediaItem(next)
+        openVideo(
+            song = next,
+            candidates = activePlaylist,
+            playbackContext = ctx,
+            startFromBeginning = false
+        )
+    }
+
+    fun updateActiveSong(updated: MediaFileDto) {
+        if (activeSong?.id == updated.id) {
+            activeSong = updated
+        }
+    }
+
+    fun dismiss() {
+        activeSong = null
+        activeLocalPath = null
+        activePlaylist = emptyList()
+        activeContext = null
+        startFromBeginning = false
+    }
+
+    suspend fun hydrateActivePlaylistIfNeeded() {
+        val ctx = activeContext ?: return
+        val current = activeSong ?: return
+        if (!ctx.canFetchServerDirectoryPlaylist || tokenManager.token.isNullOrBlank()) return
+        try {
+            val items = videoViewModel.getOrFetchContextPlaylist(ctx)
+            if (activeContext == ctx && items.isNotEmpty()) {
+                activePlaylist = if (items.any { it.id == current.id }) {
+                    items
+                } else {
+                    listOf(current) + items
+                }
+            }
+        } catch (_: Throwable) {
+            // 离线或弱网时保留当前候选列表，不打断播放
+        }
+    }
+}
+
+/**
+ * 4) 曲库与收藏/历史/歌单子状态（手机与 TV 100% 共享）：
+ * 封装收藏真分页协调器、播放历史真分页协调器、歌单列表、曲库分页检索及 ViewModel 引用。
+ */
+@Stable
+class HostLibraryState(
+    val videoViewModel: VideoViewModel,
+    val musicDirectoryViewModel: MusicDirectoryViewModel,
+    val updateController: UpdateController,
+    private val tokenManager: TokenManager,
+    private val scope: CoroutineScope,
+    private val context: Context
+) {
+    var favoriteSongIds by mutableStateOf<Set<Int>>(emptySet())
+        private set
+
+    var favoritesState by mutableStateOf(PagedListState<FavoriteItem>())
+        private set
+
+    var historyState by mutableStateOf(PagedListState<HistoryItem>())
+        private set
+
+    val playlists = mutableStateListOf<PlaylistSummaryDto>()
+    var isPlaylistsLoading by mutableStateOf(false)
+        private set
+    var playlistsError by mutableStateOf<String?>(null)
+        private set
+
+    val mediaList = mutableStateListOf<MediaFileDto>()
+    var currentPage by mutableIntStateOf(1)
+        private set
+    var totalSongs by mutableIntStateOf(0)
+        private set
+    var hasLoadedAudioLibrary by mutableStateOf(false)
+        private set
+    var isLibraryLoading by mutableStateOf(false)
+        private set
+    var libraryError by mutableStateOf<String?>(null)
+        private set
+
+    var offlineSongs by mutableStateOf<List<DownloadedSong>>(emptyList())
+        private set
+
+    private var activeLibraryJob: Job? = null
+    private var libraryQueryVersion by mutableLongStateOf(0L)
+
+    val favoritesCoordinator = PagedCollectionCoordinator<FavoriteItem>(
+        scope = scope,
+        pageSize = 50,
+        keySelector = { it.mediaFileId },
+        errorPrefix = "加载收藏失败",
+        fetcher = { page, size ->
+            val api = WebMusicNetwork.createApi(tokenManager)
+            val res = api.getFavorites(page = page, pageSize = size)
+            PageFetchResult(total = res.total, page = res.page, items = res.items)
+        },
+        readState = { favoritesState },
+        writeState = { favoritesState = it }
+    )
+
+    val historyCoordinator = PagedCollectionCoordinator<HistoryItem>(
+        scope = scope,
+        pageSize = 50,
+        keySelector = { it.mediaFileId },
+        errorPrefix = "加载播放历史失败",
+        fetcher = { page, size ->
+            val api = WebMusicNetwork.createApi(tokenManager)
+            val res = api.getHistory(page = page, pageSize = size)
+            PageFetchResult(total = res.total, page = res.page, items = res.items)
+        },
+        readState = { historyState },
+        writeState = { historyState = it }
+    )
+
+    fun loadFavoriteIds() {
+        if (tokenManager.token.isNullOrBlank()) return
+        scope.launch {
+            try {
+                val api = WebMusicNetwork.createApi(tokenManager)
+                val ids = withContext(Dispatchers.IO) { api.getFavoriteIds() }
+                favoriteSongIds = ids.toSet()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun toggleFavorite(songId: Int) {
+        if (tokenManager.token.isNullOrBlank()) return
+        val wasFav = favoriteSongIds.contains(songId)
+        favoriteSongIds = if (wasFav) favoriteSongIds - songId else favoriteSongIds + songId
+        val removalSnapshot = if (wasFav) {
+            favoritesCoordinator.removeLocalReturningSnapshot { it.mediaFileId == songId }
+        } else null
+        scope.launch {
+            try {
+                val api = WebMusicNetwork.createApi(tokenManager)
+                withContext(Dispatchers.IO) { api.toggleFavorite(songId) }
+            } catch (e: Exception) {
+                favoriteSongIds = if (wasFav) favoriteSongIds + songId else favoriteSongIds - songId
+                removalSnapshot?.let { favoritesCoordinator.restoreRemoved(it) }
+                Toast.makeText(
+                    context,
+                    "收藏操作失败，已恢复原状态：${e.message ?: "网络异常"}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    fun loadFavoritesList(forceRefresh: Boolean = false) {
+        if (tokenManager.token.isNullOrBlank()) return
+        if (forceRefresh) favoritesCoordinator.refresh() else favoritesCoordinator.loadFirstPageIfNeeded()
+    }
+
+    fun loadMoreFavorites() {
+        if (tokenManager.token.isNullOrBlank()) return
+        favoritesCoordinator.loadNextPage()
+    }
+
+    fun loadHistoryList(forceRefresh: Boolean = false) {
+        if (tokenManager.token.isNullOrBlank()) return
+        if (forceRefresh) historyCoordinator.refresh() else historyCoordinator.loadFirstPageIfNeeded()
+    }
+
+    fun loadMoreHistory() {
+        if (tokenManager.token.isNullOrBlank()) return
+        historyCoordinator.loadNextPage()
+    }
+
+    fun loadPlaylists() {
+        if (tokenManager.token.isNullOrBlank()) return
+        scope.launch {
+            isPlaylistsLoading = true
+            playlistsError = null
+            try {
+                val api = WebMusicNetwork.createApi(tokenManager)
+                val res = withContext(Dispatchers.IO) { api.getPlaylists() }
+                playlists.clear()
+                playlists.addAll(res)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                playlistsError = "加载歌单失败：${e.message ?: "请检查网络连接"}"
+            } finally {
+                isPlaylistsLoading = false
+            }
+        }
+    }
+
+    fun queryAudioLibrary(
+        page: Int,
+        search: String? = null,
+        append: Boolean = false,
+        criteria: List<String>? = null
+    ) {
+        if (tokenManager.token.isNullOrBlank()) return
+        activeLibraryJob?.cancel()
+        val targetVersion = ++libraryQueryVersion
+        activeLibraryJob = scope.launch {
+            isLibraryLoading = true
+            libraryError = null
+            try {
+                val api = WebMusicNetwork.createApi(tokenManager)
+                val res = withContext(Dispatchers.IO) {
+                    api.getMediaFiles(
+                        page = page,
+                        pageSize = 40,
+                        search = search?.trim()?.ifEmpty { null },
+                        criteria = criteria
+                    )
+                }
+                if (isActive && targetVersion == libraryQueryVersion) {
+                    totalSongs = res.total
+                    hasLoadedAudioLibrary = true
+                    if (!append) mediaList.clear()
+                    mediaList.addAll(res.files)
+                    currentPage = page
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isActive && targetVersion == libraryQueryVersion) {
+                    libraryError = "加载曲库失败：${e.message ?: "请检查网络连接"}"
+                }
+            } finally {
+                if (isActive && targetVersion == libraryQueryVersion) {
+                    isLibraryLoading = false
+                }
+            }
+        }
+    }
+
+    fun refreshOfflineSongs() {
+        scope.launch {
+            offlineSongs = withContext(Dispatchers.IO) {
+                OfflineDownloadManager.getAllDownloaded(
+                    context,
+                    tokenManager.serverUrl,
+                    tokenManager.username
+                )
+            }
+        }
+    }
+
+    fun resolveRichSong(mediaItem: MediaItem?): MediaFileDto? {
+        if (mediaItem == null) return null
+        val songId = mediaItem.mediaId.toIntOrNull() ?: 0
+        val rich = if (songId != 0) {
+            mediaList.firstOrNull { it.id == songId }
+                ?: favoritesState.items.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
+                ?: historyState.items.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
+                ?: offlineSongs.firstOrNull { it.id == songId }?.toMediaFileDto()
+        } else null
+        return MediaFileDto(
+            id = songId,
+            filePath = rich?.filePath,
+            title = mediaItem.mediaMetadata.title?.toString() ?: rich?.title,
+            artist = mediaItem.mediaMetadata.artist?.toString() ?: rich?.artist,
+            album = mediaItem.mediaMetadata.albumTitle?.toString() ?: rich?.album,
+            genre = rich?.genre,
+            year = rich?.year,
+            duration = rich?.duration,
+            sizeBytes = rich?.sizeBytes,
+            fileHash = rich?.fileHash,
+            totalSeconds = rich?.totalSeconds,
+            mediaType = rich?.mediaType,
+            coverArt = mediaItem.mediaMetadata.artworkUri?.toString() ?: rich?.coverArt,
+            container = rich?.container,
+            audioCodec = rich?.audioCodec,
+            bitrateKbps = rich?.bitrateKbps,
+            sampleRateHz = rich?.sampleRateHz,
+            bitDepth = rich?.bitDepth,
+            channels = rich?.channels
+        )
+    }
+
+    suspend fun recordPlaybackHistory(mediaItem: MediaItem) {
+        if (tokenManager.token.isNullOrBlank()) return
+        val songId = mediaItem.mediaId.toIntOrNull() ?: return
+        if (songId <= 0) return
+        try {
+            val api = WebMusicNetwork.createApi(tokenManager)
+            val resp = withContext(Dispatchers.IO) { api.recordHistory(songId) }
+            if (resp.isSuccessful && historyState.hasLoadedOnce) {
+                val rich = resolveRichSong(mediaItem)
+                val entry = UserMediaItem(
+                    id = songId,
+                    scanSourceId = rich?.scanSourceId,
+                    parentPath = rich?.parentPath,
+                    title = rich?.title,
+                    artist = rich?.artist,
+                    album = rich?.album,
+                    genre = rich?.genre,
+                    duration = rich?.duration,
+                    totalSeconds = rich?.totalSeconds,
+                    filePath = rich?.filePath,
+                    coverArt = rich?.coverArt,
+                    mediaType = rich?.mediaType ?: "audio",
+                    sizeBytes = rich?.sizeBytes,
+                    container = rich?.container,
+                    audioCodec = rich?.audioCodec,
+                    bitrateKbps = rich?.bitrateKbps,
+                    sampleRateHz = rich?.sampleRateHz,
+                    bitDepth = rich?.bitDepth,
+                    channels = rich?.channels
+                )
+                historyCoordinator.moveOrInsertAtTop(
+                    HistoryItem(
+                        mediaFileId = songId,
+                        playedAt = System.currentTimeMillis().toString(),
+                        mediaFile = entry
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun resetOnSessionCleared() {
+        activeLibraryJob?.cancel()
+        activeLibraryJob = null
+        libraryQueryVersion++
+        mediaList.clear()
+        currentPage = 1
+        totalSongs = 0
+        hasLoadedAudioLibrary = false
+        isLibraryLoading = false
+        libraryError = null
+        favoriteSongIds = emptySet()
+        favoritesCoordinator.reset()
+        historyCoordinator.reset()
+        playlists.clear()
+        playlistsError = null
+        videoViewModel.onSessionCleared()
+        musicDirectoryViewModel.onSessionCleared()
+    }
+}
+
+/**
+ * 宿主共享状态聚合根（按 认证 / 音频播放 / 视频会话 / 曲库 四大子状态拆分，避免巨型 God State）。
+ * 手机端 :app 与电视端 :tv 通过覆写 BaseWebMusicHostActivity.RenderHostContent(host) 消费同一业务底座。
+ */
+@Stable
+class WebMusicHostState(
+    val auth: HostAuthState,
+    val audio: HostAudioPlaybackState,
+    val video: HostVideoSessionState,
+    val library: HostLibraryState,
+    val onSelectFolderToImport: ((Uri) -> Unit) -> Unit,
+    val onSelectFilesToImport: ((List<Uri>) -> Unit) -> Unit
+)
+
+@Composable
+fun rememberWebMusicHostState(
+    tokenManager: TokenManager,
+    videoViewModel: VideoViewModel,
+    musicDirectoryViewModel: MusicDirectoryViewModel,
+    updateController: UpdateController,
+    audioPlayback: HostAudioPlaybackState,
+    oidcCallbackStateProvider: () -> OidcCallbackUiState,
+    onOidcCallbackReset: () -> Unit,
+    onSelectFolderToImport: ((Uri) -> Unit) -> Unit,
+    onSelectFilesToImport: ((List<Uri>) -> Unit) -> Unit,
+    enableSharedEffects: Boolean
+): WebMusicHostState {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val host = remember(tokenManager, videoViewModel, musicDirectoryViewModel, updateController, audioPlayback) {
+        val library = HostLibraryState(
+            videoViewModel = videoViewModel,
+            musicDirectoryViewModel = musicDirectoryViewModel,
+            updateController = updateController,
+            tokenManager = tokenManager,
+            scope = scope,
+            context = context
+        )
+        val video = HostVideoSessionState(
+            context = context,
+            tokenManager = tokenManager,
+            videoViewModel = videoViewModel
+        )
+        val auth = HostAuthState(
+            tokenManager = tokenManager,
+            oidcCallbackStateProvider = oidcCallbackStateProvider,
+            onOidcCallbackReset = onOidcCallbackReset,
+            scope = scope,
+            context = context,
+            onSessionInvalidated = {
+                audioPlayback.onClearSession()
+                video.dismiss()
+                library.resetOnSessionCleared()
+            },
+            onSessionEstablished = {
+                audioPlayback.onClearSession()
+                library.resetOnSessionCleared()
+                library.loadFavoriteIds()
+                library.refreshOfflineSongs()
+                videoViewModel.bind(tokenManager, isVideoTabActive = true)
+                musicDirectoryViewModel.bind(tokenManager, directoryTabActive = false)
+            }
+        )
+        WebMusicHostState(
+            auth = auth,
+            audio = audioPlayback,
+            video = video,
+            library = library,
+            onSelectFolderToImport = onSelectFolderToImport,
+            onSelectFilesToImport = onSelectFilesToImport
+        )
+    }
+
+    if (enableSharedEffects) {
+        // 全局 401 失效拦截
+        LaunchedEffect(host) {
+            SessionAuthEvents.unauthorizedEvents.collect {
+                host.auth.handleUnauthorized()
+            }
+        }
+        // 启动自动续活滑动过期会话
+        LaunchedEffect(host) {
+            host.auth.refreshSessionOnStart()
+        }
+        // 会话或服务器变化时按需绑定 ViewModel 与基础收藏 ID
+        LaunchedEffect(host.auth.sessionRevision, host.auth.isAuthenticated, host.auth.activeServerUrl) {
+            host.library.videoViewModel.bind(
+                host.auth.tokenManager,
+                isVideoTabActive = host.auth.isAuthenticated
+            )
+            host.library.musicDirectoryViewModel.bind(
+                host.auth.tokenManager,
+                directoryTabActive = false
+            )
+            if (host.auth.isAuthenticated) {
+                host.library.loadFavoriteIds()
+                host.library.refreshOfflineSongs()
+            }
+        }
+        // 视频会话活跃时异步补齐完整目录有序选集
+        LaunchedEffect(
+            host.video.activeContext,
+            host.video.activeSong?.id,
+            host.auth.isAuthenticated,
+            host.auth.activeServerUrl
+        ) {
+            host.video.hydrateActivePlaylistIfNeeded()
+        }
+        // 音频播放满 3 秒自动写入最近播放历史
+        val activeAudioItem = host.audio.currentMediaItem
+        val isAudioPlaying = host.audio.isPlaying
+        LaunchedEffect(activeAudioItem?.mediaId, isAudioPlaying, host.auth.isAuthenticated) {
+            if (isAudioPlaying && activeAudioItem != null && host.auth.isAuthenticated) {
+                val songId = activeAudioItem.mediaId.toIntOrNull()
+                if (songId != null && songId > 0) {
+                    delay(3000)
+                    if (isActive && host.audio.isPlaying &&
+                        host.audio.currentMediaItem?.mediaId?.toIntOrNull() == songId
+                    ) {
+                        host.library.recordPlaybackHistory(activeAudioItem)
+                    }
+                }
+            }
+        }
+    }
+
+    return host
+}

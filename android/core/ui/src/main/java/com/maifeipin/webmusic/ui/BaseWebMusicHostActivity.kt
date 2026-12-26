@@ -118,6 +118,9 @@ import com.maifeipin.webmusic.ui.components.PlaylistDetailView
 import com.maifeipin.webmusic.ui.components.SongDownloadAction
 import com.maifeipin.webmusic.ui.components.VideoPlayerDialog
 import java.util.concurrent.CancellationException
+import com.maifeipin.webmusic.ui.host.HostAudioPlaybackState
+import com.maifeipin.webmusic.ui.host.WebMusicHostState
+import com.maifeipin.webmusic.ui.host.rememberWebMusicHostState
 import com.maifeipin.webmusic.ui.theme.DarkBackground
 import com.maifeipin.webmusic.ui.theme.DarkSurface
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
@@ -187,7 +190,57 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
 
     protected open val supportsOidcAppLinks: Boolean = false
 
+    /**
+     * 是否启用 [WebMusicHostState] 托管的统一会话与播放副作用（如 401 监听、启动续活、视频完整选集拉取）。
+     * - TV 等新独立宿主覆写为 `true`，直接复用全部共享业务逻辑；
+     * - 默认手机过渡页暂保持 `false`，避免与存量 [MainAppScreen] 内置副作用重复挂载（阶段 3.1D 收敛）。
+     */
+    protected open val enableSharedHostEffects: Boolean = false
+
     protected open fun configureHostWindow() {}
+
+    /**
+     * 宿主视觉层入口：手机端默认渲染 [WebMusicTheme] + [MainAppScreen]；
+     * TV 宿主在 `TvMainActivity` 中覆写本方法渲染独立的 `TvTheme` + `TvAppRoot`。
+     */
+    @Composable
+    protected open fun RenderHostContent(host: WebMusicHostState) {
+        WebMusicTheme {
+            MainAppScreen(
+                tokenManager = host.auth.tokenManager,
+                videoViewModel = host.library.videoViewModel,
+                musicDirectoryViewModel = host.library.musicDirectoryViewModel,
+                updateController = host.library.updateController,
+                oidcCallbackState = host.auth.oidcCallbackState,
+                onOidcCallbackReset = host.auth.onOidcCallbackReset,
+                isPlaying = host.audio.isPlaying,
+                currentMediaItem = host.audio.currentMediaItem,
+                progressState = host.audio.progressState,
+                durationMsState = host.audio.durationMsState,
+                currentPosMsState = host.audio.currentPosMsState,
+                seekEnabledState = host.audio.seekEnabledState,
+                playbackMode = host.audio.playbackMode,
+                lyrics = host.audio.lyrics,
+                queueItems = host.audio.queueItems,
+                onPlayPauseClick = host.audio.onPlayPauseClick,
+                onPreviousClick = host.audio.onPreviousClick,
+                onNextClick = host.audio.onNextClick,
+                onSeekTo = host.audio.onSeekTo,
+                onToggleMode = host.audio.onToggleMode,
+                onPlayQueueIndex = host.audio.onPlayQueueIndex,
+                onRemoveQueueIndex = host.audio.onRemoveQueueIndex,
+                onClearSession = host.audio.onClearSession,
+                onPlaySongFromList = host.audio.onPlaySongFromList,
+                onPlayDirectoryQueue = host.audio.onPlayDirectoryQueue,
+                onPlayFavoritesQueue = host.audio.onPlayFavoritesQueue,
+                onPlayHistoryQueue = host.audio.onPlayHistoryQueue,
+                onPlayNextSong = host.audio.onPlayNextSong,
+                onLyricsUpdated = host.audio.onLyricsUpdated,
+                onSelectFolderToImport = host.onSelectFolderToImport,
+                onSelectFilesToImport = host.onSelectFilesToImport
+            )
+        }
+    }
 
 
     private lateinit var tokenManager: TokenManager
@@ -263,23 +316,17 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
         initMediaController()
 
         setContent {
-            WebMusicTheme {
-                MainAppScreen(
-                    tokenManager = tokenManager,
-                    videoViewModel = videoViewModel,
-                    musicDirectoryViewModel = musicDirectoryViewModel,
-                    updateController = updateController,
-                    oidcCallbackState = oidcAuthViewModel.uiState.value,
-                    onOidcCallbackReset = { oidcAuthViewModel.resetState() },
-                    isPlaying = isPlayingState.value,
-                    currentMediaItem = currentMediaItemState.value,
+            val audioPlayback = remember {
+                HostAudioPlaybackState(
+                    isPlayingState = isPlayingState,
+                    currentMediaItemState = currentMediaItemState,
                     progressState = progressState,
                     durationMsState = durationMsState,
                     currentPosMsState = currentPositionMsState,
                     seekEnabledState = seekEnabledState,
-                    playbackMode = playbackModeState.value,
-                    lyrics = lyricsState.value,
-                    queueItems = queueItemsState.value,
+                    playbackModeState = playbackModeState,
+                    lyricsState = lyricsState,
+                    queueItemsState = queueItemsState,
                     onPlayPauseClick = { togglePlayPause() },
                     onPreviousClick = { mediaController?.seekToPreviousMediaItem() },
                     onNextClick = { mediaController?.seekToNextMediaItem() },
@@ -345,7 +392,6 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                         playNextInQueue(song)
                     },
                     onLyricsUpdated = { mediaId, content ->
-                        // 歌词在管理面板里被改写后：立刻刷新当前播放器展示，并同步离线库副本
                         if (currentMediaItemState.value?.mediaId?.toIntOrNull() == mediaId) {
                             lyricsState.value = LyricsParser.parse(content)
                         }
@@ -359,17 +405,29 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                                 )
                             }
                         }
-                    },
-                    onSelectFolderToImport = { callback ->
-                        onTreeUriSelected = callback
-                        openDocumentTreeLauncher.launch(null)
-                    },
-                    onSelectFilesToImport = { callback ->
-                        onMultipleDocumentsSelected = callback
-                        openMultipleDocumentsLauncher.launch(arrayOf("audio/*", "video/*", "*/*"))
                     }
                 )
             }
+
+            val host = rememberWebMusicHostState(
+                tokenManager = tokenManager,
+                videoViewModel = videoViewModel,
+                musicDirectoryViewModel = musicDirectoryViewModel,
+                updateController = updateController,
+                audioPlayback = audioPlayback,
+                oidcCallbackStateProvider = { oidcAuthViewModel.uiState.value },
+                onOidcCallbackReset = { oidcAuthViewModel.resetState() },
+                onSelectFolderToImport = { callback ->
+                    onTreeUriSelected = callback
+                    openDocumentTreeLauncher.launch(null)
+                },
+                onSelectFilesToImport = { callback ->
+                    onMultipleDocumentsSelected = callback
+                    openMultipleDocumentsLauncher.launch(arrayOf("audio/*", "video/*", "*/*"))
+                },
+                enableSharedEffects = enableSharedHostEffects
+            )
+            RenderHostContent(host = host)
         }
 
         startProgressTracker()
