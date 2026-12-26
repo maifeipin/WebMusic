@@ -53,6 +53,36 @@ data class AndroidOidcExchangeResponse(
     val expiresAtEpochSec: Long? = null
 )
 
+data class DeviceAuthStartRequest(
+    val deviceName: String
+)
+
+data class DeviceAuthStartResponse(
+    val deviceCode: String,
+    val userCode: String,
+    val verificationUrl: String,
+    val verificationUrlComplete: String,
+    val expiresInSeconds: Int = 300,
+    val intervalSeconds: Int = 3,
+    val expiresAtEpochSec: Long? = null
+)
+
+data class DeviceAuthPollRequest(
+    val deviceCode: String
+)
+
+data class DeviceAuthPollResponse(
+    val status: String,
+    val token: String? = null,
+    val username: String? = null,
+    val role: String? = null,
+    val expiresAt: String? = null,
+    val expiresAtEpochSec: Long? = null,
+    val remainingSeconds: Int = 0,
+    val intervalSeconds: Int = 3,
+    val message: String? = null
+)
+
 data class StreamTicketResponse(
     val ticket: String,
     val expiresAt: String? = null,
@@ -368,6 +398,12 @@ interface WebMusicApi {
 
     @POST("api/auth/oidc/android/exchange")
     suspend fun exchangeAndroidOidc(@Body req: AndroidOidcExchangeRequest): AndroidOidcExchangeResponse
+
+    @POST("api/auth/device/start")
+    suspend fun startDeviceAuth(@Body req: DeviceAuthStartRequest): DeviceAuthStartResponse
+
+    @POST("api/auth/device/poll")
+    suspend fun pollDeviceAuth(@Body req: DeviceAuthPollRequest): DeviceAuthPollResponse
 
     @POST("api/auth/logout")
     suspend fun logout(): retrofit2.Response<Unit>

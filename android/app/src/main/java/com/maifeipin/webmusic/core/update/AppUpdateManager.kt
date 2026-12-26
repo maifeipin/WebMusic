@@ -72,15 +72,24 @@ object AppUpdateManager {
     private val gson = Gson()
 
     /**
-     * 更新通道与安装包一一对应（含 Lite / Full 变体隔离）：
-     * - fullRelease -> "release"（沿用存量正式渠道，零中断兼容）
-     * - liteRelease -> "release-lite"（独立精简渠道，绝不自动升级回 Full）
-     * - fullDebug   -> "debug"
-     * - liteDebug   -> "debug-lite"
+     * 更新通道与安装包一一对应（Mobile / TV × Full / Lite 8 渠道严格隔离）：
+     * - mobileFullRelease -> "release"（沿用存量正式渠道，零中断兼容）
+     * - mobileLiteRelease -> "release-lite"（手机精简渠道，绝不自动升级回 Full）
+     * - mobileFullDebug   -> "debug"
+     * - mobileLiteDebug   -> "debug-lite"
+     * - tvFullRelease     -> "release-tv"（独立 TV 正式版）
+     * - tvLiteRelease     -> "release-tv-lite"（独立 TV 精简版）
+     * - tvFullDebug       -> "debug-tv"
+     * - tvLiteDebug       -> "debug-tv-lite"
      */
-    fun resolveUpdateChannel(isDebug: Boolean, playerFlavor: String): String {
+    fun resolveUpdateChannel(
+        isDebug: Boolean,
+        playerFlavor: String,
+        isTv: Boolean = false
+    ): String {
         val base = if (isDebug) "debug" else "release"
-        return if (playerFlavor.equals("lite", ignoreCase = true)) "$base-lite" else base
+        val withDevice = if (isTv) "$base-tv" else base
+        return if (playerFlavor.equals("lite", ignoreCase = true)) "$withDevice-lite" else withDevice
     }
 
     fun resolveCloudFeedUrl(targetChannel: String): String? = when (targetChannel) {
@@ -88,14 +97,24 @@ object AppUpdateManager {
         "debug-lite" -> "https://github.com/maifeipin/WebMusic/releases/download/android-debug-lite-latest/update.json"
         "release" -> "https://github.com/maifeipin/WebMusic/releases/download/android-release-latest/update.json"
         "release-lite" -> "https://github.com/maifeipin/WebMusic/releases/download/android-release-lite-latest/update.json"
+        "debug-tv" -> "https://github.com/maifeipin/WebMusic/releases/download/android-debug-tv-latest/update.json"
+        "debug-tv-lite" -> "https://github.com/maifeipin/WebMusic/releases/download/android-debug-tv-lite-latest/update.json"
+        "release-tv" -> "https://github.com/maifeipin/WebMusic/releases/download/android-release-tv-latest/update.json"
+        "release-tv-lite" -> "https://github.com/maifeipin/WebMusic/releases/download/android-release-tv-lite-latest/update.json"
         else -> null
     }
 
+    val isTvFlavor: Boolean
+        get() = BuildConfig.IS_TV
+
     val channel: String
-        get() = resolveUpdateChannel(BuildConfig.DEBUG, BuildConfig.PLAYER_FLAVOR)
+        get() = resolveUpdateChannel(BuildConfig.DEBUG, BuildConfig.PLAYER_FLAVOR, BuildConfig.IS_TV)
 
     val flavorLabel: String
-        get() = if (BuildConfig.PLAYER_FLAVOR.equals("lite", ignoreCase = true)) "Lite" else "Full"
+        get() {
+            val engine = if (BuildConfig.PLAYER_FLAVOR.equals("lite", ignoreCase = true)) "Lite" else "Full"
+            return if (BuildConfig.IS_TV) "TV · $engine" else engine
+        }
 
     val currentVersionCode: Int
         get() = BuildConfig.VERSION_CODE

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Dark TV Banner background -->
+    <path
+        android:fillColor="#0E1412"
+        android:pathData="M0,0h320v180h-320z" />
+    <!-- Subtle emerald glow bar -->
+    <path
+        android:fillColor="#1DB954"
+        android:fillAlpha="0.18"
+        android:pathData="M0,152h320v28h-320z" />
+    <path
+        android:fillColor="#1DB954"
+        android:pathData="M0,174h320v6h-320z" />
+    <!-- Emerald circular emblem -->
+    <path
+        android:fillColor="#1DB954"
+        android:pathData="M160,44a42,42 0 1,0 0,84a42,42 0 1,0 0,-84z" />
+    <!-- Minimal music note icon inside emblem -->
+    <path
+        android:fillColor="#0B0F0D"
+        android:pathData="M156,64v32.5c-2.1,-1.1 -4.6,-1.6 -7.2,-1.2c-5.2,0.8 -8.8,5.1 -8.1,9.7c0.7,4.6 5.4,7.8 10.6,7c4.8,-0.7 8.2,-4.5 8.2,-8.8V74h16v17.5c-2.1,-1.1 -4.6,-1.6 -7.2,-1.2c-5.2,0.8 -8.8,5.1 -8.1,9.7c0.7,4.6 5.4,7.8 10.6,7c4.8,-0.7 8.2,-4.5 8.2,-8.8V64h-23z" />
+</vector>

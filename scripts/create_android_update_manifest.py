@@ -1,24 +1,45 @@
 #!/usr/bin/env python3
-"""Create a complete-APK update feed from the cloud build's exact bytes (Full & Lite channels)."""
+"""Create a complete-APK update feed from the cloud build's exact bytes (Mobile & TV, Full & Lite channels)."""
 import argparse
 import hashlib
 import json
 import shutil
 from pathlib import Path
 
-VALID_CHANNELS = ('debug', 'release', 'debug-lite', 'release-lite')
+VALID_CHANNELS = (
+    'debug',
+    'release',
+    'debug-lite',
+    'release-lite',
+    'debug-tv',
+    'release-tv',
+    'debug-tv-lite',
+    'release-tv-lite',
+)
 
 
 def build_channel_metadata(channel: str, code: int, repo: str) -> dict:
     if channel not in VALID_CHANNELS:
         raise ValueError(f'Unsupported channel: {channel}')
     is_release = channel.startswith('release')
+    is_tv = '-tv' in channel
     is_lite = channel.endswith('-lite')
-    package_name = 'com.maifeipin.webmusic' if is_release else 'com.maifeipin.webmusic.debug'
+
+    base_pkg = 'com.maifeipin.webmusic.tv' if is_tv else 'com.maifeipin.webmusic'
+    package_name = base_pkg if is_release else f'{base_pkg}.debug'
     apk_name = f'webmusic-{channel}-{code}.apk'
     tag = f'android-{channel}-{code}'
     feed_tag = f'android-{channel}-latest'
-    if is_release and is_lite:
+
+    if is_tv and is_release and is_lite:
+        changelog = 'WebMusic TV Lite 精简正式版（扫码登录 + 纯 Media3 硬解与 FFmpeg 音频扩展）。'
+    elif is_tv and is_release:
+        changelog = 'WebMusic TV 完整正式版（扫码登录 + 双内核兼容）。'
+    elif is_tv and is_lite:
+        changelog = 'WebMusic TV Lite 调试版 APK 更新。'
+    elif is_tv:
+        changelog = 'WebMusic TV 完整调试版 APK 更新。'
+    elif is_release and is_lite:
         changelog = 'Lite 精简正式版 APK 更新（纯 Media3 + FFmpeg 音频扩展，体积更小）；安装前保存播放队列与进度。'
     elif is_release:
         changelog = '完整正式版 APK 更新；安装前保存播放队列与进度。'
@@ -26,6 +47,7 @@ def build_channel_metadata(channel: str, code: int, repo: str) -> dict:
         changelog = 'Lite 精简调试版 APK 更新；安装前保存播放队列与进度。'
     else:
         changelog = '完整 APK 更新；安装前保存播放队列与进度。'
+
     return {
         'channel': channel,
         'package_name': package_name,

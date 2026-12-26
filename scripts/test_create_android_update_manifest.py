@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Lite & Full channel isolation in create_android_update_manifest.py."""
+"""Unit tests for Mobile & TV (Full & Lite) 8-channel isolation in create_android_update_manifest.py."""
 import hashlib
 import json
 import sys
@@ -12,12 +12,16 @@ from create_android_update_manifest import create_manifest
 
 
 class TestCreateAndroidUpdateManifest(unittest.TestCase):
-    def test_all_four_channels_have_exact_package_tag_and_url(self):
+    def test_all_eight_channels_have_exact_package_tag_and_url(self):
         cases = [
             ('release', 'com.maifeipin.webmusic', 'webmusic-release-100080.apk', 'android-release-100080'),
             ('release-lite', 'com.maifeipin.webmusic', 'webmusic-release-lite-100080.apk', 'android-release-lite-100080'),
             ('debug', 'com.maifeipin.webmusic.debug', 'webmusic-debug-100080.apk', 'android-debug-100080'),
             ('debug-lite', 'com.maifeipin.webmusic.debug', 'webmusic-debug-lite-100080.apk', 'android-debug-lite-100080'),
+            ('release-tv', 'com.maifeipin.webmusic.tv', 'webmusic-release-tv-100080.apk', 'android-release-tv-100080'),
+            ('release-tv-lite', 'com.maifeipin.webmusic.tv', 'webmusic-release-tv-lite-100080.apk', 'android-release-tv-lite-100080'),
+            ('debug-tv', 'com.maifeipin.webmusic.tv.debug', 'webmusic-debug-tv-100080.apk', 'android-debug-tv-100080'),
+            ('debug-tv-lite', 'com.maifeipin.webmusic.tv.debug', 'webmusic-debug-tv-lite-100080.apk', 'android-debug-tv-lite-100080'),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -46,7 +50,8 @@ class TestCreateAndroidUpdateManifest(unittest.TestCase):
                 self.assertEqual(manifest['sha256'], expected_sha)
                 self.assertEqual(
                     manifest['downloadUrl'],
-                    f'https://github.com/maifeipin/WebMusic/releases/download/{expected_tag}/{expected_name}',
+                    f'https://github.com/{repo_name}/releases/download/{expected_tag}/{expected_name}'
+                    if (repo_name := 'maifeipin/WebMusic') else '',
                 )
 
 

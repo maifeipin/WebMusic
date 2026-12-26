@@ -87,6 +87,8 @@ import com.maifeipin.webmusic.ui.navigation.MainBottomNavBar
 import com.maifeipin.webmusic.ui.navigation.MainNavStateStore
 import com.maifeipin.webmusic.ui.navigation.MineSubTab
 import com.maifeipin.webmusic.ui.navigation.MusicSubTab
+import com.maifeipin.webmusic.ui.auth.TvQrLoginSection
+import com.maifeipin.webmusic.ui.auth.isTelevisionEnvironment
 import com.maifeipin.webmusic.ui.navigation.RootTab
 import com.maifeipin.webmusic.ui.navigation.SubTabPill
 import com.maifeipin.webmusic.ui.components.AudioRowTrailingActions
@@ -2845,6 +2847,9 @@ fun LoginSettingDialog(
     var isClearingCache by remember { mutableStateOf(false) }
 
     var isLoggedIn by remember { mutableStateOf(tokenManager.token != null) }
+    val defaultQrMode = remember(context) { isTelevisionEnvironment(context) }
+    var showQrLogin by remember { mutableStateOf(defaultQrMode) }
+    var showServerAdvanced by remember { mutableStateOf(!defaultQrMode) }
 
     LaunchedEffect(externalError) {
         if (!externalError.isNullOrBlank()) {
@@ -2904,7 +2909,12 @@ fun LoginSettingDialog(
                         statusText = "请在浏览器中完成 Passkey 验证，完成后将自动返回应用"
                     },
                     onFailure = { e ->
-                        statusText = "拉起 Pocket ID 失败: ${e.message ?: "请检查网络或服务器地址"}"
+                        if (e is android.content.ActivityNotFoundException) {
+                            showQrLogin = true
+                            statusText = "当前设备无浏览器，已自动切换为扫码登录"
+                        } else {
+                            statusText = "拉起 Pocket ID 失败: ${e.message ?: "请检查网络或服务器地址"}"
+                        }
                     }
                 )
             }
@@ -2992,6 +3002,7 @@ fun LoginSettingDialog(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = if (!isLoggedIn && showQrLogin) 760.dp else 540.dp)
                 .padding(horizontal = 20.dp, vertical = 24.dp)
                 .wrapContentHeight(),
             shape = RoundedCornerShape(22.dp),
@@ -3515,7 +3526,7 @@ fun LoginSettingDialog(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column {
                                     Text(
-                                        text = "WebMusic for Android",
+                                        text = if (AppUpdateManager.isTvFlavor) "WebMusic TV" else "WebMusic for Android",
                                         color = Color.White,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Medium
@@ -3611,7 +3622,7 @@ fun LoginSettingDialog(
                             }
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                text = "WebMusic",
+                                text = if (AppUpdateManager.isTvFlavor) "WebMusic TV" else "WebMusic",
                                 color = Color.White,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 20.sp,
@@ -3619,55 +3630,125 @@ fun LoginSettingDialog(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "连接私有流媒体服务，同步歌单与喜好",
+                                text = if (showQrLogin) "手机扫码复核 Pocket ID (Passkey)，安全快速登录电视" else "连接私有流媒体服务，同步歌单与喜好",
                                 color = Color(0xFF9E9E9E),
                                 fontSize = 12.sp
                             )
                         }
                     }
 
-                    // Pocket ID (Passkey) 主登录按钮 + 服务器/内网配置
+                    // TV 扫码 / 登录码快捷登录 或 Pocket ID (Passkey) 浏览器登录
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Button(
-                            onClick = { doPocketIdLogin() },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = GreenPrimary,
-                                contentColor = Color.Black
-                            ),
-                            enabled = !isLoggingIn && !isCompletingOidcLogin
-                        ) {
-                            if (isLoggingIn || isCompletingOidcLogin) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = Color.Black,
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    if (isCompletingOidcLogin) "正在完成登录..." else "正在连接 Pocket ID...",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp
-                                )
-                            } else {
+                        if (showQrLogin) {
+                            TvQrLoginSection(
+                                serverUrl = serverUrl,
+                                onApproved = { token, approvedUsername, expiresAtEpochSec ->
+                                    val normalizedServer = TokenManager.normalizePublicUrl(serverUrl)
+                                    val normalizedIntranet = TokenManager.normalizeIntranetUrl(intranetUrl)
+                                    tokenManager.serverUrl = normalizedServer
+                                    if (PkceHelper.isTrustedIntranetUrl(normalizedIntranet)) {
+                                        tokenManager.intranetUrl = normalizedIntranet
+                                    }
+                                    tokenManager.useIntranet = useIntranet
+                                    tokenManager.token = token
+                                    tokenManager.username = approvedUsername
+                                    tokenManager.tokenExpiresAtEpochSec = expiresAtEpochSec
+                                    isLoggedIn = true
+                                    statusText = "扫码授权成功！"
+                                    onLoginSuccess()
+                                },
+                                onStatusMessage = { msg -> statusText = msg }
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    onClick = { showServerAdvanced = !showServerAdvanced },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = if (showServerAdvanced) "收起服务器与内网配置" else "服务器与内网配置",
+                                        color = Color(0xFF9E9E9E),
+                                        fontSize = 12.sp
+                                    )
+                                }
+                                if (!defaultQrMode) {
+                                    TextButton(
+                                        onClick = { showQrLogin = false },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = "切换为本机 Pocket ID 登录",
+                                            color = GreenPrimary,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Button(
+                                onClick = { doPocketIdLogin() },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = GreenPrimary,
+                                    contentColor = Color.Black
+                                ),
+                                enabled = !isLoggingIn && !isCompletingOidcLogin
+                            ) {
+                                if (isLoggingIn || isCompletingOidcLogin) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        color = Color.Black,
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        if (isCompletingOidcLogin) "正在完成登录..." else "正在连接 Pocket ID...",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Key,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("使用 Pocket ID (Passkey) 登录", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = { showQrLogin = true },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(42.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                                border = BorderStroke(1.dp, Color(0xFF333333))
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Default.Key,
+                                    imageVector = Icons.Default.QrCode2,
                                     contentDescription = null,
+                                    tint = GreenPrimary,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("使用 Pocket ID (Passkey) 登录", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                Text("手机扫码 / 登录码登录（TV 或无浏览器设备）", fontSize = 13.sp)
                             }
                         }
 
                         // 仅当服务端显式开启旧版密码登录（开发调试模式）时展示账号密码表单
-                        if (legacyPasswordAllowed) {
+                        if (!showQrLogin && legacyPasswordAllowed) {
                             OutlinedTextField(
                                 value = username,
                                 onValueChange = {
@@ -3780,7 +3861,8 @@ fun LoginSettingDialog(
                             }
                         }
 
-                        // 3. 服务器地址（Pocket ID 登录固定走此公网 HTTPS 地址）
+                        // 3. 服务器地址（Pocket ID 登录与扫码授权均走此公网 HTTPS 地址）
+                        if (showServerAdvanced) {
                         OutlinedTextField(
                             value = serverUrl,
                             onValueChange = {
@@ -3916,6 +3998,7 @@ fun LoginSettingDialog(
                                 ),
                                 modifier = Modifier.fillMaxWidth()
                             )
+                        }
                         }
                     }
 

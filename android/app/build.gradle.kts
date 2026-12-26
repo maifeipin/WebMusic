@@ -24,8 +24,17 @@ android {
         }
     }
 
-    flavorDimensions += "engine"
+    flavorDimensions += listOf("device", "engine")
     productFlavors {
+        create("mobile") {
+            dimension = "device"
+            buildConfigField("boolean", "IS_TV", "false")
+        }
+        create("tv") {
+            dimension = "device"
+            applicationIdSuffix = ".tv"
+            buildConfigField("boolean", "IS_TV", "true")
+        }
         create("lite") {
             dimension = "engine"
             buildConfigField("String", "PLAYER_FLAVOR", "\"lite\"")
@@ -148,6 +157,7 @@ dependencies {
     implementation(libs.retrofit.converter.gson)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
+    implementation(libs.zxing.core)
 
     debugImplementation(libs.androidx.ui.tooling)
 }
