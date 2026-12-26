@@ -619,7 +619,31 @@ public class ScannerService
         var existing = await _context.StorageEndpoints
             .FirstOrDefaultAsync(e => e.LegacyScanSourceId == source.Id);
 
-        if (existing != null) return existing;
+        if (existing != null)
+        {
+            if (string.IsNullOrWhiteSpace(existing.ShareName) || string.IsNullOrWhiteSpace(existing.Host))
+            {
+                var (repairedHost, repairedShare, repairedBase) = ParseStorageLocation(source.Path, source.StorageCredential?.Host);
+                var changed = false;
+                if (string.IsNullOrWhiteSpace(existing.Host) && !string.IsNullOrWhiteSpace(repairedHost))
+                {
+                    existing.Host = repairedHost;
+                    changed = true;
+                }
+                if (string.IsNullOrWhiteSpace(existing.ShareName) && !string.IsNullOrWhiteSpace(repairedShare))
+                {
+                    existing.ShareName = repairedShare;
+                    existing.BasePath = repairedBase;
+                    changed = true;
+                }
+                if (changed)
+                {
+                    existing.UpdatedAt = DateTime.UtcNow;
+                    await _context.SaveChangesAsync();
+                }
+            }
+            return existing;
+        }
 
         var now = DateTime.UtcNow;
         var (host, share, basePath) = ParseStorageLocation(source.Path, source.StorageCredential?.Host);
@@ -744,7 +768,7 @@ public class ScannerService
         return WhitespaceRegex.Replace(normalized, " ");
     }
 
-    private static (string Host, string ShareName, string BasePath) ParseStorageLocation(string sourcePath, string? credentialHost)
+    internal static (string Host, string ShareName, string BasePath) ParseStorageLocation(string sourcePath, string? credentialHost)
     {
         if (string.IsNullOrWhiteSpace(sourcePath))
             return (credentialHost ?? string.Empty, string.Empty, string.Empty);
@@ -760,7 +784,12 @@ public class ScannerService
             return (host, share, basePath);
         }
 
-        return (credentialHost ?? string.Empty, string.Empty, cleaned);
+        // Relative SMB source path (e.g. "PT", "PT/pter", "DataSync/media"):
+        // first segment is the SMB ShareName, remaining segments form BasePath.
+        var relParts = cleaned.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var relShare = relParts.Length > 0 ? relParts[0] : string.Empty;
+        var relBase = relParts.Length > 1 ? string.Join('/', relParts.Skip(1)) : string.Empty;
+        return (credentialHost ?? string.Empty, relShare, relBase);
     }
 
     private static string? ComputeRelativePath(string filePath, string sourcePath)

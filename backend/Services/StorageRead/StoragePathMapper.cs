@@ -114,6 +114,29 @@ public static class StoragePathMapper
     /// Resolves host, share, baseDir and share-relative path for either a StorageEndpoint-backed
     /// record or a legacy ScanSource record.
     /// </summary>
+    /// <summary>
+    /// Extracts the effective share name for a StorageEndpoint. When legacy scanner runs left
+    /// ShareName empty for non-"smb://" relative paths (e.g. BasePath="PT" or "demo_music/mp3"),
+    /// safely derive the leading segment as ShareName while still enforcing exact host/share match.
+    /// </summary>
+    private static string ResolveEndpointShareName(StorageEndpoint endpoint)
+    {
+        var explicitShare = NormalizeShare(endpoint.ShareName);
+        if (!string.IsNullOrEmpty(explicitShare))
+        {
+            return explicitShare;
+        }
+
+        var normBase = NormalizeRelativePath(endpoint.BasePath);
+        if (string.IsNullOrEmpty(normBase))
+        {
+            return string.Empty;
+        }
+
+        var slashIdx = normBase.IndexOf('/');
+        return NormalizeShare(slashIdx >= 0 ? normBase[..slashIdx] : normBase);
+    }
+
     public static bool TryResolveTargetIdentity(
         ScanSource source,
         MediaFile media,
@@ -125,7 +148,7 @@ public static class StoragePathMapper
         if (media.StorageEndpoint != null && !string.IsNullOrWhiteSpace(media.RelativePath))
         {
             var host = NormalizeHost(media.StorageEndpoint.Host);
-            var share = NormalizeShare(media.StorageEndpoint.ShareName);
+            var share = ResolveEndpointShareName(media.StorageEndpoint);
             var baseDir = StripLeadingShareName(share, media.StorageEndpoint.BasePath);
             var shareRel = CombineWithoutDuplicateBaseDir(baseDir, media.RelativePath);
 
@@ -192,7 +215,7 @@ public static class StoragePathMapper
             var srcHost = NormalizeHost(srcServer);
             var srcShareNorm = NormalizeShare(srcShare);
             var epHost = NormalizeHost(media.StorageEndpoint.Host);
-            var epShare = NormalizeShare(media.StorageEndpoint.ShareName);
+            var epShare = ResolveEndpointShareName(media.StorageEndpoint);
 
             if (string.IsNullOrEmpty(epHost) || string.IsNullOrEmpty(epShare))
             {

@@ -1928,6 +1928,69 @@ public class StorageReadRouterTests
         }
     }
 
+    [Fact]
+    public void ParseStorageLocation_ExtractsShareName_ForRelativeRootAndSubpathSources()
+    {
+        var (h1, s1, b1) = ScannerService.ParseStorageLocation("PT", "10.67.89.18");
+        Assert.Equal("10.67.89.18", h1);
+        Assert.Equal("PT", s1);
+        Assert.Equal("", b1);
+
+        var (h2, s2, b2) = ScannerService.ParseStorageLocation("PT/pter", "10.67.89.18");
+        Assert.Equal("10.67.89.18", h2);
+        Assert.Equal("PT", s2);
+        Assert.Equal("pter", b2);
+
+        var (h3, s3, b3) = ScannerService.ParseStorageLocation("smb://10.67.89.18/DataSync/media", "fallback");
+        Assert.Equal("10.67.89.18", h3);
+        Assert.Equal("DataSync", s3);
+        Assert.Equal("media", b3);
+    }
+
+    [Fact]
+    public void TryResolveSmbPath_AllowsLegacyEmptyShareName_WhenBasePathLeadingSegmentMatchesSourceShare()
+    {
+        var cred = new StorageCredential { Id = 1, Name = "HomeNAS", Host = "10.67.89.18", AuthData = "{}" };
+        var source = new ScanSource { Id = 24, Name = "PT-Home", Path = "PT", StorageCredentialId = 1, StorageCredential = cred };
+        var ep = new StorageEndpoint { Id = 23, Name = "PT-Home", Host = "10.67.89.18", ShareName = "", BasePath = "PT" };
+        var media = new MediaFile
+        {
+            Id = 272242,
+            ScanSourceId = 24,
+            StorageEndpointId = 23,
+            StorageEndpoint = ep,
+            FilePath = "default/Antihero/ep07.mkv",
+            RelativePath = "default/Antihero/ep07.mkv"
+        };
+
+        var ok = StoragePathMapper.TryResolveSmbPath(source, media, out var smbPath, out var usedEp, out var err);
+        Assert.True(ok, err);
+        Assert.True(usedEp);
+        Assert.Equal(@"default\Antihero\ep07.mkv", smbPath);
+
+        var idOk = StoragePathMapper.TryResolveTargetIdentity(source, media, out var identity, out var idErr);
+        Assert.True(idOk, idErr);
+        Assert.Equal("PT", identity!.Share);
+        Assert.Equal("default/Antihero/ep07.mkv", identity!.ShareRelativePath);
+    }
+
+    [Fact]
+    public void TryResolveSmbPath_StillRejects_CrossShareAndCompletelyEmptyEndpoint()
+    {
+        var cred = new StorageCredential { Id = 1, Name = "HomeNAS", Host = "10.67.89.18", AuthData = "{}" };
+        var source = new ScanSource { Id = 24, Name = "PT-Home", Path = "PT", StorageCredentialId = 1, StorageCredential = cred };
+
+        var wrongShareEp = new StorageEndpoint { Id = 99, Host = "10.67.89.18", ShareName = "", BasePath = "DataSync/media" };
+        var wrongMedia = new MediaFile { Id = 1, ScanSourceId = 24, StorageEndpoint = wrongShareEp, RelativePath = "a.mkv" };
+        Assert.False(StoragePathMapper.TryResolveSmbPath(source, wrongMedia, out _, out _, out var mismatchErr));
+        Assert.Contains("mismatch", mismatchErr, StringComparison.OrdinalIgnoreCase);
+
+        var emptyEp = new StorageEndpoint { Id = 100, Host = "10.67.89.18", ShareName = "", BasePath = "" };
+        var emptyMedia = new MediaFile { Id = 2, ScanSourceId = 24, StorageEndpoint = emptyEp, RelativePath = "a.mkv" };
+        Assert.False(StoragePathMapper.TryResolveSmbPath(source, emptyMedia, out _, out _, out var missingErr));
+        Assert.Contains("missing host or share", missingErr, StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class FakeSmbService : ISmbService
     {
         public int ConnectCount { get; private set; }
