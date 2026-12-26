@@ -444,4 +444,216 @@ class DirectoryBrowserCoordinatorTest {
 
         scope.cancel()
     }
+
+    @Test
+    fun `revealAndSelectDirectory network error never triggers deleted fallback and preserves current directory`() = runBlocking {
+        val ds = FakeDirectoryBrowserDataSource()
+        val rootNode = DirectoryTreeNode.fromRootDto(
+            folderDto(22, "DSM918-Media", "", count = 100, videoCount = 100, audioCount = 0, subfolderCount = 2)
+        )
+        ds.onGetDirectory = { call ->
+            if (call.sourceId == 22 && call.path == "sharedata") {
+                throw java.io.IOException("Simulated transient timeout")
+            }
+            listOf(folderDto(22, "sharedata", "sharedata", 100, 100, 0, subfolderCount = 1))
+        }
+        ds.onGetMediaFiles = { call ->
+            PagedResult(
+                total = 1,
+                page = 1,
+                pageSize = call.pageSize,
+                files = listOf(mediaDto(77, 22, "keepDir", "Keep.mkv", isVideo = true))
+            )
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var state = DirectoryBrowserUiState(roots = listOf(rootNode))
+        val coordinator = DirectoryBrowserCoordinator(
+            scope = scope,
+            dataSource = ds,
+            ioDispatcher = Dispatchers.Unconfined,
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        // 先正式停留在 keepDir
+        coordinator.selectDirectory(DirectoryRef(22, "keepDir", "keepDir"))
+        waitUntil { !state.isContentLoading && state.contentItems.firstOrNull()?.id == 77 }
+
+        // 深层定位遇到网络超时：绝不可误判为目录已删除，也绝不可丢掉原目录 keepDir
+        coordinator.revealAndSelectDirectory(
+            DirectoryLocateRequest(
+                targetRef = DirectoryRef(22, "sharedata/MOVIE/剧集", "剧集"),
+                highlightMediaId = 999
+            )
+        )
+        waitUntil { state.contentError != null }
+
+        assertNull(state.fallbackNotice)
+        assertEquals("keepDir", state.selectedRef?.normalizedPath)
+        assertEquals(listOf(77), state.contentItems.map { it.id })
+        assertTrue(state.contentError!!.contains("网络异常"))
+
+        scope.cancel()
+    }
+
+    @Test
+    fun `user selectDirectory cancels in-flight revealAndSelectDirectory so stale locate cannot overwrite`() = runBlocking {
+        val ds = FakeDirectoryBrowserDataSource()
+        val rootNode = DirectoryTreeNode.fromRootDto(
+            folderDto(22, "DSM918-Media", "", count = 100, videoCount = 100, audioCount = 0, subfolderCount = 2)
+        )
+        val slowLocateGate = CompletableDeferred<Unit>()
+        ds.onGetDirectory = { call ->
+            when {
+                call.sourceId == 22 && call.path == "slowA" -> {
+                    slowLocateGate.await()
+                    listOf(folderDto(22, "targetA", "slowA/targetA", 10, 10, 0))
+                }
+                call.sourceId == 22 && call.path == "" -> listOf(
+                    folderDto(22, "slowA", "slowA", 10, 10, 0, subfolderCount = 1),
+                    folderDto(22, "dirB", "dirB", 5, 5, 0)
+                )
+                else -> emptyList()
+            }
+        }
+        ds.onGetMediaFiles = { call ->
+            if (call.path == "dirB") {
+                PagedResult(total = 1, page = 1, pageSize = 40, files = listOf(mediaDto(222, 22, "dirB", "B.mkv", true)))
+            } else {
+                PagedResult(total = 1, page = 1, pageSize = 40, files = listOf(mediaDto(111, 22, "slowA/targetA", "A.mkv", true)))
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var state = DirectoryBrowserUiState(roots = listOf(rootNode))
+        val coordinator = DirectoryBrowserCoordinator(
+            scope = scope,
+            dataSource = ds,
+            ioDispatcher = Dispatchers.Default,
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        // 先发起慢速深层定位 A
+        coordinator.revealAndSelectDirectory(
+            DirectoryLocateRequest(targetRef = DirectoryRef(22, "slowA/targetA", "targetA"))
+        )
+        delay(25)
+        // 用户不等定位完成，主动切到目录 B
+        coordinator.selectDirectory(DirectoryRef(22, "dirB", "dirB"))
+        waitUntil { !state.isContentLoading && state.selectedRef?.normalizedPath == "dirB" && state.contentItems.firstOrNull()?.id == 222 }
+
+        // 放行旧定位请求：界面必须稳停在 B，绝不被 A 覆盖
+        slowLocateGate.complete(Unit)
+        delay(60)
+        assertEquals("dirB", state.selectedRef?.normalizedPath)
+        assertEquals(listOf(222), state.contentItems.map { it.id })
+
+        scope.cancel()
+    }
+
+    @Test
+    fun `preview directory is never leaked to persisted state when toggling treeCollapsed, viewMode, or sort`() = runBlocking {
+        val ds = FakeDirectoryBrowserDataSource()
+        val rootNode = DirectoryTreeNode.fromRootDto(
+            folderDto(22, "DSM918-Media", "", count = 100, videoCount = 100, audioCount = 0, subfolderCount = 2)
+        )
+        val confirmedNode = DirectoryTreeNode.fromChildDto(
+            folderDto(22, "Confirmed", "sharedata/Confirmed", 20, 20, 0),
+            rootNode
+        )
+        val previewNode = DirectoryTreeNode.fromChildDto(
+            folderDto(22, "PreviewOnly", "sharedata/PreviewOnly", 10, 10, 0),
+            rootNode
+        )
+        ds.onGetDirectory = { emptyList() }
+        ds.onGetMediaFiles = { PagedResult(total = 0, page = 1, pageSize = 40, files = emptyList()) }
+
+        val persistedHistory = mutableListOf<PersistedDirectoryBrowserState>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var state = DirectoryBrowserUiState(roots = listOf(rootNode))
+        val coordinator = DirectoryBrowserCoordinator(
+            scope = scope,
+            dataSource = ds,
+            ioDispatcher = Dispatchers.Unconfined,
+            readState = { state },
+            writeState = { state = it },
+            onPersistState = { persistedHistory.add(it) }
+        )
+
+        // 1) 正式确认 Confirmed 目录
+        coordinator.selectDirectory(confirmedNode.ref)
+        waitUntil { !state.isContentLoading && persistedHistory.isNotEmpty() }
+        assertEquals("sharedata/Confirmed", persistedHistory.last().selectedPath)
+
+        // 2) 进入临时焦点预览 PreviewOnly
+        coordinator.previewDirectory(previewNode)
+        waitUntil { !state.isContentLoading && state.selectedRef?.normalizedPath == "sharedata/PreviewOnly" }
+        assertTrue(state.isPreviewSelection)
+
+        // 3) 在预览态下切换目录树收起、列表模式、排序方向：所有持久化记录都必须保留 Confirmed，绝不写入 PreviewOnly
+        coordinator.setTreeCollapsed(true)
+        coordinator.setViewMode(DirectoryContentViewMode.LIST)
+        coordinator.toggleSortDirection()
+        waitUntil { !state.isContentLoading }
+
+        assertTrue(persistedHistory.isNotEmpty())
+        assertTrue(persistedHistory.all { it.selectedPath == "sharedata/Confirmed" })
+        assertTrue(persistedHistory.last().treeCollapsed)
+        assertEquals(DirectoryContentViewMode.LIST, persistedHistory.last().viewMode)
+        assertTrue(persistedHistory.last().sortDescending)
+
+        scope.cancel()
+    }
+
+    @Test
+    fun `permission denied 403 evicts source cache and surfaces auth error instead of deleted fallback`() = runBlocking {
+        val ds = FakeDirectoryBrowserDataSource()
+        val rootNode = DirectoryTreeNode.fromRootDto(
+            folderDto(22, "DSM918-Media", "", count = 100, videoCount = 100, audioCount = 0, subfolderCount = 1)
+        )
+        var revoke = false
+        ds.onGetDirectory = { call ->
+            if (revoke) {
+                throw retrofit2.HttpException(
+                    retrofit2.Response.error<Any>(403, okhttp3.ResponseBody.create(null, "Forbidden"))
+                )
+            }
+            if (call.sourceId == 22 && call.path == "") {
+                listOf(folderDto(22, "sharedata", "sharedata", 100, 100, 0, subfolderCount = 1))
+            } else {
+                emptyList()
+            }
+        }
+        ds.onGetMediaFiles = { PagedResult(total = 0, page = 1, pageSize = 40, files = emptyList()) }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var state = DirectoryBrowserUiState(roots = listOf(rootNode))
+        val coordinator = DirectoryBrowserCoordinator(
+            scope = scope,
+            dataSource = ds,
+            ioDispatcher = Dispatchers.Unconfined,
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        // 先正常展开根节点使其入缓存
+        coordinator.expandNode("22:")
+        waitUntil { state.visibleTreeRows.size == 2 }
+
+        // 撤销权限后深层定位子目录 -> 必须清空该源缓存并报权限错误，不可报"目录已不存在"
+        revoke = true
+        coordinator.revealAndSelectDirectory(
+            DirectoryLocateRequest(targetRef = DirectoryRef(22, "sharedata/MOVIE/剧集", "剧集"))
+        )
+        waitUntil { state.contentError != null }
+
+        assertNull(state.fallbackNotice)
+        assertTrue(state.contentError!!.contains("403"))
+        // 缓存被清空后，展开的根节点下不再残留旧缓存子节点
+        assertEquals(1, state.visibleTreeRows.size)
+
+        scope.cancel()
+    }
 }

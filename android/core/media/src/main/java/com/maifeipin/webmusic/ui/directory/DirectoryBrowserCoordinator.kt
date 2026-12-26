@@ -227,6 +227,13 @@ private data class CachedVideoPlaylist(
     val cachedAtMs: Long
 )
 
+private sealed class AncestorFetchResult {
+    object Cached : AncestorFetchResult()
+    data class Success(val dtos: List<DirectoryNodeDto>) : AncestorFetchResult()
+    data class AuthDenied(val code: Int, val message: String) : AncestorFetchResult()
+    data class NetworkFailure(val message: String) : AncestorFetchResult()
+}
+
 /**
  * 解析混合目录中点击视频时的真实播放上下文与候选列表：
  * - 目录内搜索（自动递归子树）按该视频自身真实所属目录构造上下文；
@@ -283,6 +290,7 @@ class DirectoryBrowserCoordinator(
     }
 
     private var treeEpoch: Long = 0L
+    private var navigationVersion: Long = 0L
     private var contentVersion: Long = 0L
 
     private var rootsJob: Job? = null
@@ -294,6 +302,11 @@ class DirectoryBrowserCoordinator(
     private val nodeExpandJobs = HashMap<String, Job>()
 
     private val nodeRegistry = HashMap<String, DirectoryTreeNode>()
+
+    // 与临时焦点预览严格隔离的「正式确认选中目录」快照：任何设置变更持久化绝不泄露预览目录
+    private var confirmedSelectedRef: DirectoryRef? = null
+    private var confirmedLastFocusedMediaId: Int? = null
+    private var confirmedLastTreeNodeKey: String? = null
 
     private val childrenCache = object : LinkedHashMap<TreeChildrenCacheKey, CachedTreeChildren>(
         maxCachedNodes, 0.75f, true
@@ -316,8 +329,44 @@ class DirectoryBrowserCoordinator(
 
     val canPopHistory: Boolean get() = confirmedNavHistory.size > 1
 
+    private fun beginUserNavigation(): Long {
+        revealJob?.cancel()
+        revealJob = null
+        return ++navigationVersion
+    }
+
+    private fun isAuthError(t: Throwable): Boolean {
+        val code = (t as? retrofit2.HttpException)?.code()
+        return code == 401 || code == 403
+    }
+
+    private fun authErrorCode(t: Throwable): Int =
+        (t as? retrofit2.HttpException)?.code() ?: 403
+
+    private fun evictSourceCache(sourceId: Int?) {
+        if (sourceId == null) return
+        val prefix = "$sourceId:"
+        synchronized(childrenCache) {
+            val iter = childrenCache.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().key.nodeKey.startsWith(prefix)) iter.remove()
+            }
+        }
+        synchronized(videoPlaylistCache) {
+            val iter = videoPlaylistCache.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().key.sourceId == sourceId) iter.remove()
+            }
+        }
+        val regIter = nodeRegistry.entries.iterator()
+        while (regIter.hasNext()) {
+            if (regIter.next().key.startsWith(prefix)) regIter.remove()
+        }
+    }
+
     fun cancelAll() {
         treeEpoch++
+        navigationVersion++
         contentVersion++
         rootsJob?.cancel()
         revealJob?.cancel()
@@ -340,6 +389,9 @@ class DirectoryBrowserCoordinator(
         synchronized(videoPlaylistCache) { videoPlaylistCache.clear() }
         nodeRegistry.clear()
         confirmedNavHistory.clear()
+        confirmedSelectedRef = null
+        confirmedLastFocusedMediaId = null
+        confirmedLastTreeNodeKey = null
     }
 
     fun reset(initialState: DirectoryBrowserUiState) {
@@ -362,6 +414,8 @@ class DirectoryBrowserCoordinator(
         if (next != cur) {
             writeState(next)
             if (!next.isPreviewSelection) {
+                if (focusedMediaId != null) confirmedLastFocusedMediaId = focusedMediaId
+                if (focusedTreeKey != null) confirmedLastTreeNodeKey = focusedTreeKey
                 persistCurrentState(next)
             }
         }
@@ -401,6 +455,10 @@ class DirectoryBrowserCoordinator(
     ) {
         cancelAll()
         val epoch = treeEpoch
+        val expectedNavVersion = navigationVersion
+        confirmedSelectedRef = persisted?.toSelectedDirectoryRef()
+        confirmedLastFocusedMediaId = persisted?.lastFocusedMediaId
+        confirmedLastTreeNodeKey = persisted?.lastTreeNodeKey
         val initialFilter = persisted?.mediaFilter ?: readState().mediaFilter
         val initialSort = persisted?.sortField ?: DirectorySortField.defaultFor(initialFilter)
         val baseState = readState().copy(
@@ -451,7 +509,8 @@ class DirectoryBrowserCoordinator(
                         extraExpandedKeys = persisted.expandedNodeKeys.toSet(),
                         isFromRestore = true,
                         pushToHistory = true,
-                        epoch = epoch
+                        epoch = epoch,
+                        expectedNavVersion = expectedNavVersion
                     )
                 } else if (autoSelectDefaultSource && rootNodes.isNotEmpty()) {
                     val defaultRoot = DirectoryTreeHelpers.selectDefaultRootSource(
@@ -594,10 +653,16 @@ class DirectoryBrowserCoordinator(
                 throw e
             } catch (e: Exception) {
                 if (isActive && epoch == treeEpoch) {
+                    val errMsg = if (isAuthError(e)) {
+                        evictSourceCache(node.ref.sourceId)
+                        "无权访问该目录（HTTP ${authErrorCode(e)}）"
+                    } else {
+                        e.message ?: "加载失败"
+                    }
                     val latest = readState()
                     val failed = latest.copy(
                         loadingNodeKeys = latest.loadingNodeKeys - nodeKey,
-                        nodeErrors = latest.nodeErrors + (nodeKey to (e.message ?: "加载失败"))
+                        nodeErrors = latest.nodeErrors + (nodeKey to errMsg)
                     )
                     writeState(failed.copy(visibleTreeRows = rebuildVisibleRows(failed)))
                 }
@@ -636,6 +701,7 @@ class DirectoryBrowserCoordinator(
         if (cur.selectedNodeKey == node.nodeKey && !cur.isContentLoading && cur.contentError == null) {
             return
         }
+        beginUserNavigation()
         nodeRegistry[node.nodeKey] = node
         selectDirectoryInternal(
             ref = node.ref,
@@ -648,7 +714,7 @@ class DirectoryBrowserCoordinator(
 
     /**
      * 正式确认选中某目录（确认键 / 右键入内容 / 点子目录 / 点面包屑）：
-     * 记入正式导航历史、按需预取视频完整选集并持久化状态。
+     * 记入正式导航历史、按需预取视频完整选集并持久化状态；同时立即取消任何在途深层定位任务，确保最后一次操作优先。
      */
     fun selectDirectory(
         ref: DirectoryRef,
@@ -656,6 +722,7 @@ class DirectoryBrowserCoordinator(
         pushToHistory: Boolean = true,
         alsoExpandInTree: Boolean = false
     ) {
+        beginUserNavigation()
         val enriched = enrichSourceName(ref)
         val node = findRegisteredNode(enriched.stableKey, readState())
         if (alsoExpandInTree && node != null && node.hasSubfolders) {
@@ -674,6 +741,7 @@ class DirectoryBrowserCoordinator(
      * 进入右侧子文件夹（同时在左侧目录树自动展开父节点并高亮该子目录）。
      */
     fun openChildFolder(childNode: DirectoryTreeNode) {
+        beginUserNavigation()
         nodeRegistry[childNode.nodeKey] = childNode
         val cur = readState()
         val parentKey = cur.selectedNodeKey
@@ -708,6 +776,7 @@ class DirectoryBrowserCoordinator(
         if (filterChanged || cur.roots.isEmpty()) {
             cancelAll()
             val epoch = treeEpoch
+            val expectedNavVersion = navigationVersion
             val nextSort = if (filterChanged) DirectorySortField.defaultFor(targetFilter) else cur.sortField
             val nextRecursive = request.initialRecursive ?: cur.recursive
             writeState(
@@ -730,7 +799,7 @@ class DirectoryBrowserCoordinator(
                             foldersOnly = true
                         ).filter { it.isFolder() }
                     }
-                    if (!isActive || epoch != treeEpoch) return@launch
+                    if (!isActive || epoch != treeEpoch || expectedNavVersion != navigationVersion) return@launch
                     val rootNodes = rootDtos.map { DirectoryTreeNode.fromRootDto(it) }
                     rootNodes.forEach { nodeRegistry[it.nodeKey] = it }
                     val updated = readState().copy(roots = rootNodes, isRootsLoading = false, rootsError = null)
@@ -742,12 +811,13 @@ class DirectoryBrowserCoordinator(
                         extraExpandedKeys = emptySet(),
                         isFromRestore = false,
                         pushToHistory = true,
-                        epoch = epoch
+                        epoch = epoch,
+                        expectedNavVersion = expectedNavVersion
                     )
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (isActive && epoch == treeEpoch) {
+                    if (isActive && epoch == treeEpoch && expectedNavVersion == navigationVersion) {
                         writeState(
                             readState().copy(
                                 isRootsLoading = false,
@@ -759,11 +829,11 @@ class DirectoryBrowserCoordinator(
             }
         } else {
             val epoch = treeEpoch
+            val expectedNavVersion = beginUserNavigation()
             val reqRecursive = request.initialRecursive
             if (reqRecursive != null && reqRecursive != cur.recursive) {
                 writeState(cur.copy(recursive = reqRecursive))
             }
-            revealJob?.cancel()
             revealJob = scope.launch {
                 revealAndSelectInternal(
                     targetRef = request.targetRef,
@@ -771,7 +841,8 @@ class DirectoryBrowserCoordinator(
                     extraExpandedKeys = emptySet(),
                     isFromRestore = false,
                     pushToHistory = true,
-                    epoch = epoch
+                    epoch = epoch,
+                    expectedNavVersion = expectedNavVersion
                 )
             }
         }
@@ -789,8 +860,10 @@ class DirectoryBrowserCoordinator(
     }
 
     fun navigateToRootOverview() {
+        beginUserNavigation()
         cancelContentQueries()
         confirmedNavHistory.clear()
+        confirmedSelectedRef = null
         val cur = readState()
         val next = cur.copy(
             selectedRef = null,
@@ -1090,8 +1163,10 @@ class DirectoryBrowserCoordinator(
         extraExpandedKeys: Set<String>,
         isFromRestore: Boolean,
         pushToHistory: Boolean,
-        epoch: Long
+        epoch: Long,
+        expectedNavVersion: Long
     ) {
+        if (epoch != treeEpoch || expectedNavVersion != navigationVersion) return
         val cur = readState()
         val roots = cur.roots
         if (roots.isEmpty()) return
@@ -1113,7 +1188,6 @@ class DirectoryBrowserCoordinator(
                 lastTreeNodeKey = fallback.nodeKey
             )
             writeState(next.copy(visibleTreeRows = rebuildVisibleRows(next)))
-            expandNode(fallback.nodeKey)
             selectDirectoryInternal(fallback.ref, fallback, null, isPreview = false, pushToHistory = pushToHistory)
             return
         }
@@ -1121,40 +1195,76 @@ class DirectoryBrowserCoordinator(
         val enrichedTarget = targetRef.copy(sourceName = matchedRoot.ref.sourceName ?: matchedRoot.ref.displayName)
         val chain = DirectoryTreeHelpers.buildAncestorChain(enrichedTarget)
 
-        // 并行拉取缺失缓存的祖先层直属子目录（仅查文件夹，走服务端目录缓存合并，极速返回）
+        // 并行拉取缺失缓存的祖先层直属子目录，并严格区分：成功空列表 vs 网络异常 vs 401/403 权限失效
         val parentPathsToFetch = chain.dropLast(1).map { it.normalizedPath }
-        val fetchedMap = HashMap<String, List<DirectoryNodeDto>>()
-        try {
-            val pairs = coroutineScope {
-                parentPathsToFetch.map { parentPath ->
-                    async(ioDispatcher) {
-                        val key = TreeChildrenCacheKey(filter, "${matchedRoot.ref.sourceId}:${parentPath.lowercase()}")
-                        val cached = getValidCachedChildren(key)
-                        if (cached != null) {
-                            parentPath.lowercase() to null
-                        } else {
+        val fetchResults = HashMap<String, AncestorFetchResult>()
+        val pairs = coroutineScope {
+            parentPathsToFetch.map { parentPath ->
+                async(ioDispatcher) {
+                    val key = TreeChildrenCacheKey(filter, "${matchedRoot.ref.sourceId}:${parentPath.lowercase()}")
+                    val cached = getValidCachedChildren(key)
+                    if (cached != null) {
+                        parentPath.lowercase() to AncestorFetchResult.Cached
+                    } else {
+                        val outcome = try {
                             val dtos = dataSource.getDirectory(
                                 path = parentPath,
                                 sourceId = matchedRoot.ref.sourceId,
                                 mediaType = filter.apiValue,
                                 foldersOnly = true
                             ).filter { it.isFolder() }
-                            parentPath.lowercase() to dtos
+                            AncestorFetchResult.Success(dtos)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (isAuthError(e)) {
+                                AncestorFetchResult.AuthDenied(authErrorCode(e), e.message ?: "无权限")
+                            } else {
+                                AncestorFetchResult.NetworkFailure(e.message ?: "网络异常")
+                            }
                         }
+                        parentPath.lowercase() to outcome
                     }
-                }.awaitAll()
-            }
-            if (epoch != treeEpoch) return
-            for ((k, v) in pairs) {
-                if (v != null) fetchedMap[k] = v
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // 某层网络异常时尽可能用已拿到的节点继续解析
+                }
+            }.awaitAll()
         }
 
-        // 从根节点逐级校验每个祖先是否存在；若深层目标已删除则精确回退至最近有效祖先
+        // 严格竞态守卫：若等待期间用户已主动切换至其他目录，立刻放弃本次定位，绝不覆盖用户操作
+        if (epoch != treeEpoch || expectedNavVersion != navigationVersion) return
+        for ((k, v) in pairs) {
+            fetchResults[k] = v
+        }
+
+        // 1) 权限失效（401/403）：清理该扫描源目录缓存并提示，绝不误报目录已删除
+        val authFailure = fetchResults.values.filterIsInstance<AncestorFetchResult.AuthDenied>().firstOrNull()
+        if (authFailure != null) {
+            evictSourceCache(matchedRoot.ref.sourceId)
+            val latest = readState()
+            val cleaned = latest.copy(
+                isContentLoading = false,
+                contentError = "无权访问该扫描源目录（HTTP ${authFailure.code}），已清除本地目录缓存",
+                fallbackNotice = null
+            )
+            writeState(cleaned.copy(visibleTreeRows = rebuildVisibleRows(cleaned)))
+            return
+        }
+
+        // 2) 网络异常：绝不可误判为目录删除！保留当前目录位置与内容，只提示网络错误供重试
+        val netFailure = fetchResults.values.filterIsInstance<AncestorFetchResult.NetworkFailure>().firstOrNull()
+        if (netFailure != null) {
+            val latest = readState()
+            val msg = "定位目录「${enrichedTarget.displayName}」失败（网络异常，已保留当前位置）：${netFailure.message}"
+            writeState(
+                if (latest.selectedRef == null) {
+                    latest.copy(isRootsLoading = false, rootsError = msg, fallbackNotice = null)
+                } else {
+                    latest.copy(isContentLoading = false, contentError = msg, fallbackNotice = null)
+                }
+            )
+            return
+        }
+
+        // 3) 所有必需祖先均明确查询成功或命中缓存：若目标确实不在服务端返回子目录中，才安全回退至最近有效祖先
         val expanded = LinkedHashSet<String>()
         expanded.addAll(cur.expandedNodeKeys)
         expanded.addAll(extraExpandedKeys)
@@ -1168,9 +1278,9 @@ class DirectoryBrowserCoordinator(
             val cacheKey = TreeChildrenCacheKey(filter, parentNode.nodeKey)
 
             val children: List<DirectoryTreeNode> = getValidCachedChildren(cacheKey) ?: run {
-                val rawDtos = fetchedMap[parentLower]
-                if (rawDtos != null) {
-                    val built = rawDtos.map { DirectoryTreeNode.fromChildDto(it, parentNode) }
+                val res = fetchResults[parentLower] as? AncestorFetchResult.Success
+                if (res != null) {
+                    val built = res.dtos.map { DirectoryTreeNode.fromChildDto(it, parentNode) }
                     built.forEach { nodeRegistry[it.nodeKey] = it }
                     putCachedChildren(cacheKey, built)
                     built
@@ -1226,12 +1336,19 @@ class DirectoryBrowserCoordinator(
         isPreview: Boolean,
         pushToHistory: Boolean
     ) {
-        if (!isPreview && pushToHistory) {
-            val last = confirmedNavHistory.lastOrNull()
-            if (last == null || last.stableKey != ref.stableKey) {
-                confirmedNavHistory.addLast(ref)
-                while (confirmedNavHistory.size > 32) {
-                    confirmedNavHistory.removeFirst()
+        if (!isPreview) {
+            confirmedSelectedRef = ref
+            confirmedLastTreeNodeKey = ref.stableKey
+            if (highlightMediaId != null) {
+                confirmedLastFocusedMediaId = highlightMediaId
+            }
+            if (pushToHistory) {
+                val last = confirmedNavHistory.lastOrNull()
+                if (last == null || last.stableKey != ref.stableKey) {
+                    confirmedNavHistory.addLast(ref)
+                    while (confirmedNavHistory.size > 32) {
+                        confirmedNavHistory.removeFirst()
+                    }
                 }
             }
         }
@@ -1374,12 +1491,17 @@ class DirectoryBrowserCoordinator(
             } catch (e: Exception) {
                 val latest = readState()
                 if (isActive && version == contentVersion && latest.selectedNodeKey == ref.stableKey) {
-                    writeState(
-                        latest.copy(
-                            isContentLoading = false,
-                            contentError = "加载目录内容失败：${e.message ?: "请检查网络连接"}"
-                        )
+                    val errMsg = if (isAuthError(e)) {
+                        evictSourceCache(ref.sourceId)
+                        "无权访问该目录（HTTP ${authErrorCode(e)}），已清除本地目录缓存"
+                    } else {
+                        "加载目录内容失败：${e.message ?: "请检查网络连接"}"
+                    }
+                    val updated = latest.copy(
+                        isContentLoading = false,
+                        contentError = errMsg
                     )
+                    writeState(updated.copy(visibleTreeRows = rebuildVisibleRows(updated)))
                 }
             }
         }
@@ -1459,11 +1581,27 @@ class DirectoryBrowserCoordinator(
     }
 
     private fun toPersistedState(state: DirectoryBrowserUiState): PersistedDirectoryBrowserState {
+        // 严格约束：预览目录绝不经由设置切换（折叠树/视图模式/排序/递归等）间接持久化
+        val persistedRef = if (state.isPreviewSelection) {
+            confirmedSelectedRef
+        } else {
+            state.selectedRef ?: confirmedSelectedRef
+        }
+        val persistedFocusedId = if (state.isPreviewSelection) {
+            confirmedLastFocusedMediaId
+        } else {
+            state.lastFocusedMediaId ?: confirmedLastFocusedMediaId
+        }
+        val persistedTreeKey = if (state.isPreviewSelection) {
+            confirmedLastTreeNodeKey ?: persistedRef?.stableKey
+        } else {
+            state.lastTreeNodeKey ?: persistedRef?.stableKey
+        }
         return PersistedDirectoryBrowserState(
-            selectedSourceId = state.selectedRef?.sourceId,
-            selectedPath = state.selectedRef?.normalizedPath,
-            selectedDisplayName = state.selectedRef?.displayName,
-            selectedSourceName = state.selectedRef?.sourceName,
+            selectedSourceId = persistedRef?.sourceId,
+            selectedPath = persistedRef?.normalizedPath,
+            selectedDisplayName = persistedRef?.displayName,
+            selectedSourceName = persistedRef?.sourceName,
             expandedNodeKeys = state.expandedNodeKeys.toList(),
             mediaFilter = state.mediaFilter,
             recursive = state.recursive,
@@ -1471,8 +1609,8 @@ class DirectoryBrowserCoordinator(
             sortDescending = state.sortDescending,
             viewMode = state.viewMode,
             treeCollapsed = state.treeCollapsed,
-            lastFocusedMediaId = state.lastFocusedMediaId,
-            lastTreeNodeKey = state.lastTreeNodeKey
+            lastFocusedMediaId = persistedFocusedId,
+            lastTreeNodeKey = persistedTreeKey
         )
     }
 
