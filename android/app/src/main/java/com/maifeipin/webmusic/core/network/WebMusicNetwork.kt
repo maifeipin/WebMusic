@@ -232,6 +232,8 @@ data class DirectoryPlaylistResponse(
 
 data class UserMediaItem(
     val id: Int,
+    val scanSourceId: Int? = null,
+    val parentPath: String? = null,
     val title: String?,
     val artist: String?,
     val album: String?,
@@ -258,6 +260,8 @@ data class UserMediaItem(
         return MediaFileDto(
             id = id,
             filePath = filePath,
+            scanSourceId = scanSourceId,
+            parentPath = parentPath,
             title = title,
             artist = artist,
             album = album,
@@ -410,6 +414,22 @@ interface WebMusicApi {
         @Query("sortDirection") sortDirection: String? = null
     ): DirectoryPlaylistResponse
 
+    @GET("api/media/directory/ids")
+    suspend fun getDirectoryIds(
+        @Query("path") path: String? = null,
+        @Query("sourceId") sourceId: Int? = null,
+        @Query("recursive") recursive: Boolean = true,
+        @Query("mediaType") mediaType: String? = null,
+        @Query("search") search: String? = null,
+        @Query("sortBy") sortBy: String? = null,
+        @Query("sortDirection") sortDirection: String? = null
+    ): List<Int>
+
+    @POST("api/media/list/ids")
+    suspend fun getSongsByIds(
+        @Body ids: List<Int>
+    ): List<MediaFileDto>
+
     @PUT("api/media/{id}")
     suspend fun updateMedia(
         @Path("id") id: Int,
@@ -473,7 +493,9 @@ interface WebMusicApi {
 
     // --- 收藏夹 Favorites ---
     @GET("api/user/favorites/ids")
-    suspend fun getFavoriteIds(): List<Int>
+    suspend fun getFavoriteIds(
+        @Query("mediaType") mediaType: String? = null
+    ): List<Int>
 
     @POST("api/user/favorite/{mediaId}")
     suspend fun toggleFavorite(
@@ -491,6 +513,11 @@ interface WebMusicApi {
     suspend fun recordHistory(
         @Path("mediaId") mediaId: Int
     ): retrofit2.Response<Unit>
+
+    @GET("api/user/history/ids")
+    suspend fun getHistoryIds(
+        @Query("mediaType") mediaType: String? = null
+    ): List<Int>
 
     @GET("api/user/history")
     suspend fun getHistory(

@@ -617,6 +617,7 @@ private fun VideoAllListTab(
             lastVisible >= viewModel.listVideos.size - 5 &&
                 !viewModel.isListLoading &&
                 !viewModel.isDebouncingListSearch &&
+                viewModel.listError == null &&
                 viewModel.listVideos.size < viewModel.totalVideos
         }
     }
@@ -631,7 +632,18 @@ private fun VideoAllListTab(
         OutlinedTextField(
             value = viewModel.listSearchQuery,
             onValueChange = { viewModel.onListSearchQueryChanged(it) },
-            placeholder = { Text("搜索全库 ${viewModel.totalVideos} 部视频、目录、标签...") },
+            placeholder = {
+                Text(
+                    text = if (viewModel.totalVideos > 0) {
+                        "搜索全库 ${viewModel.totalVideos} 部视频、目录、标签..."
+                    } else {
+                        "搜索视频、目录、标签..."
+                    },
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                )
+            },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
             trailingIcon = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -859,7 +871,16 @@ private fun VideoAllListTab(
             )
         } else {
             viewModel.listError?.let { err ->
-                InlineErrorBanner(message = err, onRetry = { viewModel.refreshList(reset = true) })
+                InlineErrorBanner(
+                    message = err,
+                    onRetry = {
+                        if (viewModel.listVideos.isNotEmpty() && viewModel.listVideos.size < viewModel.totalVideos) {
+                            viewModel.loadMoreList()
+                        } else {
+                            viewModel.refreshList(reset = true)
+                        }
+                    }
+                )
             }
             LazyColumn(
                 state = listState,

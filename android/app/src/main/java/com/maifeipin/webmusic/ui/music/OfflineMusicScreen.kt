@@ -102,7 +102,14 @@ fun OfflineMusicScreen(
         OutlinedTextField(
             value = offlineSearchQuery,
             onValueChange = onOfflineSearchQueryChange,
-            placeholder = { Text("搜索 ${offlineSongs.size} 首本地离线曲目...", fontSize = 13.sp) },
+            placeholder = {
+                Text(
+                    text = "搜索 ${offlineSongs.size} 首本地离线曲目...",
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
             trailingIcon = {
                 if (offlineSearchQuery.isNotEmpty()) {

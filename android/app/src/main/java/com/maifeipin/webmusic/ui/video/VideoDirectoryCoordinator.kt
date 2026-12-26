@@ -624,7 +624,7 @@ class VideoDirectoryCoordinator(
         if (cur.isLoading || cur.isLoadingPrev || !cur.hasPrevPage) return
         val expectedVersion = directoryQueryVersion
         val prevPage = cur.loadedStartPage - 1
-        writeDirectoryState(cur.copy(isLoadingPrev = true))
+        writeDirectoryState(cur.copy(isLoadingPrev = true, error = null))
 
         directoryPrevPageJob?.cancel()
         directoryPrevPageJob = scope.launch {
@@ -656,7 +656,8 @@ class VideoDirectoryCoordinator(
                             videos = prepended + latest.videos,
                             loadedStartPage = prevPage,
                             totalVideos = res.total,
-                            isLoadingPrev = false
+                            isLoadingPrev = false,
+                            error = null
                         )
                     )
                 }
@@ -681,7 +682,7 @@ class VideoDirectoryCoordinator(
         if (cur.isLoading || cur.isLoadingNext || !cur.hasNextPage) return
         val expectedVersion = directoryQueryVersion
         val nextPage = cur.loadedEndPage + 1
-        writeDirectoryState(cur.copy(isLoadingNext = true))
+        writeDirectoryState(cur.copy(isLoadingNext = true, error = null))
 
         directoryNextPageJob?.cancel()
         directoryNextPageJob = scope.launch {
@@ -713,7 +714,8 @@ class VideoDirectoryCoordinator(
                             videos = latest.videos + appended,
                             loadedEndPage = nextPage,
                             totalVideos = res.total,
-                            isLoadingNext = false
+                            isLoadingNext = false,
+                            error = null
                         )
                     )
                 }

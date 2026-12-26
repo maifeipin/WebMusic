@@ -227,4 +227,119 @@ class PagedCollectionCoordinatorTest {
 
         scope.cancel()
     }
+
+    @Test
+    fun unfavoriteThenPaginateBeyond100NeverSkipsBoundaryItems() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var state = PagedListState<FakeRow>()
+        val serverRows = (1..125).map { FakeRow(it, "Fav $it") }.toMutableList()
+
+        val coordinator = PagedCollectionCoordinator<FakeRow>(
+            scope = scope,
+            pageSize = 50,
+            ioDispatcher = Dispatchers.Unconfined,
+            keySelector = { it.id },
+            errorPrefix = "加载收藏失败",
+            fetcher = { page, size ->
+                val from = (page - 1) * size
+                val slice = if (from < serverRows.size) {
+                    serverRows.subList(from, minOf(from + size, serverRows.size)).toList()
+                } else emptyList()
+                PageFetchResult(total = serverRows.size, page = page, items = slice)
+            },
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        // 1. Load page 1: [1..50]
+        coordinator.loadFirstPageIfNeeded()
+        assertEquals(50, state.items.size)
+
+        // 2. Unfavorite #10, #20, #30 on both local and server (old #51, #52, #53 shift into server page 1!)
+        val removedIds = setOf(10, 20, 30)
+        for (rid in removedIds) {
+            serverRows.removeAll { it.id == rid }
+            coordinator.removeLocalReturningSnapshot { it.id == rid }
+        }
+        assertEquals(47, state.items.size)
+        assertEquals(122, state.total)
+
+        // 3. Paginate to the end: every single boundary song (#51, #52, #53) and all remaining songs must be loaded
+        while (state.hasMore) {
+            coordinator.loadNextPage()
+        }
+
+        val expectedIds = (1..125).filter { it !in removedIds }
+        assertEquals(expectedIds, state.items.map { it.id })
+        assertEquals(122, state.total)
+        assertFalse(state.hasMore)
+
+        scope.cancel()
+    }
+
+    @Test
+    fun unfavoriteFailureRollsBackExactIndexItemAndTotal() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var state = PagedListState<FakeRow>()
+
+        val coordinator = PagedCollectionCoordinator<FakeRow>(
+            scope = scope,
+            pageSize = 50,
+            ioDispatcher = Dispatchers.Unconfined,
+            keySelector = { it.id },
+            errorPrefix = "加载收藏失败",
+            fetcher = { _, _ ->
+                PageFetchResult(10, 1, listOf(FakeRow(1, "A"), FakeRow(2, "B"), FakeRow(3, "C")))
+            },
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        coordinator.loadFirstPageIfNeeded()
+        val snap = coordinator.removeLocalReturningSnapshot { it.id == 2 }
+        assertNotNull(snap)
+        assertEquals(listOf(1, 3), state.items.map { it.id })
+        assertEquals(9, state.total)
+
+        // Network fails -> restore exact original item at index 1 and total 10
+        coordinator.restoreRemoved(snap!!)
+        assertEquals(listOf(1, 2, 3), state.items.map { it.id })
+        assertEquals(10, state.total)
+
+        scope.cancel()
+    }
+
+    @Test
+    fun moveOrInsertAtTopUpdatesHistoryRealtimeWithoutDuplicates() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var state = PagedListState<FakeRow>()
+
+        val coordinator = PagedCollectionCoordinator<FakeRow>(
+            scope = scope,
+            pageSize = 50,
+            ioDispatcher = Dispatchers.Unconfined,
+            keySelector = { it.id },
+            errorPrefix = "加载播放历史失败",
+            fetcher = { _, _ ->
+                PageFetchResult(3, 1, listOf(FakeRow(1, "A"), FakeRow(2, "B"), FakeRow(3, "C")))
+            },
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        coordinator.loadFirstPageIfNeeded()
+
+        // Replay existing song #3 -> moves to index 0, no duplicate, total unchanged
+        coordinator.moveOrInsertAtTop(FakeRow(3, "C-updated"))
+        assertEquals(listOf(3, 1, 2), state.items.map { it.id })
+        assertEquals("C-updated", state.items.first().label)
+        assertEquals(3, state.total)
+
+        // Play brand-new song #99 -> inserted at index 0, total increments to 4
+        coordinator.moveOrInsertAtTop(FakeRow(99, "NewSong"))
+        assertEquals(listOf(99, 3, 1, 2), state.items.map { it.id })
+        assertEquals(4, state.total)
+
+        scope.cancel()
+    }
 }

@@ -119,12 +119,23 @@ fun VideoDirectoryScreen(
         }
     }
 
-    // 触底自动加载下一页
-    val shouldLoadMore = remember(state.videos.size, state.totalVideos, state.isLoading, state.isLoadingNext, state.hasNextPage) {
+    // 触底自动加载下一页（错误态下禁止自动循环重试，等待用户点击重试）
+    val shouldLoadMore = remember(
+        state.videos.size,
+        state.totalVideos,
+        state.isLoading,
+        state.isLoadingNext,
+        state.hasNextPage,
+        state.error
+    ) {
         derivedStateOf {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             val totalListItems = state.subfolders.size + state.videos.size + (if (state.hasPrevPage) 1 else 0)
-            state.hasNextPage && !state.isLoading && !state.isLoadingNext && lastVisible >= totalListItems - 6
+            state.hasNextPage &&
+                !state.isLoading &&
+                !state.isLoadingNext &&
+                state.error == null &&
+                lastVisible >= totalListItems - 6
         }
     }
     LaunchedEffect(shouldLoadMore.value) {
@@ -480,7 +491,16 @@ fun VideoDirectoryScreen(
         } else {
             Column(modifier = Modifier.fillMaxSize()) {
                 state.error?.let { err ->
-                    InlineErrorBanner(message = err, onRetry = { viewModel.reloadCurrentDirectory() })
+                    InlineErrorBanner(
+                        message = err,
+                        onRetry = {
+                            if (state.videos.isNotEmpty() && state.hasNextPage) {
+                                viewModel.loadNextDirectoryPage()
+                            } else {
+                                viewModel.reloadCurrentDirectory()
+                            }
+                        }
+                    )
                 }
 
                 LazyColumn(

@@ -57,7 +57,7 @@ fun MusicDirectoryScreen(
     offlineRefreshTrigger: Int,
     downloadStates: Map<String, Float>,
     updatedCoverUrls: Map<Int, String>,
-    onPlaySongFromList: (List<MediaFileDto>, Int) -> Unit,
+    onPlayDirectoryQueue: (AudioDirectoryViewState, Int?) -> Unit,
     onToggleFavorite: (Int) -> Unit,
     onCancelDownload: (MediaFileDto) -> Unit,
     onOpenSongMore: (MediaFileDto) -> Unit
@@ -146,11 +146,21 @@ fun MusicDirectoryScreen(
         }
     }
 
-    val shouldLoadMore = remember(dirState.songs.size, dirState.totalSongs, dirState.isLoading, dirState.isLoadingMore) {
+    val shouldLoadMore = remember(
+        dirState.songs.size,
+        dirState.totalSongs,
+        dirState.isLoading,
+        dirState.isLoadingMore,
+        dirState.error
+    ) {
         derivedStateOf {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             val totalRendered = dirState.subfolders.size + dirState.songs.size
-            dirState.hasMore && !dirState.isLoading && !dirState.isLoadingMore && lastVisible >= totalRendered - 6
+            dirState.hasMore &&
+                !dirState.isLoading &&
+                !dirState.isLoadingMore &&
+                dirState.error == null &&
+                lastVisible >= totalRendered - 6
         }
     }
     LaunchedEffect(shouldLoadMore.value) {
@@ -255,11 +265,11 @@ fun MusicDirectoryScreen(
         ) {
             Button(
                 onClick = {
-                    if (dirState.songs.isNotEmpty()) {
-                        onPlaySongFromList(dirState.songs, 0)
+                    if (dirState.totalSongs > 0 || dirState.songs.isNotEmpty()) {
+                        onPlayDirectoryQueue(dirState, null)
                     }
                 },
-                enabled = dirState.songs.isNotEmpty(),
+                enabled = dirState.totalSongs > 0 || dirState.songs.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = GreenPrimary,
                     contentColor = Color.Black
@@ -348,7 +358,16 @@ fun MusicDirectoryScreen(
             }
             else -> {
                 dirState.error?.let { err ->
-                    InlineErrorBanner(message = err, onRetry = { viewModel.reloadCurrentDirectory() })
+                    InlineErrorBanner(
+                        message = err,
+                        onRetry = {
+                            if (dirState.songs.isNotEmpty() && dirState.hasMore) {
+                                viewModel.loadNextPage()
+                            } else {
+                                viewModel.reloadCurrentDirectory()
+                            }
+                        }
+                    )
                 }
 
                 LazyColumn(
@@ -439,7 +458,7 @@ fun MusicDirectoryScreen(
                                 )
                             },
                             modifier = Modifier
-                                .clickable { onPlaySongFromList(dirState.songs, index) }
+                                .clickable { onPlayDirectoryQueue(dirState, song.id) }
                                 .padding(horizontal = 6.dp)
                         )
                     }

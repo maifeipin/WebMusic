@@ -79,6 +79,8 @@ fun MineScreen(
     onCreatePlaylistClick: () -> Unit,
     onDeletePlaylistRequest: (PlaylistSummaryDto) -> Unit,
     onPlayAudioFromList: (List<MediaFileDto>, Int) -> Unit,
+    onPlayFavoritesQueue: (List<MediaFileDto>, Int?) -> Unit,
+    onPlayHistoryQueue: (List<MediaFileDto>, Int?) -> Unit,
     onPlayVideo: (MediaFileDto, List<MediaFileDto>, VideoPlaybackContext?) -> Unit,
     onToggleFavorite: (Int) -> Unit,
     onRemoveFavoriteItem: (Int) -> Unit,
@@ -158,18 +160,20 @@ fun MineScreen(
                     historyState.items.mapNotNull { it.mediaFile?.toMediaFileDto() }
                 }
 
-                // 触底分页加载更多历史记录
+                // 触底分页加载更多历史记录（错误态下停止自动循环重试，等待用户点击重试）
                 val shouldLoadMoreHistory = remember(
                     historyState.items.size,
                     historyState.total,
                     historyState.isInitialLoading,
-                    historyState.isLoadingMore
+                    historyState.isLoadingMore,
+                    historyState.error
                 ) {
                     derivedStateOf {
                         val lastVisible = historyListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
                         historyState.hasMore &&
                             !historyState.isInitialLoading &&
                             !historyState.isLoadingMore &&
+                            historyState.error == null &&
                             lastVisible >= historyDtos.size - 6
                     }
                 }
@@ -213,8 +217,8 @@ fun MineScreen(
                         Button(
                             onClick = {
                                 val playable = historyDtos.filter { !it.isVideo() }
-                                if (playable.isNotEmpty()) {
-                                    onPlayAudioFromList(playable, 0)
+                                if (playable.isNotEmpty() || historyState.total > 0) {
+                                    onPlayHistoryQueue(playable, null)
                                 }
                             },
                             enabled = historyDtos.any { !it.isVideo() },
@@ -317,10 +321,7 @@ fun MineScreen(
                                                 onPlayVideo(song, historyDtos, null)
                                             } else {
                                                 val audioList = historyDtos.filter { !it.isVideo() }
-                                                val audioIndex = audioList.indexOfFirst { it.id == song.id }
-                                                if (audioIndex >= 0) {
-                                                    onPlayAudioFromList(audioList, audioIndex)
-                                                }
+                                                onPlayHistoryQueue(audioList, song.id)
                                             }
                                         }
                                         .padding(horizontal = 6.dp)
@@ -349,18 +350,20 @@ fun MineScreen(
                     favoritesState.items.mapNotNull { it.mediaFile?.toMediaFileDto() }
                 }
 
-                // 触底分页加载更多收藏歌曲（完整支持超过 100 首的全部收藏）
+                // 触底分页加载更多收藏歌曲（错误态下停止自动循环重试，等待用户点击重试）
                 val shouldLoadMoreFavs = remember(
                     favoritesState.items.size,
                     favoritesState.total,
                     favoritesState.isInitialLoading,
-                    favoritesState.isLoadingMore
+                    favoritesState.isLoadingMore,
+                    favoritesState.error
                 ) {
                     derivedStateOf {
                         val lastVisible = favoritesListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
                         favoritesState.hasMore &&
                             !favoritesState.isInitialLoading &&
                             !favoritesState.isLoadingMore &&
+                            favoritesState.error == null &&
                             lastVisible >= favDtos.size - 6
                     }
                 }
@@ -404,8 +407,8 @@ fun MineScreen(
                         Button(
                             onClick = {
                                 val playable = favDtos.filter { !it.isVideo() }
-                                if (playable.isNotEmpty()) {
-                                    onPlayAudioFromList(playable, 0)
+                                if (playable.isNotEmpty() || favoritesState.total > 0) {
+                                    onPlayFavoritesQueue(playable, null)
                                 }
                             },
                             enabled = favDtos.any { !it.isVideo() },
@@ -507,10 +510,7 @@ fun MineScreen(
                                                 onPlayVideo(song, favDtos, null)
                                             } else {
                                                 val audioList = favDtos.filter { !it.isVideo() }
-                                                val audioIndex = audioList.indexOfFirst { it.id == song.id }
-                                                if (audioIndex >= 0) {
-                                                    onPlayAudioFromList(audioList, audioIndex)
-                                                }
+                                                onPlayFavoritesQueue(audioList, song.id)
                                             }
                                         }
                                         .padding(horizontal = 6.dp)

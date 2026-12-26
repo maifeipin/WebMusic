@@ -226,7 +226,7 @@ class MusicDirectoryCoordinator(
         if (cur.isLoading || cur.isLoadingMore || !cur.hasMore) return
         val expectedVersion = queryVersion
         val nextPage = cur.currentPage + 1
-        writeState(cur.copy(isLoadingMore = true))
+        writeState(cur.copy(isLoadingMore = true, error = null))
 
         loadMoreJob?.cancel()
         loadMoreJob = scope.launch {
@@ -256,7 +256,8 @@ class MusicDirectoryCoordinator(
                             songs = merged,
                             totalSongs = resolvedTotal,
                             currentPage = nextPage,
-                            isLoadingMore = false
+                            isLoadingMore = false,
+                            error = null
                         )
                     )
                 }

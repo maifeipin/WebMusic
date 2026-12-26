@@ -273,4 +273,53 @@ class MusicDirectoryCoordinatorTest {
         stack = stack.clear()
         assertFalse(stack.canPop)
     }
+
+    @Test
+    fun loadNextPageErrorRetainsLoadedSongsAndManualRetryClearsError() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val ds = FakeAudioDirectoryDataSource()
+        val ref = DirectoryRef(sourceId = 5, path = "Classical", displayName = "Classical")
+        var state: AudioDirectoryViewState? = AudioDirectoryViewState(ref = ref)
+        val page2Attempts = AtomicInteger(0)
+
+        ds.onGetAudioFiles = { page, _, _, _, _, _, _ ->
+            when (page) {
+                1 -> PagedResult(4, 1, 2, listOf(sampleSong(1, "Nocturne 1"), sampleSong(2, "Nocturne 2")))
+                2 -> {
+                    if (page2Attempts.incrementAndGet() == 1) {
+                        throw IOException("weak network")
+                    }
+                    PagedResult(4, 2, 2, listOf(sampleSong(3, "Nocturne 3"), sampleSong(4, "Nocturne 4")))
+                }
+                else -> PagedResult(4, page, 2, emptyList())
+            }
+        }
+
+        val coordinator = MusicDirectoryCoordinator(
+            scope = scope,
+            dataSource = ds,
+            ioDispatcher = Dispatchers.Unconfined,
+            pageSize = 2,
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        coordinator.fetchCurrentDirectory(state!!)
+        assertEquals(listOf(1, 2), state!!.songs.map { it.id })
+        assertNull(state!!.error)
+
+        // Page 2 fails: existing items stay intact, error is populated (UI auto-load stops when error != null)
+        coordinator.loadNextPage()
+        assertEquals(listOf(1, 2), state!!.songs.map { it.id })
+        assertNotNull(state!!.error)
+        assertFalse(state!!.isLoadingMore)
+
+        // Manual retry clears error and loads page 2 cleanly
+        coordinator.loadNextPage()
+        assertNull(state!!.error)
+        assertEquals(listOf(1, 2, 3, 4), state!!.songs.map { it.id })
+        assertFalse(state!!.hasMore)
+
+        scope.cancel()
+    }
 }

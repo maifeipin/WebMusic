@@ -24,6 +24,7 @@ import com.maifeipin.webmusic.core.player.VideoSortMode
 import com.maifeipin.webmusic.core.player.VideoWatchRecord
 import com.maifeipin.webmusic.core.player.VideoWatchRepository
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
+import com.maifeipin.webmusic.ui.navigation.MainNavStateStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,12 +71,15 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
     val watchRepository: VideoWatchRepository = VideoWatchRepository.create(application)
     val pinnedRepository: VideoPinnedDirectoryRepository = VideoPinnedDirectoryRepository.create(application)
+    private val navStateStore: MainNavStateStore = MainNavStateStore.create(application)
 
     private var tokenManager: TokenManager? = null
     private var boundScopeSignature: String? = null
 
-    // 导航栈
-    var navStack by mutableStateOf(VideoNavStack())
+    // 导航栈（默认从持久化记忆的视频二级页签启动：目录 / 列表 / 最近）
+    var navStack by mutableStateOf(
+        VideoNavStack(listOf(VideoRoute.Home(navStateStore.load().videoSubTab)))
+    )
         private set
 
     // 根扫描源目录列表
@@ -164,7 +168,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
                 clearRemoteData()
             } else {
                 if (prevHadUser) {
-                    navStack = VideoNavStack()
+                    navStack = VideoNavStack(listOf(VideoRoute.Home(navStateStore.load().videoSubTab)))
                     directoryState = null
                     rootSources = emptyList()
                     listVideos.clear()
@@ -211,7 +215,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
         directoryCoordinator.clearCaches()
         lazyLoadCoordinator.resetSession()
         clearRemoteData()
-        navStack = VideoNavStack()
+        navStack = VideoNavStack(listOf(VideoRoute.Home(navStateStore.load().videoSubTab)))
         directoryState = null
         boundScopeSignature = null
     }
@@ -301,6 +305,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectHomeTab(tab: VideoHomeTab) {
         directoryCoordinator.cancelDirectoryQueries()
+        navStateStore.saveVideoSub(tab)
         navStack = navStack.switchHomeTab(tab)
         directoryState = null
         val isAuth = tokenManager?.token?.isNotBlank() == true
@@ -357,6 +362,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun navigateToRoot() {
         directoryCoordinator.cancelDirectoryQueries()
+        navStateStore.saveVideoSub(VideoHomeTab.DIRECTORY)
         navStack = navStack.navigateToRoot()
         directoryState = null
         if (!lazyLoadCoordinator.hasLoadedRootSources && !isRootLoading) loadRootSources()
@@ -401,6 +407,7 @@ class VideoViewModel(application: Application) : AndroidViewModel(application) {
 
     fun jumpFromDirectorySearchToGlobalSearch(query: String) {
         listSearchQuery = query
+        navStateStore.saveVideoSub(VideoHomeTab.LIST)
         navStack = navStack.switchHomeTab(VideoHomeTab.LIST)
         directoryState = null
         refreshList(reset = true)

@@ -74,6 +74,7 @@ import com.google.common.util.concurrent.MoreExecutors
 import com.maifeipin.webmusic.core.lyrics.LyricLine
 import com.maifeipin.webmusic.core.lyrics.LyricsParser
 import com.maifeipin.webmusic.core.network.*
+import com.maifeipin.webmusic.core.player.AudioQueueWindowCoordinator
 import com.maifeipin.webmusic.core.player.PlaybackMode
 import com.maifeipin.webmusic.core.player.PlaybackTimeline
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
@@ -93,6 +94,7 @@ import com.maifeipin.webmusic.ui.components.CompactMediaBadges
 import com.maifeipin.webmusic.ui.components.MediaActionSheet
 import com.maifeipin.webmusic.ui.components.MediaCover
 import com.maifeipin.webmusic.ui.components.SongDetailsDialog
+import com.maifeipin.webmusic.ui.music.AudioDirectoryViewState
 import com.maifeipin.webmusic.ui.music.MusicDirectoryScreen
 import com.maifeipin.webmusic.ui.music.MusicDirectoryViewModel
 import com.maifeipin.webmusic.ui.music.OfflineMusicScreen
@@ -206,6 +208,10 @@ class MainActivity : ComponentActivity() {
     // 播放队列注入任务（快速连续点击时只保留最后一次）
     private var playQueueJob: Job? = null
 
+    // 轻量 ID 索引窗口化音频队列协调器（面向 13 万首级大曲库/目录/收藏/历史按需补充队列）
+    private val audioQueueWindow = AudioQueueWindowCoordinator()
+    private var queueExpandJob: Job? = null
+
     private var onTreeUriSelected: ((Uri) -> Unit)? = null
     private var onMultipleDocumentsSelected: ((List<Uri>) -> Unit)? = null
 
@@ -304,6 +310,39 @@ class MainActivity : ComponentActivity() {
                     onPlaySongFromList = { songList, index ->
                         playQueue(songList, index)
                     },
+                    onPlayDirectoryQueue = { dirState, startSongId ->
+                        playQueueFromIdSource(
+                            seedSongs = dirState.songs,
+                            startSongId = startSongId
+                        ) { api ->
+                            val q = dirState.searchQuery.trim().ifEmpty { null }
+                            api.getDirectoryIds(
+                                path = dirState.ref.normalizedPath,
+                                sourceId = dirState.ref.sourceId,
+                                recursive = dirState.recursive || q != null,
+                                mediaType = "audio",
+                                search = q,
+                                sortBy = "title",
+                                sortDirection = if (dirState.sortDescending) "desc" else "asc"
+                            )
+                        }
+                    },
+                    onPlayFavoritesQueue = { seedSongs, startSongId ->
+                        playQueueFromIdSource(
+                            seedSongs = seedSongs,
+                            startSongId = startSongId
+                        ) { api ->
+                            api.getFavoriteIds(mediaType = "audio")
+                        }
+                    },
+                    onPlayHistoryQueue = { seedSongs, startSongId ->
+                        playQueueFromIdSource(
+                            seedSongs = seedSongs,
+                            startSongId = startSongId
+                        ) { api ->
+                            api.getHistoryIds(mediaType = "audio")
+                        }
+                    },
                     onPlayNextSong = { song ->
                         playNextInQueue(song)
                     },
@@ -397,6 +436,7 @@ class MainActivity : ComponentActivity() {
                     } else {
                         lyricsState.value = emptyList()
                     }
+                    maybeExpandAudioQueueWindow(controller)
                 }
 
                 override fun onTimelineChanged(timeline: Timeline, reason: Int) {
@@ -484,6 +524,8 @@ class MainActivity : ComponentActivity() {
         PlaybackService.detachVideoPlayer()
         val controller = mediaController ?: return
         if (songList.isEmpty()) return
+        queueExpandJob?.cancel()
+        audioQueueWindow.reset()
         val currentSong = songList.getOrNull(startIndex)
         val audioList = songList.filter { !it.isVideo() }
         if (audioList.isEmpty()) return
@@ -501,35 +543,12 @@ class MainActivity : ComponentActivity() {
         // 快速连续点不同歌单时，只保留最后一次队列注入
         playQueueJob?.cancel()
         playQueueJob = lifecycleScope.launch {
-            val localPaths = withContext(Dispatchers.IO) {
-                runCatching {
-                    LocalSongDatabase.getInstance(this@MainActivity).getLocalPathsWithImports(
-                        LocalSongDatabase.computeServerHash(storageServerUrl),
-                        LocalSongDatabase.computeUserHash(username),
-                        audioList.map { it.id }
-                    )
-                }.getOrDefault(emptyMap())
-            }
-            // 库里有记录但文件已被清理或不可达时回退网络流
-            val verifiedLocalPaths = withContext(Dispatchers.IO) {
-                if (localPaths.isEmpty()) {
-                    emptyMap<Int, String>()
-                } else {
-                    localPaths.filterValues { path ->
-                        if (path.startsWith("content://")) {
-                            runCatching {
-                                contentResolver.openInputStream(Uri.parse(path))?.use { true } ?: false
-                            }.getOrDefault(false)
-                        } else {
-                            runCatching { File(path).exists() }.getOrDefault(false)
-                        }
-                    }
-                }
-            }
-
-            val mediaItems = audioList.map { song ->
-                buildQueueMediaItem(activeServerUrl, storageServerUrl, username, song, verifiedLocalPaths[song.id])
-            }
+            val mediaItems = buildQueueMediaItemsWithOfflinePreference(
+                audioList = audioList,
+                activeServerUrl = activeServerUrl,
+                storageServerUrl = storageServerUrl,
+                username = username
+            )
             PlaybackTimeline.onQueueBuilt()
 
             // 注入默认模式：保证首次播放默认享受列表循环
@@ -542,6 +561,198 @@ class MainActivity : ComponentActivity() {
             controller.play()
             syncQueueItems(controller)
             PlaybackTimeline.onPrepared()
+        }
+    }
+
+    /**
+     * 轻量 ID 索引窗口化起播（音乐目录 / 收藏 / 历史）：
+     * 1. 先获取完整有序音频 ID 索引（避免十万级 DTO/MediaItem 内存峰值）；
+     * 2. 仅按需水化初始活跃窗口（默认 80 首）并优先复用已加载页面的曲目元数据；
+     * 3. 切歌接近窗口头尾边界时由 [maybeExpandAudioQueueWindow] 无感按批补全；
+     * 4. 若弱网/离线导致 ID 索引拉取失败，自动降级为使用已加载种子列表起播，不中断体验。
+     */
+    private fun playQueueFromIdSource(
+        seedSongs: List<MediaFileDto>,
+        startSongId: Int?,
+        idLoader: suspend (WebMusicApi) -> List<Int>
+    ) {
+        PlaybackService.detachVideoPlayer()
+        val controller = mediaController ?: return
+        val audioSeeds = seedSongs.filter { !it.isVideo() }
+        val storageServerUrl = tokenManager.serverUrl
+        val activeServerUrl = tokenManager.activeServerUrl
+        val username = tokenManager.username
+
+        playQueueJob?.cancel()
+        queueExpandJob?.cancel()
+        audioQueueWindow.reset()
+
+        if (tokenManager.token.isNullOrBlank()) {
+            if (audioSeeds.isNotEmpty()) {
+                val idx = startSongId?.let { id -> audioSeeds.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+                playQueue(audioSeeds, idx)
+            }
+            return
+        }
+
+        playQueueJob = lifecycleScope.launch {
+            val orderedIds = withContext(Dispatchers.IO) {
+                runCatching {
+                    val api = WebMusicNetwork.createApi(tokenManager)
+                    idLoader(api)
+                }.getOrDefault(emptyList())
+            }
+
+            if (orderedIds.isEmpty()) {
+                if (audioSeeds.isNotEmpty()) {
+                    val idx = startSongId?.let { id -> audioSeeds.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+                    playQueue(audioSeeds, idx)
+                }
+                return@launch
+            }
+
+            val plan = audioQueueWindow.startSession(
+                orderedIds = orderedIds,
+                startSongId = startSongId,
+                seedSongs = audioSeeds
+            ) ?: return@launch
+
+            val missingIds = audioQueueWindow.missingMetadataIds(plan.windowIds)
+            val fetched = if (missingIds.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val api = WebMusicNetwork.createApi(tokenManager)
+                        api.getSongsByIds(missingIds)
+                    }.getOrDefault(emptyList())
+                }
+            } else {
+                emptyList()
+            }
+
+            if (plan.sessionVersion != audioQueueWindow.sessionVersion) return@launch
+
+            val windowSongs = audioQueueWindow.resolveOrderedSongs(plan.windowIds, fetched)
+            if (windowSongs.isEmpty()) {
+                if (audioSeeds.isNotEmpty()) {
+                    val idx = startSongId?.let { id -> audioSeeds.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+                    playQueue(audioSeeds, idx)
+                }
+                return@launch
+            }
+
+            val safeStartIdx = startSongId?.let { id ->
+                windowSongs.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+            } ?: plan.localStartIndex.coerceIn(0, windowSongs.lastIndex)
+
+            PlaybackTimeline.onClick(plan.totalCount)
+            val mediaItems = buildQueueMediaItemsWithOfflinePreference(
+                audioList = windowSongs,
+                activeServerUrl = activeServerUrl,
+                storageServerUrl = storageServerUrl,
+                username = username
+            )
+            if (plan.sessionVersion != audioQueueWindow.sessionVersion) return@launch
+
+            PlaybackTimeline.onQueueBuilt()
+            if (controller.repeatMode == Player.REPEAT_MODE_OFF && !controller.shuffleModeEnabled) {
+                controller.repeatMode = Player.REPEAT_MODE_ALL
+            }
+            controller.setMediaItems(mediaItems, safeStartIdx, 0L)
+            controller.prepare()
+            controller.play()
+            syncQueueItems(controller)
+            PlaybackTimeline.onPrepared()
+        }
+    }
+
+    /** 切歌接近窗口边界时按需水化下一批 / 上一批曲目并无感注入 ExoPlayer 队列。 */
+    private fun maybeExpandAudioQueueWindow(controller: MediaController) {
+        if (!audioQueueWindow.isActive || tokenManager.token.isNullOrBlank()) return
+        val plan = audioQueueWindow.planExpansionIfNeeded(
+            currentPlayerIndex = controller.currentMediaItemIndex,
+            currentPlayerItemCount = controller.mediaItemCount
+        ) ?: return
+
+        val storageServerUrl = tokenManager.serverUrl
+        val activeServerUrl = tokenManager.activeServerUrl
+        val username = tokenManager.username
+
+        queueExpandJob?.cancel()
+        queueExpandJob = lifecycleScope.launch {
+            try {
+                val missing = audioQueueWindow.missingMetadataIds(plan.ids)
+                val fetched = if (missing.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        val api = WebMusicNetwork.createApi(tokenManager)
+                        api.getSongsByIds(missing)
+                    }
+                } else {
+                    emptyList()
+                }
+                if (plan.sessionVersion != audioQueueWindow.sessionVersion) return@launch
+
+                val songs = audioQueueWindow.resolveOrderedSongs(plan.ids, fetched)
+                val mediaItems = if (songs.isNotEmpty()) {
+                    buildQueueMediaItemsWithOfflinePreference(
+                        audioList = songs,
+                        activeServerUrl = activeServerUrl,
+                        storageServerUrl = storageServerUrl,
+                        username = username
+                    )
+                } else {
+                    emptyList()
+                }
+                if (plan.sessionVersion != audioQueueWindow.sessionVersion) return@launch
+
+                val activeController = mediaController ?: return@launch
+                if (mediaItems.isNotEmpty()) {
+                    when (plan.direction) {
+                        AudioQueueWindowCoordinator.Direction.TAIL -> activeController.addMediaItems(mediaItems)
+                        AudioQueueWindowCoordinator.Direction.HEAD -> activeController.addMediaItems(0, mediaItems)
+                    }
+                }
+                audioQueueWindow.commitExpansion(plan)
+                syncQueueItems(activeController)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                audioQueueWindow.failExpansion(plan)
+            }
+        }
+    }
+
+    private suspend fun buildQueueMediaItemsWithOfflinePreference(
+        audioList: List<MediaFileDto>,
+        activeServerUrl: String,
+        storageServerUrl: String,
+        username: String?
+    ): List<MediaItem> {
+        val localPaths = withContext(Dispatchers.IO) {
+            runCatching {
+                LocalSongDatabase.getInstance(this@MainActivity).getLocalPathsWithImports(
+                    LocalSongDatabase.computeServerHash(storageServerUrl),
+                    LocalSongDatabase.computeUserHash(username),
+                    audioList.map { it.id }
+                )
+            }.getOrDefault(emptyMap())
+        }
+        val verifiedLocalPaths = withContext(Dispatchers.IO) {
+            if (localPaths.isEmpty()) {
+                emptyMap<Int, String>()
+            } else {
+                localPaths.filterValues { path ->
+                    if (path.startsWith("content://")) {
+                        runCatching {
+                            contentResolver.openInputStream(Uri.parse(path))?.use { true } ?: false
+                        }.getOrDefault(false)
+                    } else {
+                        runCatching { File(path).exists() }.getOrDefault(false)
+                    }
+                }
+            }
+        }
+        return audioList.map { song ->
+            buildQueueMediaItem(activeServerUrl, storageServerUrl, username, song, verifiedLocalPaths[song.id])
         }
     }
 
@@ -723,6 +934,9 @@ class MainActivity : ComponentActivity() {
     private fun clearPlaybackSession() {
         getSharedPreferences("upgrade_playback", MODE_PRIVATE).edit().clear().commit()
         lyricsJob?.cancel()
+        playQueueJob?.cancel()
+        queueExpandJob?.cancel()
+        audioQueueWindow.reset()
         mediaController?.let { controller ->
             controller.stop()
             controller.clearMediaItems()
@@ -791,6 +1005,18 @@ fun MainAppScreen(
     onRemoveQueueIndex: (Int) -> Unit = {},
     onClearSession: () -> Unit,
     onPlaySongFromList: (List<MediaFileDto>, Int) -> Unit,
+    onPlayDirectoryQueue: (AudioDirectoryViewState, Int?) -> Unit = { dir, startId ->
+        val idx = startId?.let { id -> dir.songs.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+        onPlaySongFromList(dir.songs, idx)
+    },
+    onPlayFavoritesQueue: (List<MediaFileDto>, Int?) -> Unit = { list, startId ->
+        val idx = startId?.let { id -> list.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+        onPlaySongFromList(list, idx)
+    },
+    onPlayHistoryQueue: (List<MediaFileDto>, Int?) -> Unit = { list, startId ->
+        val idx = startId?.let { id -> list.indexOfFirst { it.id == id }.takeIf { it >= 0 } } ?: 0
+        onPlaySongFromList(list, idx)
+    },
     onPlayNextSong: (MediaFileDto) -> Unit = {},
     onLyricsUpdated: (Int, String) -> Unit,
     onSelectFolderToImport: ((Uri) -> Unit) -> Unit = {},
@@ -1064,13 +1290,13 @@ fun MainAppScreen(
     var playlistPendingDelete by remember { mutableStateOf<PlaylistSummaryDto?>(null) }
     var isDeletingPlaylist by remember { mutableStateOf(false) }
 
-    // 播放历史状态（真分页加载，彻底消除 100 条截断）
+    // 播放历史状态（真分页加载，按 mediaFileId 去重以匹配服务端 Upsert 语义）
     var historyState by remember { mutableStateOf(PagedListState<HistoryItem>()) }
     val historyCoordinator = remember(scope) {
         PagedCollectionCoordinator<HistoryItem>(
             scope = scope,
             pageSize = 50,
-            keySelector = { "${it.mediaFileId}_${it.playedAt.orEmpty()}" },
+            keySelector = { it.mediaFileId },
             errorPrefix = "加载播放历史失败",
             fetcher = { page, size ->
                 val api = WebMusicNetwork.createApi(tokenManager)
@@ -1089,9 +1315,9 @@ fun MainAppScreen(
         if (tokenManager.token == null) return
         val wasFav = favoriteSongIds.contains(songId)
         favoriteSongIds = if (wasFav) favoriteSongIds - songId else favoriteSongIds + songId
-        if (wasFav) {
-            favoritesCoordinator.removeLocalWhere { it.mediaFileId == songId }
-        }
+        val removalSnapshot = if (wasFav) {
+            favoritesCoordinator.removeLocalReturningSnapshot { it.mediaFileId == songId }
+        } else null
         scope.launch {
             try {
                 val api = WebMusicNetwork.createApi(tokenManager)
@@ -1099,8 +1325,14 @@ fun MainAppScreen(
                     api.toggleFavorite(songId)
                 }
             } catch (e: Exception) {
-                // 失败回滚
+                // 失败完整回滚：恢复收藏 ID、原列表条目、原位置与总数
                 favoriteSongIds = if (wasFav) favoriteSongIds + songId else favoriteSongIds - songId
+                removalSnapshot?.let { favoritesCoordinator.restoreRemoved(it) }
+                Toast.makeText(
+                    context,
+                    "收藏操作失败，已恢复原状态：${e.message ?: "网络异常"}",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
@@ -1147,7 +1379,11 @@ fun MainAppScreen(
         if (forceRefresh) historyCoordinator.refresh() else historyCoordinator.loadFirstPageIfNeeded()
     }
 
-    // 播放满 3 秒自动记录历史
+    // 播放满 3 秒自动记录历史，成功后实时将对应曲目移至最近播放顶部（避免重复记录，保留合理滚动位置）
+    val updatedCoverUrls = remember { mutableStateMapOf<Int, String>() }
+    val knownSongDetails = remember { mutableStateMapOf<Int, MediaFileDto>() }
+    var offlineSongs by remember { mutableStateOf<List<DownloadedSong>>(emptyList()) }
+
     LaunchedEffect(currentMediaItem?.mediaId, isPlaying) {
         if (isPlaying && currentMediaItem != null && tokenManager.token != null) {
             val songId = currentMediaItem.mediaId.toIntOrNull()
@@ -1156,8 +1392,43 @@ fun MainAppScreen(
                 if (isActive && isPlaying && currentMediaItem.mediaId.toIntOrNull() == songId) {
                     try {
                         val api = WebMusicNetwork.createApi(tokenManager)
-                        withContext(Dispatchers.IO) {
+                        val resp = withContext(Dispatchers.IO) {
                             api.recordHistory(songId)
+                        }
+                        if (resp.isSuccessful && historyState.hasLoadedOnce) {
+                            val rich = knownSongDetails[songId]
+                                ?: mediaList.firstOrNull { it.id == songId }
+                                ?: favoritesState.items.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
+                                ?: historyState.items.firstNotNullOfOrNull { it.mediaFile?.takeIf { m -> m.id == songId }?.toMediaFileDto() }
+                                ?: offlineSongs.firstOrNull { it.id == songId }?.toMediaFileDto()
+                            val mediaEntry = UserMediaItem(
+                                id = songId,
+                                scanSourceId = rich?.scanSourceId,
+                                parentPath = rich?.parentPath,
+                                title = currentMediaItem.mediaMetadata.title?.toString() ?: rich?.title,
+                                artist = currentMediaItem.mediaMetadata.artist?.toString() ?: rich?.artist,
+                                album = currentMediaItem.mediaMetadata.albumTitle?.toString() ?: rich?.album,
+                                genre = rich?.genre,
+                                duration = rich?.duration,
+                                totalSeconds = rich?.totalSeconds,
+                                filePath = rich?.filePath,
+                                coverArt = currentMediaItem.mediaMetadata.artworkUri?.toString() ?: rich?.coverArt,
+                                mediaType = rich?.mediaType ?: "audio",
+                                sizeBytes = rich?.sizeBytes,
+                                container = rich?.container,
+                                audioCodec = rich?.audioCodec,
+                                bitrateKbps = rich?.bitrateKbps,
+                                sampleRateHz = rich?.sampleRateHz,
+                                bitDepth = rich?.bitDepth,
+                                channels = rich?.channels
+                            )
+                            historyCoordinator.moveOrInsertAtTop(
+                                HistoryItem(
+                                    mediaFileId = songId,
+                                    playedAt = System.currentTimeMillis().toString(),
+                                    mediaFile = mediaEntry
+                                )
+                            )
                         }
                     } catch (e: Exception) {
                     }
@@ -1223,9 +1494,6 @@ fun MainAppScreen(
         }
     }
 
-    val updatedCoverUrls = remember { mutableStateMapOf<Int, String>() }
-    val knownSongDetails = remember { mutableStateMapOf<Int, MediaFileDto>() }
-    var offlineSongs by remember { mutableStateOf<List<DownloadedSong>>(emptyList()) }
     val currentSongDto = remember(
         currentMediaItem,
         knownSongDetails.size,
@@ -1470,9 +1738,11 @@ fun MainAppScreen(
                                 },
                                 placeholder = {
                                     Text(
-                                        if (totalSongs > 0) "搜索全库 $totalSongs 首音乐、歌手、专辑、流派..."
+                                        text = if (totalSongs > 0) "搜索全库 $totalSongs 首音乐、歌手、专辑、流派..."
                                         else "搜索音乐、歌手、专辑、流派...",
-                                        fontSize = 13.sp
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 },
                                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
@@ -1686,7 +1956,11 @@ fun MainAppScreen(
                             val shouldLoadMore = remember {
                                 derivedStateOf {
                                     val lastVisibleIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                                    lastVisibleIndex >= mediaList.size - 5 && !isLoading && !isDebouncingSearch && mediaList.size < totalSongs
+                                    lastVisibleIndex >= mediaList.size - 5 &&
+                                        !isLoading &&
+                                        !isDebouncingSearch &&
+                                        libraryError == null &&
+                                        mediaList.size < totalSongs
                                 }
                             }
 
@@ -1727,8 +2001,19 @@ fun MainAppScreen(
                                         InlineErrorBanner(
                                             message = err,
                                             onRetry = {
-                                                val version = ++queryVersion
-                                                executeQuery(1, searchQuery, append = false, version)
+                                                if (mediaList.isNotEmpty() && mediaList.size < totalSongs) {
+                                                    val version = queryVersion
+                                                    executeQuery(
+                                                        page = currentPage + 1,
+                                                        search = confirmedQuery,
+                                                        append = true,
+                                                        targetVersion = version,
+                                                        criteriaOverride = confirmedAudioCriteria
+                                                    )
+                                                } else {
+                                                    val version = ++queryVersion
+                                                    executeQuery(1, searchQuery, append = false, version)
+                                                }
                                             }
                                         )
                                     }
@@ -1839,9 +2124,9 @@ fun MainAppScreen(
                                 offlineRefreshTrigger = offlineRefreshTrigger,
                                 downloadStates = downloadStates,
                                 updatedCoverUrls = updatedCoverUrls,
-                                onPlaySongFromList = { songs, idx ->
-                                    songs.forEach { knownSongDetails[it.id] = it }
-                                    onPlaySongFromList(songs, idx)
+                                onPlayDirectoryQueue = { dirState, startSongId ->
+                                    dirState.songs.forEach { knownSongDetails[it.id] = it }
+                                    onPlayDirectoryQueue(dirState, startSongId)
                                 },
                                 onToggleFavorite = { toggleFavorite(it) },
                                 onCancelDownload = { song ->
@@ -1954,6 +2239,14 @@ fun MainAppScreen(
                         onPlayAudioFromList = { songs, idx ->
                             songs.forEach { knownSongDetails[it.id] = it }
                             onPlaySongFromList(songs, idx)
+                        },
+                        onPlayFavoritesQueue = { seedSongs, startSongId ->
+                            seedSongs.forEach { knownSongDetails[it.id] = it }
+                            onPlayFavoritesQueue(seedSongs, startSongId)
+                        },
+                        onPlayHistoryQueue = { seedSongs, startSongId ->
+                            seedSongs.forEach { knownSongDetails[it.id] = it }
+                            onPlayHistoryQueue(seedSongs, startSongId)
                         },
                         onPlayVideo = { mv, all, ctx ->
                             if (isPlaying) onPlayPauseClick()
