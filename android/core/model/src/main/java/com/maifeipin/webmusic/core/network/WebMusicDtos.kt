@@ -383,3 +383,69 @@ data class UpdateMediaCoverBody(
 
 data class AiStatusDto(val available: Boolean = false)
 
+// ==================== 阶段 3.2A：实时「发现」NAS 文件系统 DTO ====================
+
+data class DiscoverFileItemDto(
+    val name: String = "",
+    val type: String = "", // "Source" | "Directory" | "File"
+    val path: String = "",
+    val sourceId: Int = 0,
+    val sizeBytes: Long? = null,
+    val lastModifiedUtc: String? = null,
+    val mediaType: String = "other", // "folder" | "video" | "audio" | "other"
+    val mediaId: Int? = null,
+    val isPendingMetadata: Boolean = false,
+    val durationSeconds: Double? = null,
+    val isZeroSize: Boolean = false
+) {
+    fun isSource(): Boolean = type.equals("Source", ignoreCase = true)
+    fun isDirectory(): Boolean = type.equals("Directory", ignoreCase = true) || isSource() || mediaType.equals("folder", ignoreCase = true)
+    fun isVideoFile(): Boolean = !isDirectory() && mediaType.equals("video", ignoreCase = true)
+    fun isAudioFile(): Boolean = !isDirectory() && mediaType.equals("audio", ignoreCase = true)
+    fun isPlayableMedia(): Boolean = isVideoFile() || isAudioFile()
+    fun isIndexed(): Boolean = (mediaId ?: 0) > 0
+}
+
+data class PreparePlayRequest(
+    val sourceId: Int,
+    val path: String,
+    val sizeBytes: Long? = null
+)
+
+data class PreparePlayResponse(
+    val media: MediaFileDto? = null,
+    val wasNewlyRegistered: Boolean = false,
+    val isPendingMetadata: Boolean = false
+)
+
+data class SyncDirectoryRequest(
+    val sourceId: Int,
+    val path: String = "",
+    val maxFiles: Int = 500
+)
+
+data class SyncDirectoryResponse(
+    val registeredCount: Int = 0,
+    val alreadyIndexedCount: Int = 0,
+    val skippedCount: Int = 0,
+    val totalMediaCount: Int = 0,
+    val backfillQueuedCount: Int = 0
+)
+
+data class BackfillPriorityRequest(
+    val mediaFileId: Int,
+    val playedSeconds: Double
+)
+
+data class CreateFileShareRequest(
+    val sourceId: Int,
+    val path: String,
+    val expiresInHours: Int = 24
+)
+
+data class CreateFileShareResponse(
+    val shareToken: String = "",
+    val expiresAt: Long = 0L
+)
+
+

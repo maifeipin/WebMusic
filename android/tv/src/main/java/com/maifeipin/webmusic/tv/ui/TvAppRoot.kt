@@ -174,6 +174,7 @@ fun TvAppRoot(
                         },
                         onProgressSaved = {
                             host.library.videoViewModel.refreshLocalStores(resolveNextUp = false)
+                            host.video.onPlaybackProgressHeartbeat()
                         },
                         onWatchCompletionChanged = {
                             host.library.videoViewModel.refreshLocalStores(resolveNextUp = true)

@@ -2,6 +2,7 @@ package com.maifeipin.webmusic.ui.host
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +45,10 @@ import com.maifeipin.webmusic.ui.OidcCallbackUiState
 import com.maifeipin.webmusic.ui.components.PlaybackQueueItem
 import com.maifeipin.webmusic.ui.directory.DirectoryBrowserViewModel
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
+import com.maifeipin.webmusic.ui.discover.DeferredDiscoverMediaTarget
+import com.maifeipin.webmusic.ui.discover.DiscoverDeferredPlaylistPlan
+import com.maifeipin.webmusic.ui.discover.DiscoverPlaylistPlanner
+import com.maifeipin.webmusic.ui.discover.DiscoverViewModel
 import com.maifeipin.webmusic.ui.mine.PageFetchResult
 import com.maifeipin.webmusic.ui.mine.PagedCollectionCoordinator
 import com.maifeipin.webmusic.ui.mine.PagedListState
@@ -52,8 +57,10 @@ import com.maifeipin.webmusic.ui.music.MusicDirectoryViewModel
 import com.maifeipin.webmusic.ui.video.VideoViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
@@ -341,7 +348,8 @@ class HostAudioPlaybackState(
 class HostVideoSessionState(
     private val context: Context,
     private val tokenManager: TokenManager,
-    private val videoViewModel: VideoViewModel
+    private val videoViewModel: VideoViewModel,
+    private val scope: CoroutineScope
 ) {
     var activeSong by mutableStateOf<MediaFileDto?>(null)
         private set
@@ -353,6 +361,42 @@ class HostVideoSessionState(
         private set
     var startFromBeginning by mutableStateOf(false)
         private set
+    var isResolvingDeferredEpisode by mutableStateOf(false)
+        private set
+
+    // 「发现」按需逐集登记会话状态：仅对当前集/下一集/用户点击集调用 prepare-play，绝不批量登记整季
+    private var deferredTargetsById: MutableMap<Int, DeferredDiscoverMediaTarget> = LinkedHashMap()
+    private var deferredResolver: (suspend (DeferredDiscoverMediaTarget) -> Result<MediaFileDto>)? = null
+    private var playbackExitCallback: ((mediaId: Int, playedSeconds: Double) -> Unit)? = null
+    private var activeDiscoveredMediaId: Int? = null
+    private var activeDiscoveredStartedAtMs: Long = 0L
+    private var sessionNonce: Long = 0L
+    private val inFlightDeferred = LinkedHashMap<Int, Deferred<Result<MediaFileDto>>>()
+    private var selectEpisodeJob: Job? = null
+
+    private fun flushDiscoveredPlaybackExit() {
+        val mediaId = activeDiscoveredMediaId ?: return
+        val cb = playbackExitCallback
+        val elapsedSec = if (activeDiscoveredStartedAtMs > 0L) {
+            ((SystemClock.elapsedRealtime() - activeDiscoveredStartedAtMs).coerceAtLeast(0L)) / 1000.0
+        } else 0.0
+        activeDiscoveredMediaId = null
+        activeDiscoveredStartedAtMs = 0L
+        if (mediaId > 0 && cb != null) {
+            cb(mediaId, elapsedSec)
+        }
+    }
+
+    private fun clearDiscoverSessionHooks() {
+        selectEpisodeJob?.cancel()
+        selectEpisodeJob = null
+        inFlightDeferred.values.forEach { it.cancel() }
+        inFlightDeferred.clear()
+        deferredTargetsById.clear()
+        deferredResolver = null
+        playbackExitCallback = null
+        isResolvingDeferredEpisode = false
+    }
 
     fun openVideo(
         song: MediaFileDto,
@@ -360,6 +404,58 @@ class HostVideoSessionState(
         explicitLocalPath: String? = null,
         playbackContext: VideoPlaybackContext = VideoPlaybackContext.forMediaItem(song),
         startFromBeginning: Boolean = false
+    ) {
+        flushDiscoveredPlaybackExit()
+        clearDiscoverSessionHooks()
+        sessionNonce++
+        openVideoInternal(
+            song = song,
+            candidates = candidates,
+            explicitLocalPath = explicitLocalPath,
+            playbackContext = playbackContext,
+            startFromBeginning = startFromBeginning
+        )
+    }
+
+    /**
+     * 打开「发现」实时文件播放计划（P0-4 / P1-3）：
+     * - activeSong 已拿到正式 mediaId，直接走现有 /api/media/stream/{id} 双内核播放器；
+     * - 同目录其余未入库视频仅作负 ID 占位，临近片尾或用户选集时按需登记唯一单集；
+     * - 切集或退出时按实际观看时长通知后端提升回填优先级（≥30s）。
+     */
+    fun openDiscoveredVideoPlan(
+        plan: DiscoverDeferredPlaylistPlan,
+        onResolveDeferred: suspend (DeferredDiscoverMediaTarget) -> Result<MediaFileDto>,
+        onPlaybackExited: (mediaId: Int, playedSeconds: Double) -> Unit
+    ) {
+        flushDiscoveredPlaybackExit()
+        clearDiscoverSessionHooks()
+        sessionNonce++
+        deferredTargetsById.putAll(plan.deferredTargetsById)
+        deferredResolver = onResolveDeferred
+        playbackExitCallback = onPlaybackExited
+        activeDiscoveredMediaId = plan.activeSong.id
+        activeDiscoveredStartedAtMs = SystemClock.elapsedRealtime()
+        openVideoInternal(
+            song = plan.activeSong,
+            candidates = plan.playlist,
+            explicitLocalPath = null,
+            playbackContext = VideoPlaybackContext(
+                source = VideoPlaybackSource.PLAYLIST,
+                sourceId = plan.activeSong.scanSourceId,
+                directoryPath = plan.activeSong.parentPath,
+                directoryDisplayName = "发现"
+            ),
+            startFromBeginning = false
+        )
+    }
+
+    private fun openVideoInternal(
+        song: MediaFileDto,
+        candidates: List<MediaFileDto>,
+        explicitLocalPath: String?,
+        playbackContext: VideoPlaybackContext,
+        startFromBeginning: Boolean
     ) {
         val localPath = explicitLocalPath ?: run {
             val downloaded = OfflineDownloadManager.getDownloadedSong(
@@ -388,11 +484,112 @@ class HostVideoSessionState(
         }
     }
 
+    private fun getOrStartDeferredResolution(
+        target: DeferredDiscoverMediaTarget,
+        expectedNonce: Long
+    ): Deferred<Result<MediaFileDto>>? {
+        val resolver = deferredResolver ?: return null
+        val existing = inFlightDeferred[target.placeholderId]
+        if (existing != null && !existing.isCancelled) return existing
+        val job = scope.async {
+            val res = resolver(target)
+            res.onSuccess { resolved ->
+                if (sessionNonce == expectedNonce) {
+                    deferredTargetsById.remove(target.placeholderId)
+                    activePlaylist = activePlaylist.map { entry ->
+                        if (entry.id == target.placeholderId) resolved else entry
+                    }
+                }
+            }
+            inFlightDeferred.remove(target.placeholderId)
+            res
+        }
+        inFlightDeferred[target.placeholderId] = job
+        return job
+    }
+
+    /**
+     * 播放器周期保存进度时触发：若当前正播的「发现」剧集已临近片尾（剩余 ≤45 秒或进度 ≥85%），
+     * 静默按需预登记「仅下一集」（1 次 prepare-play），避免完播连播卡顿，且绝不预登记其余未入库集。
+     */
+    fun onPlaybackProgressHeartbeat() {
+        val current = activeSong ?: return
+        if (deferredTargetsById.isEmpty() || deferredResolver == null) return
+        val record = videoViewModel.watchRecordsById[current.id] ?: return
+        val dur = record.durationMs
+        if (dur <= 0L) return
+        val remaining = dur - record.positionMs
+        val ratio = record.positionMs.toFloat() / dur.toFloat()
+        if (remaining <= 45_000L || ratio >= 0.85f) {
+            preRegisterNextDeferredEpisodeIfNeeded()
+        }
+    }
+
+    fun preRegisterNextDeferredEpisodeIfNeeded() {
+        val current = activeSong ?: return
+        val nextTarget = DiscoverPlaylistPlanner.findNextDeferredTarget(
+            currentSongId = current.id,
+            playlist = activePlaylist,
+            deferredTargetsById = deferredTargetsById
+        ) ?: return
+        getOrStartDeferredResolution(nextTarget, sessionNonce)
+    }
+
     fun selectEpisode(next: MediaFileDto) {
         val ctx = activeContext ?: VideoPlaybackContext.forMediaItem(next)
-        openVideo(
+        if (next.id < 0) {
+            val target = deferredTargetsById[next.id]
+            if (target == null) {
+                Toast.makeText(context, "该剧集尚未登记完成，请重试", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val expectedNonce = sessionNonce
+            selectEpisodeJob?.cancel()
+            selectEpisodeJob = scope.launch {
+                isResolvingDeferredEpisode = true
+                val res = getOrStartDeferredResolution(target, expectedNonce)?.await()
+                isResolvingDeferredEpisode = false
+                if (sessionNonce != expectedNonce || res == null) return@launch
+                res.onSuccess { resolved ->
+                    flushDiscoveredPlaybackExit()
+                    activeDiscoveredMediaId = resolved.id
+                    activeDiscoveredStartedAtMs = SystemClock.elapsedRealtime()
+                    openVideoInternal(
+                        song = resolved,
+                        candidates = activePlaylist,
+                        explicitLocalPath = null,
+                        playbackContext = ctx,
+                        startFromBeginning = false
+                    )
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        "登记下一集失败：${err.message ?: "请检查网络"}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            return
+        }
+
+        if (playbackExitCallback != null) {
+            flushDiscoveredPlaybackExit()
+            activeDiscoveredMediaId = next.id
+            activeDiscoveredStartedAtMs = SystemClock.elapsedRealtime()
+            openVideoInternal(
+                song = next,
+                candidates = activePlaylist,
+                explicitLocalPath = null,
+                playbackContext = ctx,
+                startFromBeginning = false
+            )
+            return
+        }
+
+        openVideoInternal(
             song = next,
             candidates = activePlaylist,
+            explicitLocalPath = null,
             playbackContext = ctx,
             startFromBeginning = false
         )
@@ -405,6 +602,9 @@ class HostVideoSessionState(
     }
 
     fun dismiss() {
+        flushDiscoveredPlaybackExit()
+        clearDiscoverSessionHooks()
+        sessionNonce++
         activeSong = null
         activeLocalPath = null
         activePlaylist = emptyList()
@@ -440,6 +640,7 @@ class HostLibraryState(
     val videoViewModel: VideoViewModel,
     val musicDirectoryViewModel: MusicDirectoryViewModel,
     val directoryBrowserViewModel: DirectoryBrowserViewModel,
+    val discoverViewModel: DiscoverViewModel,
     val updateController: UpdateController,
     private val tokenManager: TokenManager,
     private val scope: CoroutineScope,
@@ -728,6 +929,7 @@ class HostLibraryState(
         videoViewModel.onSessionCleared()
         musicDirectoryViewModel.onSessionCleared()
         directoryBrowserViewModel.onSessionCleared()
+        discoverViewModel.onSessionCleared()
     }
 }
 
@@ -751,6 +953,7 @@ fun rememberWebMusicHostState(
     videoViewModel: VideoViewModel,
     musicDirectoryViewModel: MusicDirectoryViewModel,
     directoryBrowserViewModel: DirectoryBrowserViewModel,
+    discoverViewModel: DiscoverViewModel,
     updateController: UpdateController,
     audioPlayback: HostAudioPlaybackState,
     oidcCallbackStateProvider: () -> OidcCallbackUiState,
@@ -762,11 +965,12 @@ fun rememberWebMusicHostState(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val host = remember(tokenManager, videoViewModel, musicDirectoryViewModel, directoryBrowserViewModel, updateController, audioPlayback) {
+    val host = remember(tokenManager, videoViewModel, musicDirectoryViewModel, directoryBrowserViewModel, discoverViewModel, updateController, audioPlayback) {
         val library = HostLibraryState(
             videoViewModel = videoViewModel,
             musicDirectoryViewModel = musicDirectoryViewModel,
             directoryBrowserViewModel = directoryBrowserViewModel,
+            discoverViewModel = discoverViewModel,
             updateController = updateController,
             tokenManager = tokenManager,
             scope = scope,
@@ -775,7 +979,8 @@ fun rememberWebMusicHostState(
         val video = HostVideoSessionState(
             context = context,
             tokenManager = tokenManager,
-            videoViewModel = videoViewModel
+            videoViewModel = videoViewModel,
+            scope = scope
         )
         val auth = HostAuthState(
             tokenManager = tokenManager,
@@ -796,6 +1001,7 @@ fun rememberWebMusicHostState(
                 videoViewModel.bind(tokenManager, isVideoTabActive = true)
                 musicDirectoryViewModel.bind(tokenManager, directoryTabActive = false)
                 directoryBrowserViewModel.bind(tokenManager)
+                discoverViewModel.bind(tokenManager)
             }
         )
         WebMusicHostState(
@@ -830,6 +1036,7 @@ fun rememberWebMusicHostState(
                 directoryTabActive = false
             )
             host.library.directoryBrowserViewModel.bind(host.auth.tokenManager)
+            host.library.discoverViewModel.bind(host.auth.tokenManager)
             if (host.auth.isAuthenticated) {
                 host.library.loadFavoriteIds()
                 host.library.refreshOfflineSongs()

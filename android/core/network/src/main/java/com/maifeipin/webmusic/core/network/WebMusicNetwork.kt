@@ -223,6 +223,35 @@ interface WebMusicApi {
     suspend fun deletePlaylist(
         @Path("id") id: Int
     ): retrofit2.Response<Unit>
+
+    // --- 阶段 3.2A：实时「发现」NAS 文件系统与分享 ---
+    @GET("api/files/browse")
+    suspend fun browseLiveFiles(
+        @Query("sourceId") sourceId: Int? = null,
+        @Query("path") path: String = "",
+        @Query("sortBy") sortBy: String? = null,
+        @Query("sortDirection") sortDirection: String? = null
+    ): List<DiscoverFileItemDto>
+
+    @POST("api/files/prepare-play")
+    suspend fun preparePlay(
+        @Body req: PreparePlayRequest
+    ): PreparePlayResponse
+
+    @POST("api/files/sync-directory")
+    suspend fun syncLiveDirectory(
+        @Body req: SyncDirectoryRequest
+    ): SyncDirectoryResponse
+
+    @POST("api/files/backfill-priority")
+    suspend fun boostBackfillPriority(
+        @Body req: BackfillPriorityRequest
+    ): retrofit2.Response<Unit>
+
+    @POST("api/files/share")
+    suspend fun createFileShare(
+        @Body req: CreateFileShareRequest
+    ): CreateFileShareResponse
 }
 
 object SessionAuthEvents {

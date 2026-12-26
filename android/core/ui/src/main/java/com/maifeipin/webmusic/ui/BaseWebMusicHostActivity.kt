@@ -6,6 +6,7 @@ import android.net.Uri
 import android.widget.Toast
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -86,6 +87,10 @@ import com.maifeipin.webmusic.ui.directory.DirectoryBrowserViewModel
 import com.maifeipin.webmusic.ui.directory.DirectoryContentViewMode
 import com.maifeipin.webmusic.ui.directory.DirectoryMediaFilter
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
+import com.maifeipin.webmusic.ui.discover.DeferredDiscoverMediaTarget
+import com.maifeipin.webmusic.ui.discover.DiscoverDeferredPlaylistPlan
+import com.maifeipin.webmusic.ui.discover.DiscoverPlaylistPlanner
+import com.maifeipin.webmusic.ui.discover.DiscoverViewModel
 import com.maifeipin.webmusic.ui.video.VideoTabContainer
 import com.maifeipin.webmusic.ui.video.VideoViewModel
 import com.maifeipin.webmusic.ui.navigation.MainBottomNavBar
@@ -143,8 +148,10 @@ import java.io.File
 import com.maifeipin.webmusic.core.update.AppUpdateManager
 import com.maifeipin.webmusic.core.update.UpdateController
 import com.maifeipin.webmusic.ui.components.UpdateDialogHost
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -216,6 +223,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                 videoViewModel = host.library.videoViewModel,
                 musicDirectoryViewModel = host.library.musicDirectoryViewModel,
                 directoryBrowserViewModel = host.library.directoryBrowserViewModel,
+                discoverViewModel = host.library.discoverViewModel,
                 updateController = host.library.updateController,
                 oidcCallbackState = host.auth.oidcCallbackState,
                 onOidcCallbackReset = host.auth.onOidcCallbackReset,
@@ -255,6 +263,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
     private lateinit var videoViewModel: VideoViewModel
     private lateinit var musicDirectoryViewModel: MusicDirectoryViewModel
     private lateinit var directoryBrowserViewModel: DirectoryBrowserViewModel
+    private lateinit var discoverViewModel: DiscoverViewModel
     private lateinit var updateController: UpdateController
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
@@ -317,6 +326,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
         videoViewModel = ViewModelProvider(this)[VideoViewModel::class.java]
         musicDirectoryViewModel = ViewModelProvider(this)[MusicDirectoryViewModel::class.java]
         directoryBrowserViewModel = ViewModelProvider(this)[DirectoryBrowserViewModel::class.java]
+        discoverViewModel = ViewModelProvider(this)[DiscoverViewModel::class.java]
         if (supportsOidcAppLinks) captureOidcRedirectIntent(intent)
         updateController = UpdateController(this, tokenManager, lifecycleScope) {
             PlaybackService.saveForUpdate()
@@ -440,6 +450,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
                 videoViewModel = videoViewModel,
                 musicDirectoryViewModel = musicDirectoryViewModel,
                 directoryBrowserViewModel = directoryBrowserViewModel,
+                discoverViewModel = discoverViewModel,
                 updateController = updateController,
                 audioPlayback = audioPlayback,
                 oidcCallbackStateProvider = { oidcAuthViewModel.uiState.value },
@@ -852,6 +863,7 @@ fun MainAppScreen(
     videoViewModel: VideoViewModel,
     musicDirectoryViewModel: MusicDirectoryViewModel,
     directoryBrowserViewModel: DirectoryBrowserViewModel? = null,
+    discoverViewModel: DiscoverViewModel? = null,
     updateController: UpdateController,
     oidcCallbackState: OidcCallbackUiState = OidcCallbackUiState.Idle,
     onOidcCallbackReset: () -> Unit = {},
@@ -982,6 +994,7 @@ fun MainAppScreen(
             directoryTabActive = (selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.DIRECTORY)
         )
         directoryBrowserViewModel?.bind(tokenManager)
+        discoverViewModel?.bind(tokenManager)
     }
     // 仅在真正进入「视频」一级页时按需懒加载当前子页（目录/列表分别首次进入才拉取，音乐/我的页零视频请求）
     LaunchedEffect(selectedRootTab, tokenManager.token) {
@@ -1003,7 +1016,38 @@ fun MainAppScreen(
     var activeVideoContext by remember { mutableStateOf<VideoPlaybackContext?>(null) }
     var activeVideoStartFromBeginning by remember { mutableStateOf(false) }
 
-    fun openVideo(
+    // 手机端「发现」按需逐集登记会话状态（与 TV 共享同一语义）
+    val mobileDeferredTargets = remember { LinkedHashMap<Int, DeferredDiscoverMediaTarget>() }
+    val mobileInFlightDeferred = remember { LinkedHashMap<Int, Deferred<Result<MediaFileDto>>>() }
+    var mobileDeferredResolver by remember { mutableStateOf<(suspend (DeferredDiscoverMediaTarget) -> Result<MediaFileDto>)?>(null) }
+    var mobileDiscoverExitCallback by remember { mutableStateOf<((Int, Double) -> Unit)?>(null) }
+    var mobileDiscoveredMediaId by remember { mutableStateOf<Int?>(null) }
+    var mobileDiscoveredStartedAtMs by remember { mutableLongStateOf(0L) }
+    var mobileVideoSessionNonce by remember { mutableLongStateOf(0L) }
+    var mobileSelectEpisodeJob by remember { mutableStateOf<Job?>(null) }
+
+    fun flushMobileDiscoverExit() {
+        val mid = mobileDiscoveredMediaId ?: return
+        val cb = mobileDiscoverExitCallback
+        val elapsedSec = if (mobileDiscoveredStartedAtMs > 0L) {
+            ((SystemClock.elapsedRealtime() - mobileDiscoveredStartedAtMs).coerceAtLeast(0L)) / 1000.0
+        } else 0.0
+        mobileDiscoveredMediaId = null
+        mobileDiscoveredStartedAtMs = 0L
+        if (mid > 0 && cb != null) cb(mid, elapsedSec)
+    }
+
+    fun clearMobileDiscoverHooks() {
+        mobileSelectEpisodeJob?.cancel()
+        mobileSelectEpisodeJob = null
+        mobileInFlightDeferred.values.forEach { it.cancel() }
+        mobileInFlightDeferred.clear()
+        mobileDeferredTargets.clear()
+        mobileDeferredResolver = null
+        mobileDiscoverExitCallback = null
+    }
+
+    fun openVideoInternal(
         song: MediaFileDto,
         candidates: List<MediaFileDto>,
         explicitLocalPath: String? = null,
@@ -1034,6 +1078,89 @@ fun MainAppScreen(
             }
             else -> VideoEpisodeSorter.buildSameDirectoryPlaylist(song, candidates)
                 .let { if (playbackContext.sortDescending) it.reversed() else it }
+        }
+    }
+
+    fun openVideo(
+        song: MediaFileDto,
+        candidates: List<MediaFileDto>,
+        explicitLocalPath: String? = null,
+        playbackContext: VideoPlaybackContext = VideoPlaybackContext.forMediaItem(song),
+        startFromBeginning: Boolean = false
+    ) {
+        flushMobileDiscoverExit()
+        clearMobileDiscoverHooks()
+        mobileVideoSessionNonce++
+        openVideoInternal(song, candidates, explicitLocalPath, playbackContext, startFromBeginning)
+    }
+
+    fun startMobileDeferredResolution(
+        target: DeferredDiscoverMediaTarget,
+        expectedNonce: Long
+    ): Deferred<Result<MediaFileDto>>? {
+        val resolver = mobileDeferredResolver ?: return null
+        val existing = mobileInFlightDeferred[target.placeholderId]
+        if (existing != null && !existing.isCancelled) return existing
+        val job = scope.async {
+            val res = resolver(target)
+            res.onSuccess { resolved ->
+                if (mobileVideoSessionNonce == expectedNonce) {
+                    mobileDeferredTargets.remove(target.placeholderId)
+                    activeVideoPlaylist = activeVideoPlaylist.map { e ->
+                        if (e.id == target.placeholderId) resolved else e
+                    }
+                }
+            }
+            mobileInFlightDeferred.remove(target.placeholderId)
+            res
+        }
+        mobileInFlightDeferred[target.placeholderId] = job
+        return job
+    }
+
+    fun openDiscoveredVideoPlan(
+        plan: DiscoverDeferredPlaylistPlan,
+        onResolveDeferred: suspend (DeferredDiscoverMediaTarget) -> Result<MediaFileDto>,
+        onPlaybackExited: (Int, Double) -> Unit
+    ) {
+        if (isPlaying) onPlayPauseClick()
+        flushMobileDiscoverExit()
+        clearMobileDiscoverHooks()
+        mobileVideoSessionNonce++
+        mobileDeferredTargets.putAll(plan.deferredTargetsById)
+        mobileDeferredResolver = onResolveDeferred
+        mobileDiscoverExitCallback = onPlaybackExited
+        mobileDiscoveredMediaId = plan.activeSong.id
+        mobileDiscoveredStartedAtMs = SystemClock.elapsedRealtime()
+        openVideoInternal(
+            song = plan.activeSong,
+            candidates = plan.playlist,
+            explicitLocalPath = null,
+            playbackContext = VideoPlaybackContext(
+                source = VideoPlaybackSource.PLAYLIST,
+                sourceId = plan.activeSong.scanSourceId,
+                directoryPath = plan.activeSong.parentPath,
+                directoryDisplayName = "发现"
+            ),
+            startFromBeginning = false
+        )
+    }
+
+    fun handleMobileDiscoverProgressHeartbeat() {
+        val current = activeVideoSong ?: return
+        if (mobileDeferredTargets.isEmpty() || mobileDeferredResolver == null) return
+        val record = videoViewModel.watchRecordsById[current.id] ?: return
+        val dur = record.durationMs
+        if (dur <= 0L) return
+        val remaining = dur - record.positionMs
+        val ratio = record.positionMs.toFloat() / dur.toFloat()
+        if (remaining <= 45_000L || ratio >= 0.85f) {
+            val nextTarget = DiscoverPlaylistPlanner.findNextDeferredTarget(
+                currentSongId = current.id,
+                playlist = activeVideoPlaylist,
+                deferredTargetsById = mobileDeferredTargets
+            ) ?: return
+            startMobileDeferredResolution(nextTarget, mobileVideoSessionNonce)
         }
     }
 
@@ -2676,6 +2803,7 @@ fun MainAppScreen(
             directoryTabActive = (selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.DIRECTORY)
         )
         directoryBrowserViewModel?.bind(tokenManager)
+        discoverViewModel?.bind(tokenManager)
     }
 
     // 观察 Activity lifecycleScope 完成的 Pocket ID 回调结果（不会因重组取消兑换）
@@ -2739,6 +2867,10 @@ fun MainAppScreen(
                 videoViewModel.onSessionCleared()
                 musicDirectoryViewModel.onSessionCleared()
                 directoryBrowserViewModel?.onSessionCleared()
+                discoverViewModel?.onSessionCleared()
+                flushMobileDiscoverExit()
+                clearMobileDiscoverHooks()
+                mobileVideoSessionNonce++
                 activeVideoSong = null
                 activeVideoLocalPath = null
                 activeVideoPlaylist = emptyList()
@@ -2929,12 +3061,56 @@ fun MainAppScreen(
                 watchRepository = videoViewModel.watchRepository,
                 startFromBeginning = activeVideoStartFromBeginning,
                 onSelectEpisode = { next ->
-                    openVideo(
-                        song = next,
-                        candidates = activeVideoPlaylist,
-                        playbackContext = currentCtx,
-                        startFromBeginning = false
-                    )
+                    if (next.id < 0) {
+                        val target = mobileDeferredTargets[next.id]
+                        if (target == null) {
+                            Toast.makeText(context, "该剧集尚未登记完成，请重试", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val expectedNonce = mobileVideoSessionNonce
+                            mobileSelectEpisodeJob?.cancel()
+                            mobileSelectEpisodeJob = scope.launch {
+                                val res = startMobileDeferredResolution(target, expectedNonce)?.await()
+                                if (mobileVideoSessionNonce != expectedNonce || res == null) return@launch
+                                res.onSuccess { resolved ->
+                                    flushMobileDiscoverExit()
+                                    mobileDiscoveredMediaId = resolved.id
+                                    mobileDiscoveredStartedAtMs = SystemClock.elapsedRealtime()
+                                    openVideoInternal(
+                                        song = resolved,
+                                        candidates = activeVideoPlaylist,
+                                        explicitLocalPath = null,
+                                        playbackContext = currentCtx,
+                                        startFromBeginning = false
+                                    )
+                                }.onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        "登记下一集失败：${err.message ?: "请检查网络"}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    } else if (mobileDiscoverExitCallback != null) {
+                        flushMobileDiscoverExit()
+                        mobileDiscoveredMediaId = next.id
+                        mobileDiscoveredStartedAtMs = SystemClock.elapsedRealtime()
+                        openVideoInternal(
+                            song = next,
+                            candidates = activeVideoPlaylist,
+                            explicitLocalPath = null,
+                            playbackContext = currentCtx,
+                            startFromBeginning = false
+                        )
+                    } else {
+                        openVideoInternal(
+                            song = next,
+                            candidates = activeVideoPlaylist,
+                            explicitLocalPath = null,
+                            playbackContext = currentCtx,
+                            startFromBeginning = false
+                        )
+                    }
                 },
                 onSelectRecent = { recentRecord ->
                     openVideo(
@@ -2945,13 +3121,17 @@ fun MainAppScreen(
                     )
                 },
                 onProgressSaved = {
-                    // 仅刷新本地进度，不触发网络选集请求
+                    // 仅刷新本地进度，不触发网络选集请求；若属「发现」临近片尾则静默预登记唯一 1 集下一集
                     videoViewModel.refreshLocalStores(resolveNextUp = false)
+                    handleMobileDiscoverProgressHeartbeat()
                 },
                 onWatchCompletionChanged = {
                     videoViewModel.refreshLocalStores(resolveNextUp = (selectedRootTab == RootTab.VIDEO))
                 },
                 onDismiss = {
+                    flushMobileDiscoverExit()
+                    clearMobileDiscoverHooks()
+                    mobileVideoSessionNonce++
                     activeVideoSong = null
                     activeVideoLocalPath = null
                     activeVideoPlaylist = emptyList()
