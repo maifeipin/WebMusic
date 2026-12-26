@@ -11,6 +11,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
@@ -95,6 +96,10 @@ class ExoVideoPlayerController(
     private var totalDroppedFrames: Long = 0L
     private var isActiveEngine: Boolean = true
     private var released: Boolean = false
+    private var currentTrackPreferences: VideoTrackPreferences = VideoTrackPreferences()
+    private var trackPreferencesAppliedForMedia: Boolean = false
+    private var audioTrackBindings: Map<String, Pair<Tracks.Group, Int>> = emptyMap()
+    private var subtitleTrackBindings: Map<String, Pair<Tracks.Group, Int>> = emptyMap()
 
     private fun tryConfirmPlayback() {
         if (!isActiveEngine || released || playbackConfirmedReported) return
@@ -240,7 +245,15 @@ class ExoVideoPlayerController(
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (!isActiveEngine) return
             if (videoSize.width > 0 && videoSize.height > 0) {
-                _uiState.update { it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height) }
+                val par = videoSize.pixelWidthHeightRatio
+                    .takeIf { it.isFinite() && it > 0.1f && it < 10f } ?: 1.0f
+                _uiState.update {
+                    it.copy(
+                        videoWidth = videoSize.width,
+                        videoHeight = videoSize.height,
+                        pixelWidthHeightRatio = par
+                    )
+                }
             }
             Log.d(
                 VIDEO_PLAYER_TAG,
@@ -274,6 +287,7 @@ class ExoVideoPlayerController(
                     )
                 }
             val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+            val textGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
             val firstVideoMime = videoGroups.firstOrNull()?.sampleMimeTypes?.firstOrNull()
             val firstAudioFmt = audioGroups.firstOrNull()?.takeIf { it.length > 0 }?.getTrackFormat(0)
             if (videoGroups.isNotEmpty() || audioGroups.isNotEmpty()) {
@@ -285,6 +299,78 @@ class ExoVideoPlayerController(
                         hasStreamMetadataOrDecoder = true
                     )
                 }
+            }
+
+            // 采集音轨与字幕轨道列表，并在新片首次轨道就绪时按语义偏好自动恢复跨内核/跨集轨道设置
+            val parsedAudio = mutableListOf<VideoTrackOption>()
+            val newAudioBindings = LinkedHashMap<String, Pair<Tracks.Group, Int>>()
+            audioGroups.forEachIndexed { gIdx, group ->
+                for (tIdx in 0 until group.length) {
+                    if (!group.isTrackSupported(tIdx)) continue
+                    val fmt = group.getTrackFormat(tIdx)
+                    val trackId = "exo_a_${gIdx}_$tIdx"
+                    val normLang = VideoTrackPreferenceMatcher.normalizeLanguageCode(fmt.language)
+                        ?: VideoTrackPreferenceMatcher.normalizeLanguageCode(fmt.label)
+                    val option = VideoTrackOption(
+                        id = trackId,
+                        kind = VideoTrackKind.AUDIO,
+                        label = VideoTrackPreferenceMatcher.buildAudioLabel(
+                            rawLabel = fmt.label,
+                            rawLanguage = fmt.language,
+                            channelCount = fmt.channelCount.coerceAtLeast(0),
+                            mimeType = fmt.sampleMimeType,
+                            fallbackIndex = parsedAudio.size
+                        ),
+                        language = normLang,
+                        channelCount = fmt.channelCount.coerceAtLeast(0),
+                        mimeType = fmt.sampleMimeType,
+                        isSelected = group.isTrackSelected(tIdx)
+                    )
+                    parsedAudio.add(option)
+                    newAudioBindings[trackId] = group to tIdx
+                }
+            }
+
+            val parsedSubtitles = mutableListOf<VideoTrackOption>()
+            val newSubtitleBindings = LinkedHashMap<String, Pair<Tracks.Group, Int>>()
+            textGroups.forEachIndexed { gIdx, group ->
+                for (tIdx in 0 until group.length) {
+                    if (!group.isTrackSupported(tIdx)) continue
+                    val fmt = group.getTrackFormat(tIdx)
+                    val trackId = "exo_s_${gIdx}_$tIdx"
+                    val normLang = VideoTrackPreferenceMatcher.normalizeLanguageCode(fmt.language)
+                        ?: VideoTrackPreferenceMatcher.normalizeLanguageCode(fmt.label)
+                    val option = VideoTrackOption(
+                        id = trackId,
+                        kind = VideoTrackKind.SUBTITLE,
+                        label = VideoTrackPreferenceMatcher.buildSubtitleLabel(
+                            rawLabel = fmt.label,
+                            rawLanguage = fmt.language,
+                            mimeType = fmt.sampleMimeType,
+                            fallbackIndex = parsedSubtitles.size
+                        ),
+                        language = normLang,
+                        mimeType = fmt.sampleMimeType,
+                        isSelected = group.isTrackSelected(tIdx)
+                    )
+                    parsedSubtitles.add(option)
+                    newSubtitleBindings[trackId] = group to tIdx
+                }
+            }
+            audioTrackBindings = newAudioBindings
+            subtitleTrackBindings = newSubtitleBindings
+            val textTypeDisabled = exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+            val anySubSelected = parsedSubtitles.any { it.isSelected }
+            _uiState.update {
+                it.copy(
+                    audioTracks = parsedAudio,
+                    subtitleTracks = parsedSubtitles,
+                    subtitlesDisabled = textTypeDisabled || !anySubSelected
+                )
+            }
+            if (!trackPreferencesAppliedForMedia && (parsedAudio.isNotEmpty() || parsedSubtitles.isNotEmpty())) {
+                trackPreferencesAppliedForMedia = true
+                applyTrackPreferencesInternal(currentTrackPreferences, parsedAudio, parsedSubtitles)
             }
 
             if (!unsupportedVideoTrackReported && VideoEngineSelector.hasUnsupportedOnlyVideoTrack(videoGroups)) {
@@ -416,6 +502,21 @@ class ExoVideoPlayerController(
         unsupportedVideoTrackReported = false
         pendingSeekStartMs = 0L
         totalDroppedFrames = 0L
+        currentTrackPreferences = request.launchOptions.trackPreferences
+        trackPreferencesAppliedForMedia = false
+        audioTrackBindings = emptyMap()
+        subtitleTrackBindings = emptyMap()
+
+        // 在 prepare 前先清除上一片残留的轨道覆盖，但保留用户显式关闭字幕的语义状态
+        runCatching {
+            val cleanParams = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, currentTrackPreferences.subtitlesExplicitlyDisabled)
+                .build()
+            exoPlayer.trackSelectionParameters = cleanParams
+        }
 
         val openAt = SystemClock.elapsedRealtime()
         val launch = request.launchOptions
@@ -432,8 +533,12 @@ class ExoVideoPlayerController(
                 durationMs = 0L,
                 videoWidth = 0,
                 videoHeight = 0,
+                pixelWidthHeightRatio = 1.0f,
                 playbackSpeed = launch.playbackSpeed,
                 aspectMode = launch.aspectMode,
+                audioTracks = emptyList(),
+                subtitleTracks = emptyList(),
+                subtitlesDisabled = currentTrackPreferences.subtitlesExplicitlyDisabled,
                 error = null
             )
         }
@@ -514,6 +619,106 @@ class ExoVideoPlayerController(
         boundPlayerView?.let { applyAspectModeToView(it, mode) }
     }
 
+    override fun selectAudioTrack(trackId: String): Boolean {
+        if (released || !isActiveEngine) return false
+        val binding = audioTrackBindings[trackId] ?: return false
+        val (group, trackIndex) = binding
+        runCatching {
+            val params = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(trackIndex)))
+                .build()
+            exoPlayer.trackSelectionParameters = params
+        }
+        val selectedOption = _uiState.value.audioTracks.firstOrNull { it.id == trackId }
+        if (selectedOption != null) {
+            currentTrackPreferences = VideoTrackPreferenceMatcher.updateAudioPreference(
+                currentTrackPreferences,
+                selectedOption
+            )
+        }
+        _uiState.update { state ->
+            state.copy(audioTracks = state.audioTracks.map { it.copy(isSelected = it.id == trackId) })
+        }
+        return true
+    }
+
+    override fun selectSubtitleTrack(trackId: String?): Boolean {
+        if (released || !isActiveEngine) return false
+        if (trackId == null) {
+            currentTrackPreferences = VideoTrackPreferenceMatcher.updateSubtitlePreference(
+                currentTrackPreferences,
+                null
+            )
+            runCatching {
+                val params = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+                exoPlayer.trackSelectionParameters = params
+            }
+            _uiState.update { state ->
+                state.copy(
+                    subtitleTracks = state.subtitleTracks.map { it.copy(isSelected = false) },
+                    subtitlesDisabled = true
+                )
+            }
+            return true
+        }
+        val binding = subtitleTrackBindings[trackId] ?: return false
+        val (group, trackIndex) = binding
+        val selectedOption = _uiState.value.subtitleTracks.firstOrNull { it.id == trackId }
+        currentTrackPreferences = VideoTrackPreferenceMatcher.updateSubtitlePreference(
+            currentTrackPreferences,
+            selectedOption
+        )
+        runCatching {
+            val params = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, listOf(trackIndex)))
+                .build()
+            exoPlayer.trackSelectionParameters = params
+        }
+        _uiState.update { state ->
+            state.copy(
+                subtitleTracks = state.subtitleTracks.map { it.copy(isSelected = it.id == trackId) },
+                subtitlesDisabled = false
+            )
+        }
+        return true
+    }
+
+    override fun applyTrackPreferences(preferences: VideoTrackPreferences) {
+        currentTrackPreferences = preferences
+        if (released || !isActiveEngine) return
+        val state = _uiState.value
+        if (state.audioTracks.isNotEmpty() || state.subtitleTracks.isNotEmpty() || preferences.subtitlesExplicitlyDisabled) {
+            applyTrackPreferencesInternal(preferences, state.audioTracks, state.subtitleTracks)
+        }
+    }
+
+    private fun applyTrackPreferencesInternal(
+        preferences: VideoTrackPreferences,
+        audioTracks: List<VideoTrackOption>,
+        subtitleTracks: List<VideoTrackOption>
+    ) {
+        val matchedAudio = VideoTrackPreferenceMatcher.matchBestAudioTrack(audioTracks, preferences)
+        if (matchedAudio != null && !matchedAudio.isSelected) {
+            selectAudioTrack(matchedAudio.id)
+        }
+        if (preferences.subtitlesExplicitlyDisabled) {
+            selectSubtitleTrack(null)
+        } else {
+            val matchedSub = VideoTrackPreferenceMatcher.matchBestSubtitleTrack(subtitleTracks, preferences)
+            if (matchedSub != null && !matchedSub.isSelected) {
+                selectSubtitleTrack(matchedSub.id)
+            }
+        }
+    }
+
     override fun currentPositionMs(): Long {
         if (released) return _progress.value.positionMs
         return exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -553,7 +758,8 @@ class ExoVideoPlayerController(
             aspectMode = state.aspectMode,
             isFullscreen = isFullscreen,
             isLocked = isLocked,
-            playbackContext = playbackContext
+            playbackContext = playbackContext,
+            trackPreferences = currentTrackPreferences
         )
     }
 
@@ -587,12 +793,16 @@ class ExoVideoPlayerController(
     }
 
     private fun applyAspectModeToView(view: PlayerView, mode: VideoAspectMode) {
+        // 五档真实比例由外层 VideoAspectRatioMath 渲染框 + PlayerView resizeMode 协同实现：
+        // - FIT / ORIGINAL：保持真实 PAR 等比完整呈现（ORIGINAL 由外层框约束原始像素尺寸，超屏时等比缩小）
+        // - FILL：等比放大裁切铺满
+        // - RATIO_16_9 / RATIO_4_3：外层框约束为精确 16:9 / 4:3，内层 RESIZE_MODE_FILL 真正呈现目标比例
         view.resizeMode = when (mode) {
             VideoAspectMode.FIT,
-            VideoAspectMode.RATIO_16_9,
-            VideoAspectMode.RATIO_4_3,
             VideoAspectMode.ORIGINAL -> AspectRatioFrameLayout.RESIZE_MODE_FIT
             VideoAspectMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            VideoAspectMode.RATIO_16_9,
+            VideoAspectMode.RATIO_4_3 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
         }
     }
 

@@ -65,6 +65,8 @@ object FullVlcFallbackEngineProvider : VideoFallbackEngineProvider {
         onEnded: () -> Unit,
         onError: (message: String, isNetworkError: Boolean) -> Unit,
         accentColor: Color,
+        useBuiltInControls: Boolean,
+        isSessionAlreadyCompleted: () -> Boolean,
         modifier: Modifier
     ) {
         val bridgePlayer = sessionBridge as? VlcSessionBridgePlayer ?: return
@@ -96,6 +98,8 @@ object FullVlcFallbackEngineProvider : VideoFallbackEngineProvider {
             onEnded = onEnded,
             onError = onError,
             accentColor = accentColor,
+            useBuiltInControls = useBuiltInControls,
+            isSessionAlreadyCompleted = isSessionAlreadyCompleted,
             modifier = modifier
         )
     }

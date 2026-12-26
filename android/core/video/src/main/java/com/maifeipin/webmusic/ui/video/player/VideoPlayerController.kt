@@ -95,6 +95,37 @@ data class VideoEngineCapabilities(
     }
 }
 
+enum class VideoTrackKind {
+    AUDIO,
+    SUBTITLE
+}
+
+/**
+ * 面向控制层的统一音轨 / 字幕轨道描述：
+ * [id] 仅限当前活跃内核内部寻址，跨内核切换或跨集继承绝不直接复用另一内核的原始轨道 ID。
+ */
+data class VideoTrackOption(
+    val id: String,
+    val kind: VideoTrackKind,
+    val label: String,
+    val language: String? = null,
+    val channelCount: Int = 0,
+    val mimeType: String? = null,
+    val isSelected: Boolean = false
+)
+
+/**
+ * 跨内核、跨集保留的语义化轨道偏好：
+ * - 音轨按规范化语言码 + 声道数匹配；
+ * - 字幕按规范化语言码匹配，并显式区分「用户主动关闭字幕」状态，切核或切集后保持关闭。
+ */
+data class VideoTrackPreferences(
+    val preferredAudioLanguage: String? = null,
+    val preferredAudioChannels: Int = 0,
+    val preferredSubtitleLanguage: String? = null,
+    val subtitlesExplicitlyDisabled: Boolean = false
+)
+
 /**
  * 跨内核切换时的实时状态继承快照：
  * 强制读取当前活跃内核的实时播放进度，绝不依赖每 10 秒落盘一次的断点导致切换后倒退数秒。
@@ -106,7 +137,8 @@ data class VideoPlaybackSnapshot(
     val aspectMode: VideoAspectMode,
     val isFullscreen: Boolean,
     val isLocked: Boolean,
-    val playbackContext: VideoPlaybackContext
+    val playbackContext: VideoPlaybackContext,
+    val trackPreferences: VideoTrackPreferences = VideoTrackPreferences()
 )
 
 /**
@@ -119,7 +151,8 @@ data class VideoSwitchLaunchOptions(
     val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
     val isEngineSwitch: Boolean = false,
     /** 当因设备硬解拒绝/不支持视频轨自动切入 LibVLC 时，跳过二次探测故障硬解直接走软解加速首帧 */
-    val preferSoftwareVideoDecode: Boolean = false
+    val preferSoftwareVideoDecode: Boolean = false,
+    val trackPreferences: VideoTrackPreferences = VideoTrackPreferences()
 )
 
 /** 低频 UI 状态（不随 300ms 进度轮询频繁变化）。 */
@@ -133,8 +166,13 @@ data class VideoUiState(
     val durationMs: Long = 0L,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
+    /** 像素宽高比（SAR/PAR），兼容老动画、非方形像素 DVD 视频，防止人物拉宽/压扁 */
+    val pixelWidthHeightRatio: Float = 1.0f,
     val playbackSpeed: Float = 1.0f,
     val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
+    val audioTracks: List<VideoTrackOption> = emptyList(),
+    val subtitleTracks: List<VideoTrackOption> = emptyList(),
+    val subtitlesDisabled: Boolean = false,
     val capabilities: VideoEngineCapabilities = VideoEngineCapabilities.EXO_DEFAULT,
     val error: ClassifiedVideoError? = null
 )
@@ -157,7 +195,8 @@ data class VideoDiagnosticsSnapshot(
     val audioMimeType: String? = null,
     val videoResolution: String? = null,
     val audioChannelCount: Int = 0,
-    val droppedFrames: Long = 0L,
+    /** null 表示当前内核无法可靠采集丢帧计数，诊断页必须明确显示「未知」而非伪造 0 */
+    val droppedFrames: Long? = null,
     val hasBufferedPosition: Boolean = true,
     val isBuffering: Boolean = true,
     val rememberedEngine: VideoEngineType? = null,
@@ -193,6 +232,10 @@ interface VideoPlayerController {
     fun seekTo(positionMs: Long)
     fun setPlaybackSpeed(speed: Float)
     fun setAspectMode(mode: VideoAspectMode)
+    fun selectAudioTrack(trackId: String): Boolean = false
+    /** [trackId] 为 null 时显式关闭字幕轨道 */
+    fun selectSubtitleTrack(trackId: String?): Boolean = false
+    fun applyTrackPreferences(preferences: VideoTrackPreferences) = Unit
     fun currentPositionMs(): Long
     fun currentDurationMs(): Long
     fun captureSnapshot(

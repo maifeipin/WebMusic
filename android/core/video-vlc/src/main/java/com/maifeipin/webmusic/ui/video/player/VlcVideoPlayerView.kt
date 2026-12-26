@@ -38,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
@@ -93,6 +94,8 @@ internal fun VlcVideoPlayerView(
     onEnded: () -> Unit,
     onError: (message: String, isNetworkError: Boolean) -> Unit,
     accentColor: Color = Color(0xFF1DB954),
+    useBuiltInControls: Boolean = true,
+    isSessionAlreadyCompleted: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -179,6 +182,7 @@ internal fun VlcVideoPlayerView(
     val latestPlaybackSpeed by rememberUpdatedState(playbackSpeed)
     val latestAspectMode by rememberUpdatedState(aspectMode)
     val latestLaunchOptions by rememberUpdatedState(launchOptions)
+    val latestIsSessionAlreadyCompleted by rememberUpdatedState(isSessionAlreadyCompleted)
 
     // 定期评估 LibVLC 稳定播放观察期（兼容无 PTS 时长信息的原始 TS 流，并防止短暂假播污染记忆）
     LaunchedEffect(song.id, localFilePath, retryTrigger, isPlaying, isBufferingLocal) {
@@ -287,6 +291,7 @@ internal fun VlcVideoPlayerView(
             preferSoftwareVideoDecode = switchOpts.preferSoftwareVideoDecode
         )
         confirmationTracker.reset()
+        vlcController.resetMediaTracks(switchOpts.trackPreferences)
 
         fun publishStartupTiming(tag: String) {
             val parts = buildList {
@@ -428,6 +433,7 @@ internal fun VlcVideoPlayerView(
                         }
                     }
                     vlcController.applyAspectMode(latestAspectMode)
+                    vlcController.refreshTracksFromVlc()
                     runCatching { vlcPlayer.rate = latestPlaybackSpeed }
                     if (shouldPauseAfterFirstPlay && !appliedInitialPause) {
                         appliedInitialPause = true
@@ -456,22 +462,21 @@ internal fun VlcVideoPlayerView(
                     onPlayingChanged(false)
                     bridgePlayer.updateVlcState(false, isBufferingLocal, positionMs, durationMs, false)
                 }
+                VlcMediaPlayer.Event.ESAdded,
+                VlcMediaPlayer.Event.ESSelected -> {
+                    vlcController.refreshTracksFromVlc()
+                }
                 VlcMediaPlayer.Event.EndReached -> {
+                    // 统一完播出口：不再在此直接写完播或直接切集，全部交由 VideoPlayerCoreHost + VideoCompletionCoordinator 幂等收口
                     endedReached = true
-                    watchRepository.markCompleted(
-                        canonicalServerUrl = storageServerUrl,
-                        username = username,
-                        song = song,
-                        playbackContext = playbackContext,
-                        durationMs = durationMs.takeIf { it > 0L } ?: song.resolvedDurationMs()
-                    )
                     isPlaying = false
                     vlcController.updateRuntimeState(isPlaying = false, isBuffering = false, positionMs = durationMs, durationMs = durationMs)
                     onPlayingChanged(false)
-                    showControls = true
+                    if (useBuiltInControls) {
+                        showControls = true
+                    }
                     bridgePlayer.updateVlcState(false, false, durationMs, durationMs, false)
                     hostView.post {
-                        onWatchCompletionChanged()
                         latestOnEnded()
                     }
                 }
@@ -573,7 +578,7 @@ internal fun VlcVideoPlayerView(
         }
 
         onDispose {
-            if (!endedReached && durationMs > 0L) {
+            if (!endedReached && !latestIsSessionAlreadyCompleted() && durationMs > 0L) {
                 val snapshotPos = positionMs
                 val snapshotDur = durationMs
                 watchRepository.savePlaybackProgress(
@@ -604,10 +609,19 @@ internal fun VlcVideoPlayerView(
     Box(
         modifier = modifier
             .background(Color.Black)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) { showControls = !showControls },
+            .onSizeChanged { size ->
+                vlcController.updateContainerSize(size.width.toFloat(), size.height.toFloat())
+            }
+            .then(
+                if (useBuiltInControls) {
+                    Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { showControls = !showControls }
+                } else {
+                    Modifier
+                }
+            ),
         contentAlignment = Alignment.Center
     ) {
         key(surfaceEpoch) {
@@ -645,7 +659,7 @@ internal fun VlcVideoPlayerView(
             )
         }
 
-        if (showControls) {
+        if (useBuiltInControls && showControls) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)

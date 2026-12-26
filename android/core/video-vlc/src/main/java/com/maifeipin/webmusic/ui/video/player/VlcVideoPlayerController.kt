@@ -35,6 +35,12 @@ internal class VlcVideoPlayerController(
     private var desiredPlayWhenReady: Boolean = true
     private var wasStoppedByHost: Boolean = false
     private var savedVideoTrackId: Int = -1
+    private var containerWidthPx: Float = 0f
+    private var containerHeightPx: Float = 0f
+    private var currentTrackPreferences: VideoTrackPreferences = VideoTrackPreferences()
+    private var trackPreferencesAppliedForMedia: Boolean = false
+    private var audioTrackIdMap: Map<String, Int> = emptyMap()
+    private var subtitleTrackIdMap: Map<String, Int> = emptyMap()
 
     override fun prepare(request: VideoMediaRequest) {
         desiredPlayWhenReady = request.launchOptions.playWhenReady
@@ -82,8 +88,165 @@ internal class VlcVideoPlayerController(
         applyAspectMode(mode)
     }
 
+    fun updateContainerSize(widthPx: Float, heightPx: Float) {
+        containerWidthPx = widthPx
+        containerHeightPx = heightPx
+        if (_uiState.value.aspectMode == VideoAspectMode.ORIGINAL) {
+            applyAspectMode(VideoAspectMode.ORIGINAL)
+        }
+    }
+
+    fun resetMediaTracks(preferences: VideoTrackPreferences) {
+        currentTrackPreferences = preferences
+        trackPreferencesAppliedForMedia = false
+        audioTrackIdMap = emptyMap()
+        subtitleTrackIdMap = emptyMap()
+        _uiState.update {
+            it.copy(
+                audioTracks = emptyList(),
+                subtitleTracks = emptyList(),
+                subtitlesDisabled = preferences.subtitlesExplicitlyDisabled
+            )
+        }
+    }
+
+    fun refreshTracksFromVlc() {
+        runCatching {
+            val currentAudioId = vlcPlayer.audioTrack
+            val rawAudio = vlcPlayer.audioTracks?.filter { it.id != -1 }.orEmpty()
+            val newAudioMap = LinkedHashMap<String, Int>()
+            val parsedAudio = rawAudio.mapIndexed { idx, desc ->
+                val optionId = "vlc_a_${desc.id}"
+                newAudioMap[optionId] = desc.id
+                VideoTrackOption(
+                    id = optionId,
+                    kind = VideoTrackKind.AUDIO,
+                    label = VideoTrackPreferenceMatcher.buildAudioLabel(
+                        rawLabel = desc.name,
+                        rawLanguage = null,
+                        channelCount = 0,
+                        mimeType = null,
+                        fallbackIndex = idx
+                    ),
+                    language = VideoTrackPreferenceMatcher.normalizeLanguageCode(desc.name),
+                    channelCount = 0,
+                    isSelected = desc.id == currentAudioId
+                )
+            }
+
+            val currentSpuId = vlcPlayer.spuTrack
+            val rawSpu = vlcPlayer.spuTracks?.filter { it.id != -1 }.orEmpty()
+            val newSpuMap = LinkedHashMap<String, Int>()
+            val parsedSpu = rawSpu.mapIndexed { idx, desc ->
+                val optionId = "vlc_s_${desc.id}"
+                newSpuMap[optionId] = desc.id
+                VideoTrackOption(
+                    id = optionId,
+                    kind = VideoTrackKind.SUBTITLE,
+                    label = VideoTrackPreferenceMatcher.buildSubtitleLabel(
+                        rawLabel = desc.name,
+                        rawLanguage = null,
+                        mimeType = null,
+                        fallbackIndex = idx
+                    ),
+                    language = VideoTrackPreferenceMatcher.normalizeLanguageCode(desc.name),
+                    isSelected = desc.id == currentSpuId
+                )
+            }
+
+            audioTrackIdMap = newAudioMap
+            subtitleTrackIdMap = newSpuMap
+            _uiState.update {
+                it.copy(
+                    audioTracks = parsedAudio,
+                    subtitleTracks = parsedSpu,
+                    subtitlesDisabled = currentSpuId == -1
+                )
+            }
+            if (!trackPreferencesAppliedForMedia && (parsedAudio.isNotEmpty() || parsedSpu.isNotEmpty())) {
+                trackPreferencesAppliedForMedia = true
+                applyTrackPreferencesInternal(currentTrackPreferences, parsedAudio, parsedSpu)
+            }
+        }
+    }
+
+    override fun selectAudioTrack(trackId: String): Boolean {
+        val vlcId = audioTrackIdMap[trackId] ?: return false
+        val ok = runCatching { vlcPlayer.setAudioTrack(vlcId) }.getOrDefault(false)
+        val selected = _uiState.value.audioTracks.firstOrNull { it.id == trackId }
+        if (selected != null) {
+            currentTrackPreferences = VideoTrackPreferenceMatcher.updateAudioPreference(
+                currentTrackPreferences,
+                selected
+            )
+        }
+        _uiState.update { state ->
+            state.copy(audioTracks = state.audioTracks.map { it.copy(isSelected = it.id == trackId) })
+        }
+        return ok
+    }
+
+    override fun selectSubtitleTrack(trackId: String?): Boolean {
+        if (trackId == null) {
+            currentTrackPreferences = VideoTrackPreferenceMatcher.updateSubtitlePreference(
+                currentTrackPreferences,
+                null
+            )
+            runCatching { vlcPlayer.setSpuTrack(-1) }
+            _uiState.update { state ->
+                state.copy(
+                    subtitleTracks = state.subtitleTracks.map { it.copy(isSelected = false) },
+                    subtitlesDisabled = true
+                )
+            }
+            return true
+        }
+        val vlcId = subtitleTrackIdMap[trackId] ?: return false
+        val selected = _uiState.value.subtitleTracks.firstOrNull { it.id == trackId }
+        currentTrackPreferences = VideoTrackPreferenceMatcher.updateSubtitlePreference(
+            currentTrackPreferences,
+            selected
+        )
+        val ok = runCatching { vlcPlayer.setSpuTrack(vlcId) }.getOrDefault(false)
+        _uiState.update { state ->
+            state.copy(
+                subtitleTracks = state.subtitleTracks.map { it.copy(isSelected = it.id == trackId) },
+                subtitlesDisabled = false
+            )
+        }
+        return ok
+    }
+
+    override fun applyTrackPreferences(preferences: VideoTrackPreferences) {
+        currentTrackPreferences = preferences
+        val state = _uiState.value
+        if (state.audioTracks.isNotEmpty() || state.subtitleTracks.isNotEmpty() || preferences.subtitlesExplicitlyDisabled) {
+            applyTrackPreferencesInternal(preferences, state.audioTracks, state.subtitleTracks)
+        }
+    }
+
+    private fun applyTrackPreferencesInternal(
+        preferences: VideoTrackPreferences,
+        audioTracks: List<VideoTrackOption>,
+        subtitleTracks: List<VideoTrackOption>
+    ) {
+        val matchedAudio = VideoTrackPreferenceMatcher.matchBestAudioTrack(audioTracks, preferences)
+        if (matchedAudio != null && !matchedAudio.isSelected) {
+            selectAudioTrack(matchedAudio.id)
+        }
+        if (preferences.subtitlesExplicitlyDisabled) {
+            selectSubtitleTrack(null)
+        } else {
+            val matchedSub = VideoTrackPreferenceMatcher.matchBestSubtitleTrack(subtitleTracks, preferences)
+            if (matchedSub != null && !matchedSub.isSelected) {
+                selectSubtitleTrack(matchedSub.id)
+            }
+        }
+    }
+
     fun applyAspectMode(mode: VideoAspectMode) {
         runCatching {
+            val ui = _uiState.value
             when (mode) {
                 VideoAspectMode.FIT -> {
                     vlcPlayer.aspectRatio = null
@@ -103,7 +266,19 @@ internal class VlcVideoPlayerController(
                 }
                 VideoAspectMode.ORIGINAL -> {
                     vlcPlayer.aspectRatio = null
-                    vlcPlayer.videoScale = VlcMediaPlayer.ScaleType.SURFACE_ORIGINAL
+                    // 原始尺寸若超出屏幕（如 4K 片源播在 1080p 电视），自动退回等比缩小防止裁剪溢出
+                    val exceeds = VideoAspectRatioMath.exceedsContainer(
+                        containerWidthPx = containerWidthPx,
+                        containerHeightPx = containerHeightPx,
+                        videoWidth = ui.videoWidth,
+                        videoHeight = ui.videoHeight,
+                        pixelWidthHeightRatio = ui.pixelWidthHeightRatio
+                    )
+                    vlcPlayer.videoScale = if (exceeds) {
+                        VlcMediaPlayer.ScaleType.SURFACE_BEST_FIT
+                    } else {
+                        VlcMediaPlayer.ScaleType.SURFACE_ORIGINAL
+                    }
                 }
             }
         }
@@ -171,7 +346,8 @@ internal class VlcVideoPlayerController(
             aspectMode = state.aspectMode,
             isFullscreen = isFullscreen,
             isLocked = isLocked,
-            playbackContext = playbackContext
+            playbackContext = playbackContext,
+            trackPreferences = currentTrackPreferences
         )
     }
 

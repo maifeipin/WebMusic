@@ -53,6 +53,8 @@ interface VideoFallbackEngineProvider {
         onEnded: () -> Unit,
         onError: (message: String, isNetworkError: Boolean) -> Unit,
         accentColor: Color,
+        useBuiltInControls: Boolean,
+        isSessionAlreadyCompleted: () -> Boolean,
         modifier: Modifier
     )
 }
@@ -102,6 +104,8 @@ object LiteVideoFallbackEngineProvider : VideoFallbackEngineProvider {
         onEnded: () -> Unit,
         onError: (message: String, isNetworkError: Boolean) -> Unit,
         accentColor: Color,
+        useBuiltInControls: Boolean,
+        isSessionAlreadyCompleted: () -> Boolean,
         modifier: Modifier
     ) {
         // Lite 变体不包含 LibVLC 兜底视图，此分支不会被激活
@@ -163,6 +167,8 @@ object VideoFallbackEngine {
         onEnded: () -> Unit,
         onError: (message: String, isNetworkError: Boolean) -> Unit,
         accentColor: Color = Color(0xFF1DB954),
+        useBuiltInControls: Boolean = true,
+        isSessionAlreadyCompleted: () -> Boolean = { false },
         modifier: Modifier = Modifier
     ) {
         provider.FallbackVideoPlayerView(
@@ -193,6 +199,8 @@ object VideoFallbackEngine {
             onEnded = onEnded,
             onError = onError,
             accentColor = accentColor,
+            useBuiltInControls = useBuiltInControls,
+            isSessionAlreadyCompleted = isSessionAlreadyCompleted,
             modifier = modifier
         )
     }
