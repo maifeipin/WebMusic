@@ -43,18 +43,22 @@ class VideoErrorClassificationTest {
     }
 
     @Test
-    fun flavorFallbackPolicyStrictlyMatchesBuildConfig() {
+    fun flavorFallbackPolicyRemovesFlvAndAviBlindBypassAndPreservesLegacyAndErrorGuards() {
         assertEquals(BuildConfig.HAS_LIBVLC, VideoFallbackEngine.SUPPORTS_VLC_FALLBACK)
+        // 阶段 3.1B：无论 Lite 还是 Full，FLV 与常规 MP4 均不再盲目绕过 Media3
+        assertFalse(VideoFallbackEngine.isFallbackPreferredFormat("mv/paw_patrol.flv"))
+        assertFalse(VideoFallbackEngine.isFallbackPreferredFormat("movie/sample.avi"))
+        assertFalse(VideoFallbackEngine.isFallbackPreferredFormat("movie/normal.mp4"))
+
         if (BuildConfig.HAS_LIBVLC) {
-            assertTrue(VideoFallbackEngine.isFallbackPreferredFormat("movie/sample.avi"))
-            assertTrue(VideoFallbackEngine.isFallbackPreferredFormat("mv/old.flv"))
-            assertFalse(VideoFallbackEngine.isFallbackPreferredFormat("movie/normal.mp4"))
+            assertTrue(VideoFallbackEngine.isFallbackPreferredFormat("old/classic.rmvb"))
+            assertTrue(VideoFallbackEngine.isFallbackPreferredFormat("old/classic.wmv"))
             assertTrue(VideoFallbackEngine.shouldFallbackOnErrorCode(PlaybackException.ERROR_CODE_DECODING_FAILED))
+            assertTrue(VideoFallbackEngine.shouldFallbackOnErrorCode(PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED))
             assertFalse(VideoFallbackEngine.shouldFallbackOnErrorCode(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT))
+            assertFalse(VideoFallbackEngine.shouldFallbackOnErrorCode(PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS))
         } else {
-            // Lite flavor must NEVER blindly bypass Media3 for AVI/FLV
-            assertFalse(VideoFallbackEngine.isFallbackPreferredFormat("movie/sample.avi"))
-            assertFalse(VideoFallbackEngine.isFallbackPreferredFormat("mv/old.flv"))
+            assertFalse(VideoFallbackEngine.isFallbackPreferredFormat("old/classic.rmvb"))
             assertFalse(VideoFallbackEngine.shouldFallbackOnErrorCode(PlaybackException.ERROR_CODE_DECODING_FAILED))
         }
     }

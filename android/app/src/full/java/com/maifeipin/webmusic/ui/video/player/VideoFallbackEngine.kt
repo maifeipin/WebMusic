@@ -9,7 +9,10 @@ import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoWatchRepository
 
 /**
- * Full 变体引擎工厂：完整保留既有 ExoPlayer + LibVLC 自动兜底能力，确保存量用户零回归。
+ * Full 变体引擎工厂（阶段 3.1B）：
+ * - 移除对 .flv 与 .avi 的盲目强制 LibVLC 路由，改由 VideoEngineSelector 结合设备能力、记忆内核与运行时兜底统一决策；
+ * - 仅将 Media3 缺少稳定解复用器的极老旧传统封装（rmvb / wmv / asf / vob / mpg 等）保留为默认直通 LibVLC；
+ * - 完整保留 LibVLC 兜底能力与 MediaSession 双向桥接。
  */
 object VideoFallbackEngine {
 
@@ -17,23 +20,21 @@ object VideoFallbackEngine {
 
     fun isFallbackPreferredFormat(filePath: String?): Boolean {
         val ext = filePath?.substringAfterLast('.', "")?.lowercase() ?: ""
-        return ext in setOf("avi", "flv", "wmv", "rmvb", "rm", "vob", "mpg", "mpeg", "divx", "asf")
+        return ext in VideoEngineSelector.LEGACY_VLC_ONLY_EXTENSIONS
     }
 
     fun shouldFallbackOnError(error: PlaybackException): Boolean = shouldFallbackOnErrorCode(error.errorCode)
 
     fun shouldFallbackOnErrorCode(errorCode: Int): Boolean {
-        return when (errorCode) {
-            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
-            PlaybackException.ERROR_CODE_DECODING_FAILED,
-            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
-            PlaybackException.ERROR_CODE_UNSPECIFIED -> true
-            else -> false
-        }
+        val classified = classifyPlaybackErrorCode(errorCode = errorCode)
+        val kind = VideoEngineSelector.classifyRuntimeFailure(classified, errorCode)
+        return VideoEngineSelector.decideRuntimeFallback(
+            currentEngine = VideoEngineType.EXO,
+            attemptedEngines = setOf(VideoEngineType.EXO),
+            mode = VideoEngineMode.AUTO,
+            supportsVlcFallback = true,
+            failureKind = kind
+        ) != null
     }
 
     fun createSessionBridge(exoPlayer: ExoPlayer): VideoMediaSessionBridge =
@@ -51,11 +52,16 @@ object VideoFallbackEngine {
         watchRepository: VideoWatchRepository,
         startFromBeginning: Boolean,
         retryTrigger: Int,
+        launchOptions: VideoSwitchLaunchOptions,
         playbackSpeed: Float,
+        aspectMode: VideoAspectMode,
         sessionBridge: VideoMediaSessionBridge,
+        onControllerReady: (VideoPlayerController?) -> Unit,
         onBufferingChanged: (Boolean) -> Unit,
         onPlayingChanged: (Boolean) -> Unit,
         onVideoSizeKnown: (Int, Int) -> Unit,
+        onFirstFrameConfirmed: () -> Unit,
+        onDiagnosticsUpdated: (videoCodec: String?, audioCodec: String?, audioChannels: Int) -> Unit,
         onControlsVisibilityChanged: (Boolean) -> Unit,
         onProgressSaved: () -> Unit,
         onWatchCompletionChanged: () -> Unit,
@@ -75,11 +81,16 @@ object VideoFallbackEngine {
             watchRepository = watchRepository,
             startFromBeginning = startFromBeginning,
             retryTrigger = retryTrigger,
+            launchOptions = launchOptions,
             playbackSpeed = playbackSpeed,
+            aspectMode = aspectMode,
             bridgePlayer = bridgePlayer,
+            onControllerReady = onControllerReady,
             onBufferingChanged = onBufferingChanged,
             onPlayingChanged = onPlayingChanged,
             onVideoSizeKnown = onVideoSizeKnown,
+            onFirstFrameConfirmed = onFirstFrameConfirmed,
+            onDiagnosticsUpdated = onDiagnosticsUpdated,
             onControlsVisibilityChanged = onControlsVisibilityChanged,
             onProgressSaved = onProgressSaved,
             onWatchCompletionChanged = onWatchCompletionChanged,

@@ -1,0 +1,347 @@
+package com.maifeipin.webmusic.ui.video.player
+
+import com.maifeipin.webmusic.core.network.MediaFileDto
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class VideoEngineSelectorTest {
+
+    private val phoneLikeCaps = DeviceVideoCapabilities.fromCodecDescriptors(
+        descriptors = listOf(
+            CodecDescriptor("c2.qti.avc.decoder", isEncoder = false, isHardwareAccelerated = true, supportedTypes = listOf("video/avc"), avcProfiles = setOf(1, 2, 8)),
+            CodecDescriptor("c2.qti.hevc.decoder", isEncoder = false, isHardwareAccelerated = true, supportedTypes = listOf("video/hevc"), hevcProfiles = setOf(1, DeviceVideoCapabilities.HEVC_PROFILE_MAIN_10)),
+            CodecDescriptor("c2.android.mpeg4.decoder", isEncoder = false, isHardwareAccelerated = false, supportedTypes = listOf("video/mp4v-es"))
+        ),
+        isTelevision = false,
+        deviceFingerprint = "OnePlus|PJZ110|sdk37"
+    )
+
+    private val tvLikeCaps = DeviceVideoCapabilities.fromCodecDescriptors(
+        descriptors = listOf(
+            CodecDescriptor("OMX.realtek.video.decoder", isEncoder = false, isHardwareAccelerated = true, supportedTypes = listOf("video/avc", "video/hevc", "video/mp4v-es", "video/mpeg2"), hevcProfiles = setOf(1, DeviceVideoCapabilities.HEVC_PROFILE_MAIN_10))
+        ),
+        isTelevision = true,
+        deviceFingerprint = "Skyworth|7R301_A5P|sdk29"
+    )
+
+    @Test
+    fun capabilitiesDistinguishMpeg2AndHardwareMpeg4WithoutHardcodingDeviceModels() {
+        assertFalse(phoneLikeCaps.hasMpeg2Decoder)
+        assertFalse(phoneLikeCaps.hasHardwareMpeg4Decoder)
+        assertTrue(phoneLikeCaps.hasSoftwareMpeg4Decoder)
+        assertTrue(phoneLikeCaps.hasHevc10BitDecoder)
+        assertFalse(phoneLikeCaps.hasH26410BitDecoder)
+
+        assertTrue(tvLikeCaps.hasMpeg2Decoder)
+        assertTrue(tvLikeCaps.hasHardwareMpeg4Decoder)
+        assertTrue(tvLikeCaps.hasHevc10BitDecoder)
+        assertFalse(tvLikeCaps.hasH26410BitDecoder)
+    }
+
+    @Test
+    fun flvAndStandardFormatsRouteToExoFirstOnBothPhoneAndTv() {
+        for (caps in listOf(phoneLikeCaps, tvLikeCaps)) {
+            val flv = VideoEngineSelector.selectInitialEngine(
+                hints = VideoMediaHints(extension = "flv", videoCodec = "h264", audioCodec = "aac"),
+                capabilities = caps,
+                supportsVlcFallback = true
+            )
+            assertEquals(VideoEngineType.EXO, flv.engine)
+            assertEquals(EngineSelectionReason.DEFAULT_EXO_FIRST, flv.reason)
+
+            val mp4 = VideoEngineSelector.selectInitialEngine(
+                hints = VideoMediaHints(extension = "mp4", videoCodec = "h264"),
+                capabilities = caps,
+                supportsVlcFallback = true
+            )
+            assertEquals(VideoEngineType.EXO, mp4.engine)
+
+            val mkv = VideoEngineSelector.selectInitialEngine(
+                hints = VideoMediaHints(extension = "mkv", videoCodec = "hevc", pixelFormat = "yuv420p10le"),
+                capabilities = caps,
+                supportsVlcFallback = true
+            )
+            assertEquals(VideoEngineType.EXO, mkv.engine)
+        }
+    }
+
+    @Test
+    fun mpeg2AndH26410BitAndAviFourCcFollowCapabilityAwareRules() {
+        // TS MPEG-2: Phone -> VLC, TV (has HW MPEG-2) -> EXO
+        val mpeg2Hints = VideoMediaHints(extension = "ts", videoCodec = "mpeg2video")
+        assertEquals(
+            VideoEngineType.LIBVLC,
+            VideoEngineSelector.selectInitialEngine(mpeg2Hints, phoneLikeCaps, supportsVlcFallback = true).engine
+        )
+        assertEquals(
+            VideoEngineType.EXO,
+            VideoEngineSelector.selectInitialEngine(mpeg2Hints, tvLikeCaps, supportsVlcFallback = true).engine
+        )
+
+        // H.264 10-bit: Both lack AVC High10 -> VLC
+        val avc10Hints = VideoMediaHints(extension = "mkv", videoCodec = "h264", pixelFormat = "yuv420p10le")
+        assertEquals(
+            VideoEngineType.LIBVLC,
+            VideoEngineSelector.selectInitialEngine(avc10Hints, phoneLikeCaps, supportsVlcFallback = true).engine
+        )
+        assertEquals(
+            VideoEngineType.LIBVLC,
+            VideoEngineSelector.selectInitialEngine(avc10Hints, tvLikeCaps, supportsVlcFallback = true).engine
+        )
+
+        // AVI DX50: Phone (SW MPEG-4 only) -> VLC; TV (HW MPEG-4) -> EXO
+        val dx50Hints = VideoMediaHints(extension = "avi", videoCodec = "mpeg4", videoTag = "DX50")
+        assertEquals(
+            VideoEngineType.LIBVLC,
+            VideoEngineSelector.selectInitialEngine(dx50Hints, phoneLikeCaps, supportsVlcFallback = true).engine
+        )
+        assertEquals(
+            VideoEngineType.EXO,
+            VideoEngineSelector.selectInitialEngine(dx50Hints, tvLikeCaps, supportsVlcFallback = true).engine
+        )
+
+        // AVI XVID: Phone -> EXO first; TV -> VLC first
+        val xvidHints = VideoMediaHints(extension = "avi", videoCodec = "mpeg4", videoTag = "XVID")
+        assertEquals(
+            VideoEngineType.EXO,
+            VideoEngineSelector.selectInitialEngine(xvidHints, phoneLikeCaps, supportsVlcFallback = true).engine
+        )
+        assertEquals(
+            VideoEngineType.LIBVLC,
+            VideoEngineSelector.selectInitialEngine(xvidHints, tvLikeCaps, supportsVlcFallback = true).engine
+        )
+    }
+
+    @Test
+    fun rememberedEngineAndManualOverrideRespectPriorityAndLiteSingleEngineBoundary() {
+        val hints = VideoMediaHints(extension = "avi")
+        val remembered = VideoEngineSelector.selectInitialEngine(
+            hints = hints,
+            capabilities = tvLikeCaps,
+            supportsVlcFallback = true,
+            mode = VideoEngineMode.AUTO,
+            rememberedEngine = VideoEngineType.LIBVLC
+        )
+        assertEquals(VideoEngineType.LIBVLC, remembered.engine)
+        assertEquals(EngineSelectionReason.REMEMBERED_SUCCESS, remembered.reason)
+
+        // Manual EXO overrides remembered LIBVLC
+        val manualExo = VideoEngineSelector.selectInitialEngine(
+            hints = hints,
+            capabilities = tvLikeCaps,
+            supportsVlcFallback = true,
+            mode = VideoEngineMode.FORCE_EXO,
+            rememberedEngine = VideoEngineType.LIBVLC
+        )
+        assertEquals(VideoEngineType.EXO, manualExo.engine)
+        assertEquals(EngineSelectionReason.MANUAL_OVERRIDE, manualExo.reason)
+
+        // Lite NEVER selects LIBVLC even with manual FORCE_VLC or remembered LIBVLC
+        val liteDecision = VideoEngineSelector.selectInitialEngine(
+            hints = VideoMediaHints(extension = "rmvb"),
+            capabilities = phoneLikeCaps,
+            supportsVlcFallback = false,
+            mode = VideoEngineMode.FORCE_VLC,
+            rememberedEngine = VideoEngineType.LIBVLC
+        )
+        assertEquals(VideoEngineType.EXO, liteDecision.engine)
+        assertEquals(EngineSelectionReason.LITE_SINGLE_ENGINE, liteDecision.reason)
+    }
+
+    @Test
+    fun unsupportedOnlyVideoTrackDetectedWithoutAudioOnlyFalsePositives() {
+        // Audio-only file (empty video groups) -> false
+        assertFalse(VideoEngineSelector.hasUnsupportedOnlyVideoTrack(emptyList()))
+        // Supported H.264 track -> false
+        assertFalse(
+            VideoEngineSelector.hasUnsupportedOnlyVideoTrack(
+                listOf(VideoTrackGroupSummary(hasTracks = true, hasAnySupportedTrack = true, sampleMimeTypes = listOf("video/avc")))
+            )
+        )
+        // MPEG-2 track on OnePlus (0 supported video tracks) -> true!
+        assertTrue(
+            VideoEngineSelector.hasUnsupportedOnlyVideoTrack(
+                listOf(VideoTrackGroupSummary(hasTracks = true, hasAnySupportedTrack = false, sampleMimeTypes = listOf("video/mpeg2")))
+            )
+        )
+    }
+
+    @Test
+    fun runtimeFallbackRejectsNetworkErrorsManualPinAndInfiniteLoops() {
+        // Network failure MUST NOT trigger LibVLC fallback
+        assertNull(
+            VideoEngineSelector.decideRuntimeFallback(
+                currentEngine = VideoEngineType.EXO,
+                attemptedEngines = setOf(VideoEngineType.EXO),
+                mode = VideoEngineMode.AUTO,
+                supportsVlcFallback = true,
+                failureKind = RuntimeFailureKind.NETWORK_OR_SOURCE
+            )
+        )
+
+        // Unsupported video track / decode error / demux error / stall DO trigger fallback once
+        for (kind in listOf(
+            RuntimeFailureKind.VIDEO_TRACK_UNSUPPORTED,
+            RuntimeFailureKind.VIDEO_DECODE_ERROR,
+            RuntimeFailureKind.AUDIO_DECODE_ERROR,
+            RuntimeFailureKind.CONTAINER_DEMUX_ERROR,
+            RuntimeFailureKind.STALLED_BUFFERING
+        )) {
+            val fb = VideoEngineSelector.decideRuntimeFallback(
+                currentEngine = VideoEngineType.EXO,
+                attemptedEngines = setOf(VideoEngineType.EXO),
+                mode = VideoEngineMode.AUTO,
+                supportsVlcFallback = true,
+                failureKind = kind
+            )
+            assertNotNull("Expected fallback for $kind", fb)
+            assertEquals(VideoEngineType.LIBVLC, fb!!.engine)
+        }
+
+        // Anti-loop: if LIBVLC was already tried or is current, NEVER loop back
+        assertNull(
+            VideoEngineSelector.decideRuntimeFallback(
+                currentEngine = VideoEngineType.EXO,
+                attemptedEngines = setOf(VideoEngineType.EXO, VideoEngineType.LIBVLC),
+                mode = VideoEngineMode.AUTO,
+                supportsVlcFallback = true,
+                failureKind = RuntimeFailureKind.VIDEO_DECODE_ERROR
+            )
+        )
+        assertNull(
+            VideoEngineSelector.decideRuntimeFallback(
+                currentEngine = VideoEngineType.LIBVLC,
+                attemptedEngines = setOf(VideoEngineType.LIBVLC),
+                mode = VideoEngineMode.AUTO,
+                supportsVlcFallback = true,
+                failureKind = RuntimeFailureKind.VIDEO_DECODE_ERROR
+            )
+        )
+
+        // Manual FORCE_EXO disables auto fallback
+        assertNull(
+            VideoEngineSelector.decideRuntimeFallback(
+                currentEngine = VideoEngineType.EXO,
+                attemptedEngines = setOf(VideoEngineType.EXO),
+                mode = VideoEngineMode.FORCE_EXO,
+                supportsVlcFallback = true,
+                failureKind = RuntimeFailureKind.VIDEO_DECODE_ERROR
+            )
+        )
+    }
+
+    @Test
+    fun stallFallbackDistinguishesDemuxHangFromNetworkErrorOrHealthyBuffering() {
+        // Real TV AVI XVID hang: stream/decoder ready, buffer stuck at 0, elapsed 9s, no load error -> trigger!
+        assertTrue(
+            VideoEngineSelector.shouldTriggerStallFallback(
+                extension = "avi",
+                elapsedSinceOpenMs = 9_000L,
+                firstFrameRendered = false,
+                isBuffering = true,
+                hasNetworkLoadError = false,
+                hasStreamMetadataOrDecoder = true,
+                bufferAdvanceLastWindowMs = 0L
+            )
+        )
+        // Network load error active -> NEVER trigger
+        assertFalse(
+            VideoEngineSelector.shouldTriggerStallFallback(
+                extension = "avi",
+                elapsedSinceOpenMs = 15_000L,
+                firstFrameRendered = false,
+                isBuffering = true,
+                hasNetworkLoadError = true,
+                hasStreamMetadataOrDecoder = true,
+                bufferAdvanceLastWindowMs = 0L
+            )
+        )
+        // No headers/decoder received yet (slow connect / dead server) -> NEVER trigger
+        assertFalse(
+            VideoEngineSelector.shouldTriggerStallFallback(
+                extension = "avi",
+                elapsedSinceOpenMs = 15_000L,
+                firstFrameRendered = false,
+                isBuffering = true,
+                hasNetworkLoadError = false,
+                hasStreamMetadataOrDecoder = false,
+                bufferAdvanceLastWindowMs = 0L
+            )
+        )
+        // Buffer actively advancing on slow Wi-Fi -> NEVER trigger
+        assertFalse(
+            VideoEngineSelector.shouldTriggerStallFallback(
+                extension = "mkv",
+                elapsedSinceOpenMs = 16_000L,
+                firstFrameRendered = false,
+                isBuffering = true,
+                hasNetworkLoadError = false,
+                hasStreamMetadataOrDecoder = true,
+                bufferAdvanceLastWindowMs = 2_000L
+            )
+        )
+    }
+
+    @Test
+    fun engineMemoryStoreRemembersInvalidatesOnVersionOrDeviceChangeAndBoundsSize() {
+        val backing = mutableMapOf<String, String>()
+        var now = 1_000L
+        val store = VideoEngineMemoryStore(
+            storage = object : KeyValueStorage {
+                override fun getString(key: String): String? = backing[key]
+                override fun putString(key: String, value: String) { backing[key] = value }
+                override fun remove(key: String) { backing.remove(key) }
+            },
+            maxEntries = 3,
+            clockMs = { now }
+        )
+
+        val songV1 = MediaFileDto(
+            id = 271969,
+            filePath = "sharedata/mickey01.avi",
+            title = "Mickey 01",
+            artist = null, album = null, genre = null, year = null, duration = null,
+            sizeBytes = 149_000_000L,
+            fileHash = "hash_v1",
+            contentVersion = "v1"
+        )
+        val fpV1 = VideoEngineMemoryStore.buildVersionFingerprint(songV1)
+        store.recordSuccess("https://music.maifeipin.com/", 271969, fpV1, tvLikeCaps.deviceFingerprint, VideoEngineType.LIBVLC, "STALL")
+
+        // Exact hit (trailing slash normalized)
+        val hit = store.getRemembered("https://music.maifeipin.com", 271969, fpV1, tvLikeCaps.deviceFingerprint)
+        assertNotNull(hit)
+        assertEquals(VideoEngineType.LIBVLC, hit!!.engineTypeOrNull())
+
+        // Different device fingerprint -> invalidated
+        assertNull(store.getRemembered("https://music.maifeipin.com", 271969, fpV1, phoneLikeCaps.deviceFingerprint))
+
+        // Re-record and change file version (e.g. remuxed NAS file) -> invalidated
+        store.recordSuccess("https://music.maifeipin.com", 271969, fpV1, tvLikeCaps.deviceFingerprint, VideoEngineType.LIBVLC, "STALL")
+        val songV2 = songV1.copy(contentVersion = "v2", sizeBytes = 142_000_000L)
+        val fpV2 = VideoEngineMemoryStore.buildVersionFingerprint(songV2)
+        assertNull(store.getRemembered("https://music.maifeipin.com", 271969, fpV2, tvLikeCaps.deviceFingerprint))
+
+        // Bounded eviction (maxEntries = 3)
+        for (id in 1..4) {
+            now += 100L
+            store.recordSuccess("https://music.maifeipin.com", id, "v1", tvLikeCaps.deviceFingerprint, VideoEngineType.EXO, "OK")
+        }
+        assertNull(store.getRemembered("https://music.maifeipin.com", 1, "v1", tvLikeCaps.deviceFingerprint))
+        assertNotNull(store.getRemembered("https://music.maifeipin.com", 4, "v1", tvLikeCaps.deviceFingerprint))
+
+        // Manual clear
+        store.clearForMedia("https://music.maifeipin.com", 4)
+        assertNull(store.getRemembered("https://music.maifeipin.com", 4, "v1", tvLikeCaps.deviceFingerprint))
+    }
+
+    @Test
+    fun capabilitiesEnforceHonestLibVlcBufferingSemantics() {
+        assertTrue(VideoEngineCapabilities.EXO_DEFAULT.hasBufferedPosition)
+        assertFalse(VideoEngineCapabilities.LIBVLC_DEFAULT.hasBufferedPosition)
+    }
+}

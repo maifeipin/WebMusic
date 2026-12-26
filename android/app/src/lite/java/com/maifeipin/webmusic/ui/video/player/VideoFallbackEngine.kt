@@ -12,7 +12,7 @@ import com.maifeipin.webmusic.core.player.VideoWatchRepository
 /**
  * Lite 变体引擎工厂：
  * - 编译期彻底隔离 LibVLC，不含任何 org.videolan.libvlc 类引用或原生库依赖；
- * - 取消按扩展名强行绕过 Media3 的旧规则，所有封装（含 AVI / FLV / TS / MKV / MP4）均由 Media3 真实尝试硬解与内置 FFmpeg 音频软解；
+ * - 所有容器与编码均由 Media3 + 内置 FFmpeg 音频扩展真实解码；
  * - MediaSession 直接由原生 ExoPlayer 接入，零额外桥接开销。
  */
 object VideoFallbackEngine {
@@ -43,11 +43,16 @@ object VideoFallbackEngine {
         watchRepository: VideoWatchRepository,
         startFromBeginning: Boolean,
         retryTrigger: Int,
+        launchOptions: VideoSwitchLaunchOptions,
         playbackSpeed: Float,
+        aspectMode: VideoAspectMode,
         sessionBridge: VideoMediaSessionBridge,
+        onControllerReady: (VideoPlayerController?) -> Unit,
         onBufferingChanged: (Boolean) -> Unit,
         onPlayingChanged: (Boolean) -> Unit,
         onVideoSizeKnown: (Int, Int) -> Unit,
+        onFirstFrameConfirmed: () -> Unit,
+        onDiagnosticsUpdated: (videoCodec: String?, audioCodec: String?, audioChannels: Int) -> Unit,
         onControlsVisibilityChanged: (Boolean) -> Unit,
         onProgressSaved: () -> Unit,
         onWatchCompletionChanged: () -> Unit,

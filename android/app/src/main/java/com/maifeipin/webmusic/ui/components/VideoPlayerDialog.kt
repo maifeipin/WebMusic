@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Fullscreen
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -60,27 +62,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
-import androidx.media3.common.AudioAttributes
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.VideoSize
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.extractor.DefaultExtractorsFactory
-import androidx.media3.extractor.ts.AdtsExtractor
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.maifeipin.webmusic.BuildConfig
-import com.maifeipin.webmusic.core.cache.MediaCacheManager
 import com.maifeipin.webmusic.core.network.MediaFileDto
-import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
@@ -90,9 +76,22 @@ import com.maifeipin.webmusic.core.player.VideoWatchRepository
 import com.maifeipin.webmusic.service.PlaybackService
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
 import com.maifeipin.webmusic.ui.video.player.ClassifiedVideoError
+import com.maifeipin.webmusic.ui.video.player.DeviceVideoCapabilityProber
+import com.maifeipin.webmusic.ui.video.player.EngineSelectionDecision
+import com.maifeipin.webmusic.ui.video.player.EngineSelectionReason
+import com.maifeipin.webmusic.ui.video.player.ExoVideoPlayerController
+import com.maifeipin.webmusic.ui.video.player.RuntimeFailureKind
 import com.maifeipin.webmusic.ui.video.player.VIDEO_PERF_TAG
+import com.maifeipin.webmusic.ui.video.player.VideoAspectMode
+import com.maifeipin.webmusic.ui.video.player.VideoEngineMemoryStore
+import com.maifeipin.webmusic.ui.video.player.VideoEngineMode
+import com.maifeipin.webmusic.ui.video.player.VideoEngineSelector
+import com.maifeipin.webmusic.ui.video.player.VideoEngineType
+import com.maifeipin.webmusic.ui.video.player.VideoErrorCategory
 import com.maifeipin.webmusic.ui.video.player.VideoFallbackEngine
-import com.maifeipin.webmusic.ui.video.player.classifyExoPlaybackError
+import com.maifeipin.webmusic.ui.video.player.VideoMediaRequest
+import com.maifeipin.webmusic.ui.video.player.VideoPlayerController
+import com.maifeipin.webmusic.ui.video.player.VideoSwitchLaunchOptions
 import com.maifeipin.webmusic.ui.video.player.openInExternalPlayer
 import java.io.File
 
@@ -233,9 +232,12 @@ fun VideoPlayerDialog(
 
     val speedOptions = remember { listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var aspectMode by remember { mutableStateOf(VideoAspectMode.FIT) }
+    var isLockedState by remember { mutableStateOf(false) }
     var showEpisodeSheet by remember { mutableStateOf(false) }
     var episodeDrawerTab by remember { mutableIntStateOf(0) } // 0 = 同目录选集, 1 = 最近播放
     var showInfoHud by remember { mutableStateOf(false) }
+    var showEngineMenu by remember { mutableStateOf(false) }
     var fullscreenControlsVisible by remember { mutableStateOf(true) }
     var exoPlayerView by remember { mutableStateOf<PlayerView?>(null) }
     var videoResolutionText by remember(song.id) { mutableStateOf<String?>(null) }
@@ -249,117 +251,348 @@ fun VideoPlayerDialog(
         }
     }
 
-    var isBuffering by remember { mutableStateOf(true) }
-    var isVideoPlaying by remember { mutableStateOf(false) }
-    var playbackError by remember { mutableStateOf<PlaybackException?>(null) }
-    var useNativeFallback by remember { mutableStateOf(false) }
-    var nativeError by remember { mutableStateOf<String?>(null) }
-    var retryTrigger by remember { mutableIntStateOf(0) }
-
-    val exoPlayer = remember {
-        // 优先硬件解码，不支持的音频/封装格式（如 AC-3/DTS/EAC-3 等）自动回退至 FFmpeg 软解扩展
-        val renderersFactory = DefaultRenderersFactory(context.applicationContext).apply {
-            setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-        }
-        // 针对 NAS/SMB 大视频流调优缓冲窗口与回溯缓存，加快起播并减少回拖重新拉流
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 60_000,
-                /* bufferForPlaybackMs = */ 1_500,
-                /* bufferForPlaybackAfterRebufferMs = */ 3_000
-            )
-            .setBackBuffer(/* backBufferDurationMs = */ 10_000, /* retainBackBufferFromKeyframe = */ true)
-            .build()
-        val audioAttributes = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-            .build()
-        ExoPlayer.Builder(context, renderersFactory)
-            .setLoadControl(loadControl)
-            .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
-            .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
-            .build()
-            .apply {
-                playWhenReady = true
-            }
+    val deviceCapabilities = remember(context) { DeviceVideoCapabilityProber.probe(context) }
+    val engineMemoryStore = remember(context) { VideoEngineMemoryStore.getInstance(context) }
+    val versionFingerprint = remember(song.id, song.contentVersion, song.fileHash, song.sizeBytes, localFilePath, song.filePath) {
+        VideoEngineMemoryStore.buildVersionFingerprint(song, localFilePath)
+    }
+    val mediaHints = remember(song.id, song.container, song.videoCodec, song.audioCodec, song.filePath, localFilePath) {
+        VideoEngineSelector.extractHints(song, localFilePath)
     }
 
-    val sessionBridge = remember(exoPlayer) { VideoFallbackEngine.createSessionBridge(exoPlayer) }
-    var mediaOpenAtMs by remember(song.id, retryTrigger) { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    var engineMode by remember(song.id) { mutableStateOf(VideoEngineMode.AUTO) }
+    var rememberedEngine by remember(song.id, versionFingerprint, storageServerUrl) {
+        mutableStateOf(
+            engineMemoryStore.getRemembered(
+                canonicalServerUrl = storageServerUrl,
+                mediaId = song.id,
+                versionFingerprint = versionFingerprint,
+                deviceFingerprint = deviceCapabilities.deviceFingerprint
+            )?.engineTypeOrNull()
+        )
+    }
+    var activeDecision by remember(song.id) {
+        mutableStateOf(
+            VideoEngineSelector.selectInitialEngine(
+                hints = mediaHints,
+                capabilities = deviceCapabilities,
+                supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
+                mode = VideoEngineMode.AUTO,
+                rememberedEngine = rememberedEngine
+            )
+        )
+    }
+    var attemptedEngines by remember(song.id) { mutableStateOf(setOf(activeDecision.engine)) }
+    var fallbackHistory by remember(song.id) { mutableStateOf<List<String>>(emptyList()) }
+    var launchOptions by remember(song.id) {
+        mutableStateOf(
+            VideoSwitchLaunchOptions(
+                startPositionMs = null,
+                playWhenReady = true,
+                playbackSpeed = playbackSpeed,
+                aspectMode = aspectMode,
+                isEngineSwitch = false
+            )
+        )
+    }
+    var initialRequestedResumeMs by remember(song.id) { mutableLongStateOf(0L) }
+    var retryTrigger by remember { mutableIntStateOf(0) }
+    var engineSwitchNonce by remember(song.id) { mutableIntStateOf(0) }
 
-    LaunchedEffect(song.id, localFilePath, retryTrigger) {
-        playbackError = null
-        nativeError = null
+    var isBuffering by remember { mutableStateOf(true) }
+    var isVideoPlaying by remember { mutableStateOf(false) }
+    var classifiedError by remember { mutableStateOf<ClassifiedVideoError?>(null) }
+    var vlcController by remember { mutableStateOf<VideoPlayerController?>(null) }
+    var vlcVideoCodecLabel by remember(song.id) { mutableStateOf<String?>(null) }
+    var vlcAudioCodecLabel by remember(song.id) { mutableStateOf<String?>(null) }
+    var reachedEnd by remember(song.id) { mutableStateOf(false) }
+
+    val activeEngine = activeDecision.engine
+    val useNativeFallback = activeEngine == VideoEngineType.LIBVLC && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK
+
+    // 通过 rememberUpdatedState 把最新状态暴露给稳定回调，避免重建 ExoVideoPlayerController
+    val latestSong by rememberUpdatedState(song)
+    val latestStorageServerUrl by rememberUpdatedState(storageServerUrl)
+    val latestUsername by rememberUpdatedState(username)
+    val latestVersionFingerprint by rememberUpdatedState(versionFingerprint)
+    val latestEngineMode by rememberUpdatedState(engineMode)
+    val latestActiveDecision by rememberUpdatedState(activeDecision)
+    val latestAttemptedEngines by rememberUpdatedState(attemptedEngines)
+    val latestPlaybackSpeed by rememberUpdatedState(playbackSpeed)
+    val latestAspectMode by rememberUpdatedState(aspectMode)
+    val latestIsFullscreen by rememberUpdatedState(isFullscreen)
+    val latestIsLocked by rememberUpdatedState(isLockedState)
+    val latestInitialRequestedResumeMs by rememberUpdatedState(initialRequestedResumeMs)
+    val latestVlcController by rememberUpdatedState(vlcController)
+
+    lateinit var exoControllerRef: ExoVideoPlayerController
+    lateinit var triggerEngineSwitch: (target: VideoEngineType, decision: EngineSelectionDecision, isManual: Boolean) -> Unit
+
+    val exoController = remember {
+        ExoVideoPlayerController(
+            appContext = context.applicationContext,
+            onFirstFrameConfirmed = { confirmedSongId, width, height ->
+                if (confirmedSongId == latestSong.id) {
+                    if (width > 0 && height > 0) {
+                        videoResolutionText = "${width}×${height}"
+                    }
+                    engineMemoryStore.recordSuccess(
+                        canonicalServerUrl = latestStorageServerUrl,
+                        mediaId = latestSong.id,
+                        versionFingerprint = latestVersionFingerprint,
+                        deviceFingerprint = deviceCapabilities.deviceFingerprint,
+                        engine = VideoEngineType.EXO,
+                        reason = latestActiveDecision.reason.name
+                    )
+                    rememberedEngine = VideoEngineType.EXO
+                }
+            },
+            onPlaybackEnded = {
+                reachedEnd = true
+                val dur = exoControllerRef.currentDurationMs().takeIf { it > 0L } ?: latestSong.resolvedDurationMs()
+                repo.markCompleted(
+                    canonicalServerUrl = latestStorageServerUrl,
+                    username = latestUsername,
+                    song = latestSong,
+                    playbackContext = latestPlaybackContext,
+                    durationMs = dur
+                )
+                latestOnWatchCompletionChanged?.invoke()
+                val next = latestNextEpisode
+                val selector = latestOnSelectEpisode
+                if (next != null && selector != null) {
+                    Toast.makeText(
+                        context,
+                        "自动连播下一集：${next.title ?: "第 ${latestCurrentIndex + 2} 集"}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    selector(next)
+                }
+            },
+            onRuntimeFailure = { failureKind, error, _ ->
+                val fallbackDecision = VideoEngineSelector.decideRuntimeFallback(
+                    currentEngine = latestActiveDecision.engine,
+                    attemptedEngines = latestAttemptedEngines,
+                    mode = latestEngineMode,
+                    supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
+                    failureKind = failureKind
+                )
+                if (fallbackDecision != null) {
+                    Log.w(
+                        VIDEO_PERF_TAG,
+                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=auto-fallback song=${latestSong.id} kind=$failureKind target=${fallbackDecision.engine} reason=${fallbackDecision.reason}"
+                    )
+                    triggerEngineSwitch(fallbackDecision.engine, fallbackDecision, false)
+                } else {
+                    classifiedError = error
+                    isBuffering = false
+                    isVideoPlaying = false
+                }
+            }
+        )
+    }
+    exoControllerRef = exoController
+
+    val exoUiState by exoController.uiState.collectAsState()
+    val exoTelemetry by exoController.telemetry.collectAsState()
+    val exoPlayer = exoController.exoPlayer
+    val sessionBridge = remember(exoPlayer) { VideoFallbackEngine.createSessionBridge(exoPlayer) }
+
+    triggerEngineSwitch = { targetEngine, decision, isManual ->
+        val currentCtrl: VideoPlayerController =
+            if (latestActiveDecision.engine == VideoEngineType.LIBVLC && latestVlcController != null) {
+                latestVlcController!!
+            } else {
+                exoController
+            }
+        val snapshot = currentCtrl.captureSnapshot(
+            isFullscreen = latestIsFullscreen,
+            isLocked = latestIsLocked,
+            playbackContext = latestPlaybackContext
+        )
+        val inheritedPosMs = snapshot.positionMs.takeIf { it > 0L } ?: latestInitialRequestedResumeMs
+        val note = if (isManual) {
+            "手动切换：${latestActiveDecision.engine.displayName} → ${targetEngine.displayName}"
+        } else {
+            "自动兜底：${decision.reason.label}"
+        }
+        fallbackHistory = (fallbackHistory + note).takeLast(6)
+        attemptedEngines = latestAttemptedEngines + targetEngine
+        playbackSpeed = snapshot.playbackSpeed
+        aspectMode = snapshot.aspectMode
+        isFullscreen = snapshot.isFullscreen
+        isLockedState = snapshot.isLocked
+        launchOptions = VideoSwitchLaunchOptions(
+            startPositionMs = inheritedPosMs,
+            playWhenReady = if (isManual) snapshot.playWhenReady else true,
+            playbackSpeed = snapshot.playbackSpeed,
+            aspectMode = snapshot.aspectMode,
+            isEngineSwitch = true
+        )
+        classifiedError = null
         isBuffering = true
-        mediaOpenAtMs = SystemClock.elapsedRealtime()
+        isVideoPlaying = false
+        if (targetEngine == VideoEngineType.LIBVLC) {
+            exoController.pause()
+        } else {
+            latestVlcController?.pause()
+        }
+        activeDecision = decision
+        engineSwitchNonce++
+        if (!isManual) {
+            Toast.makeText(context, "已自动切换至 ${targetEngine.displayName}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // 同步 ExoPlayer UI 状态（仅当 ExoPlayer 为当前活跃内核时）
+    LaunchedEffect(exoUiState, useNativeFallback) {
+        if (!useNativeFallback) {
+            isBuffering = exoUiState.isBuffering
+            isVideoPlaying = exoUiState.isPlaying
+            if (exoUiState.videoWidth > 0 && exoUiState.videoHeight > 0) {
+                videoResolutionText = "${exoUiState.videoWidth}×${exoUiState.videoHeight}"
+            }
+        }
+    }
+
+    // 当切集或主动重试时重置每片会话状态并重新通过 VideoEngineSelector 决策
+    LaunchedEffect(song.id, localFilePath, retryTrigger) {
+        reachedEnd = false
+        classifiedError = null
+        isBuffering = true
+        isVideoPlaying = false
+        vlcVideoCodecLabel = null
+        vlcAudioCodecLabel = null
+
+        val remembered = engineMemoryStore.getRemembered(
+            canonicalServerUrl = storageServerUrl,
+            mediaId = song.id,
+            versionFingerprint = versionFingerprint,
+            deviceFingerprint = deviceCapabilities.deviceFingerprint
+        )?.engineTypeOrNull()
+        rememberedEngine = remembered
+
+        val decision = VideoEngineSelector.selectInitialEngine(
+            hints = mediaHints,
+            capabilities = deviceCapabilities,
+            supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
+            mode = engineMode,
+            rememberedEngine = remembered
+        )
+        val savedResume = if (startFromBeginning) {
+            0L
+        } else {
+            repo.getSavedResumePositionMs(storageServerUrl, username, song.id)
+        }
+        initialRequestedResumeMs = savedResume
+        activeDecision = decision
+        attemptedEngines = setOf(decision.engine)
+        fallbackHistory = emptyList()
+        launchOptions = VideoSwitchLaunchOptions(
+            startPositionMs = savedResume,
+            playWhenReady = true,
+            playbackSpeed = playbackSpeed,
+            aspectMode = aspectMode,
+            isEngineSwitch = false
+        )
+        engineSwitchNonce++
+    }
+
+    // 统一驱动 ExoPlayer 准备或待机（配合 LibVLC MediaSession 占位；engineSwitchNonce==0 时等待初始决策就绪，杜绝双次开流）
+    LaunchedEffect(song.id, localFilePath, engineSwitchNonce) {
+        if (engineSwitchNonce == 0) return@LaunchedEffect
+        val decision = activeDecision
+        val currentLaunch = launchOptions
         Log.i(
             VIDEO_PERF_TAG,
-            "flavor=${BuildConfig.PLAYER_FLAVOR} event=open song=${song.id} ext=${song.filePath?.substringAfterLast('.', "")?.lowercase().orEmpty()}"
+            "flavor=${BuildConfig.PLAYER_FLAVOR} event=open song=${song.id} ext=${mediaHints.extension} " +
+                "selected=${decision.engine} reason=${decision.reason} mode=$engineMode remembered=$rememberedEngine " +
+                "startMs=${currentLaunch.startPositionMs ?: 0L} switch=${currentLaunch.isEngineSwitch}"
         )
-        val metadata = MediaMetadata.Builder()
-            .setTitle(song.title ?: "未知 MV")
-            .setArtist(song.artist ?: "未知艺术家")
-            .setAlbumTitle(song.album ?: "")
-            .build()
-        val placeholderItem = MediaItem.Builder()
-            .setUri(Uri.parse("webmusic://video/${song.id}"))
-            .setMediaId("video_${song.id}")
-            .setMediaMetadata(metadata)
-            .build()
-        // Full 变体：.avi / .flv 等旧规则直通 LibVLC；Lite 变体：一律交由 Media3 真实尝试解码
-        if (VideoFallbackEngine.SUPPORTS_VLC_FALLBACK && VideoFallbackEngine.isFallbackPreferredFormat(localFilePath ?: song.filePath)) {
-            exoPlayer.stop()
-            exoPlayer.setMediaItem(placeholderItem)
+        if (decision.engine == VideoEngineType.LIBVLC && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
+            exoController.setEngineStandbyWithPlaceholder(song)
             sessionBridge.setFallbackActive(true)
-            useNativeFallback = true
             return@LaunchedEffect
         }
+
         sessionBridge.setFallbackActive(false)
-        useNativeFallback = false
-        val resumePosMs = if (startFromBeginning) 0L else repo.getSavedResumePositionMs(storageServerUrl, username, song.id)
-        if (!localFilePath.isNullOrEmpty()) {
-            val uri = com.maifeipin.webmusic.core.storage.MediaImportFilter.toPlayableUri(localFilePath)
-            val mediaItem = MediaItem.Builder()
-                .setUri(uri)
-                .setMediaId("video_${song.id}")
-                .setMediaMetadata(metadata)
-                .build()
-            exoPlayer.setMediaItem(mediaItem, resumePosMs)
-        } else {
-            val streamUrl = "${serverUrl.trimEnd('/')}/api/media/stream/${song.id}"
-            val okHttpClient = WebMusicNetwork.createClientWithToken(token ?: "", readTimeoutSeconds = 60)
-                .newBuilder()
-                .retryOnConnectionFailure(true)
-                .build()
-            val cacheDataSourceFactory = MediaCacheManager.createCacheDataSourceFactory(
-                context.applicationContext,
-                okHttpClient
+        val startMs = (currentLaunch.startPositionMs ?: 0L).coerceAtLeast(0L)
+        exoController.prepare(
+            VideoMediaRequest(
+                song = song,
+                serverUrl = serverUrl,
+                storageServerUrl = storageServerUrl,
+                username = username,
+                token = token,
+                localFilePath = localFilePath,
+                playbackContext = latestPlaybackContext,
+                startFromBeginning = startFromBeginning,
+                launchOptions = currentLaunch.copy(startPositionMs = startMs)
             )
-            // 启用恒定码率 Seek 兜底，提升 TS / ADTS 等容器的解复用与拖动兼容性
-            val extractorsFactory = DefaultExtractorsFactory()
-                .setConstantBitrateSeekingEnabled(true)
-                .setAdtsExtractorFlags(AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING)
-            val mediaSourceFactory = DefaultMediaSourceFactory(context.applicationContext, extractorsFactory)
-                .setDataSourceFactory(cacheDataSourceFactory)
-            val cacheKey = "video_${storageServerUrl.trimEnd('/')}_${song.id}_${song.contentVersion ?: song.fileHash ?: ""}"
-            val mediaItem = MediaItem.Builder()
-                .setUri(Uri.parse(streamUrl))
-                .setMediaId("video_${song.id}")
-                .setCustomCacheKey(cacheKey)
-                .setMediaMetadata(metadata)
-                .build()
-            val mediaSource = mediaSourceFactory.createMediaSource(mediaItem)
-            exoPlayer.setMediaSource(mediaSource, resumePosMs)
-        }
-        exoPlayer.prepare()
-        if (resumePosMs > 0L) {
+        )
+        if (!currentLaunch.isEngineSwitch && startMs > 0L) {
             Toast.makeText(
                 context,
-                "已续播至 ${VideoProgressStore.formatPosition(resumePosMs)}",
+                "已续播至 ${VideoProgressStore.formatPosition(startMs)}",
                 Toast.LENGTH_SHORT
             ).show()
+        }
+    }
+
+    // 持续异常缓冲守护（区分慢网/断网与解复用同步卡死，例如创维 TV 上 AVI XVID 停在 STATE_BUFFERING 无音画输出）
+    LaunchedEffect(song.id, activeEngine, engineSwitchNonce, engineMode) {
+        if (activeEngine != VideoEngineType.EXO ||
+            !VideoFallbackEngine.SUPPORTS_VLC_FALLBACK ||
+            engineMode != VideoEngineMode.AUTO
+        ) {
+            return@LaunchedEffect
+        }
+        val windowStartWall = SystemClock.elapsedRealtime()
+        var lastBufferedMs = exoController.currentBufferedPositionMs()
+        var lastWindowBufferedMs = lastBufferedMs
+        var ticks = 0
+        while (true) {
+            delay(2_000L)
+            ticks++
+            val ui = exoController.uiState.value
+            val tel = exoController.telemetry.value
+            if (ui.firstFrameRendered || ui.error != null) {
+                break
+            }
+            val now = SystemClock.elapsedRealtime()
+            val curBuffered = exoController.currentBufferedPositionMs()
+            val advance = (curBuffered - lastWindowBufferedMs).coerceAtLeast(0L)
+            if (ticks % 2 == 0) {
+                lastWindowBufferedMs = lastBufferedMs
+                lastBufferedMs = curBuffered
+            }
+            val elapsed = now - (tel.mediaOpenAtMs.takeIf { it > 0L } ?: windowStartWall)
+            val shouldFallback = VideoEngineSelector.shouldTriggerStallFallback(
+                extension = mediaHints.extension,
+                elapsedSinceOpenMs = elapsed,
+                firstFrameRendered = ui.firstFrameRendered,
+                isBuffering = ui.isBuffering,
+                hasNetworkLoadError = tel.hasNetworkLoadError,
+                hasStreamMetadataOrDecoder = tel.hasStreamMetadataOrDecoder,
+                bufferAdvanceLastWindowMs = advance
+            )
+            if (shouldFallback) {
+                val decision = VideoEngineSelector.decideRuntimeFallback(
+                    currentEngine = VideoEngineType.EXO,
+                    attemptedEngines = latestAttemptedEngines,
+                    mode = latestEngineMode,
+                    supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
+                    failureKind = RuntimeFailureKind.STALLED_BUFFERING
+                )
+                if (decision != null) {
+                    Log.w(
+                        VIDEO_PERF_TAG,
+                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=stall-fallback song=${song.id} ext=${mediaHints.extension} elapsed=${elapsed}ms buf=${curBuffered}ms"
+                    )
+                    triggerEngineSwitch(decision.engine, decision, false)
+                }
+                break
+            }
         }
     }
 
@@ -373,186 +606,22 @@ fun VideoPlayerDialog(
         }
     }
 
-    // 先声明 exoPlayer 生命周期释放，保证反序（LIFO）销毁时下方的监听与断点保存先执行、最后再 stop/release
-    DisposableEffect(exoPlayer) {
+    // 先声明 exoController 生命周期释放，保证反序（LIFO）销毁时下方的断点保存先执行、最后再 stop/release
+    DisposableEffect(exoController) {
         onDispose {
-            exoPlayer.stop()
-            exoPlayer.release()
+            exoController.release()
         }
     }
 
-    // 记录一次真实视频尺寸，并监听缓冲/播放/错误状态，避免不支持的视频静默黑屏或卡死
+    // 切集或销毁时为 ExoPlayer 保存当前播放断点（LibVLC 在 VlcVideoPlayerView 内部对称保存）
     val latestUseNativeFallback by rememberUpdatedState(useNativeFallback)
-    val latestMediaOpenAtMs by rememberUpdatedState(mediaOpenAtMs)
-    DisposableEffect(exoPlayer, song.id) {
-        var reachedEnd = false
-        var firstFrameLogged = false
-        var pendingSeekStartMs = 0L
-        var totalDroppedFrames = 0L
-
-        val analyticsListener = object : AnalyticsListener {
-            override fun onRenderedFirstFrame(
-                eventTime: AnalyticsListener.EventTime,
-                output: Any,
-                renderTimeMs: Long
-            ) {
-                if (!firstFrameLogged) {
-                    firstFrameLogged = true
-                    val costMs = SystemClock.elapsedRealtime() - latestMediaOpenAtMs
-                    val vFmt = exoPlayer.videoFormat
-                    val aFmt = exoPlayer.audioFormat
-                    Log.i(
-                        VIDEO_PERF_TAG,
-                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=first-frame song=${song.id} cost=${costMs}ms " +
-                            "v=${vFmt?.sampleMimeType ?: "none"}(${vFmt?.width ?: 0}x${vFmt?.height ?: 0}) " +
-                            "a=${aFmt?.sampleMimeType ?: "none"}(ch=${aFmt?.channelCount ?: 0})"
-                    )
-                }
-            }
-
-            override fun onDroppedVideoFrames(
-                eventTime: AnalyticsListener.EventTime,
-                droppedFrames: Int,
-                elapsedMs: Long
-            ) {
-                totalDroppedFrames += droppedFrames
-                if (droppedFrames > 0) {
-                    Log.i(
-                        VIDEO_PERF_TAG,
-                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=dropped-frames song=${song.id} batch=$droppedFrames total=$totalDroppedFrames"
-                    )
-                }
-            }
-
-            override fun onVideoDecoderInitialized(
-                eventTime: AnalyticsListener.EventTime,
-                decoderName: String,
-                initializedTimestampMs: Long,
-                initializationDurationMs: Long
-            ) {
-                Log.i(
-                    VIDEO_PERF_TAG,
-                    "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=video-decoder song=${song.id} name=$decoderName init=${initializationDurationMs}ms"
-                )
-            }
-
-            override fun onAudioDecoderInitialized(
-                eventTime: AnalyticsListener.EventTime,
-                decoderName: String,
-                initializedTimestampMs: Long,
-                initializationDurationMs: Long
-            ) {
-                Log.i(
-                    VIDEO_PERF_TAG,
-                    "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=audio-decoder song=${song.id} name=$decoderName init=${initializationDurationMs}ms"
-                )
-            }
-        }
-        exoPlayer.addAnalyticsListener(analyticsListener)
-
-        val listener = object : Player.Listener {
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0) {
-                    videoResolutionText = "${videoSize.width}×${videoSize.height}"
-                }
-                Log.d(
-                    FULLSCREEN_TAG,
-                    "video size=${videoSize.width}x${videoSize.height} par=${videoSize.pixelWidthHeightRatio}"
-                )
-            }
-
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                isVideoPlaying = isPlaying
-            }
-
-            override fun onPositionDiscontinuity(
-                oldPosition: Player.PositionInfo,
-                newPosition: Player.PositionInfo,
-                reason: Int
-            ) {
-                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-                    pendingSeekStartMs = SystemClock.elapsedRealtime()
-                    Log.i(
-                        VIDEO_PERF_TAG,
-                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=seek-start song=${song.id} targetMs=${newPosition.positionMs}"
-                    )
-                }
-            }
-
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                isBuffering = playbackState == Player.STATE_BUFFERING
-                if (playbackState == Player.STATE_READY) {
-                    playbackError = null
-                    if (pendingSeekStartMs > 0L) {
-                        val seekCost = SystemClock.elapsedRealtime() - pendingSeekStartMs
-                        pendingSeekStartMs = 0L
-                        Log.i(
-                            VIDEO_PERF_TAG,
-                            "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=seek-ready song=${song.id} cost=${seekCost}ms posMs=${exoPlayer.currentPosition}"
-                        )
-                    }
-                } else if (playbackState == Player.STATE_ENDED) {
-                    reachedEnd = true
-                    repo.markCompleted(
-                        canonicalServerUrl = storageServerUrl,
-                        username = username,
-                        song = song,
-                        playbackContext = latestPlaybackContext,
-                        durationMs = exoPlayer.duration.takeIf { it > 0L } ?: song.resolvedDurationMs()
-                    )
-                    latestOnWatchCompletionChanged?.invoke()
-                    val next = latestNextEpisode
-                    val selector = latestOnSelectEpisode
-                    if (next != null && selector != null) {
-                        Toast.makeText(
-                            context,
-                            "自动连播下一集：${next.title ?: "第 ${latestCurrentIndex + 2} 集"}",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        selector(next)
-                    }
-                }
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                val classified = classifyExoPlaybackError(error)
-                Log.e(
-                    VIDEO_PERF_TAG,
-                    "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=error song=${song.id} category=${classified.category} code=${error.errorCodeName} cause=${classified.causeDetail}",
-                    error
-                )
-                isBuffering = false
-                isVideoPlaying = false
-                if (!useNativeFallback && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK && VideoFallbackEngine.shouldFallbackOnError(error)) {
-                    Log.w(FULLSCREEN_TAG, "Switching to fallback decoder for song=${song.id}")
-                    val metadata = MediaMetadata.Builder()
-                        .setTitle(song.title ?: "未知 MV")
-                        .setArtist(song.artist ?: "未知艺术家")
-                        .setAlbumTitle(song.album ?: "")
-                        .build()
-                    val placeholderItem = MediaItem.Builder()
-                        .setUri(Uri.parse("webmusic://video/${song.id}"))
-                        .setMediaId("video_${song.id}")
-                        .setMediaMetadata(metadata)
-                        .build()
-                    exoPlayer.stop()
-                    exoPlayer.setMediaItem(placeholderItem)
-                    sessionBridge.setFallbackActive(true)
-                    playbackError = null
-                    nativeError = null
-                    isBuffering = true
-                    useNativeFallback = true
-                } else {
-                    playbackError = error
-                }
-            }
-        }
-        exoPlayer.addListener(listener)
+    val latestReachedEnd by rememberUpdatedState(reachedEnd)
+    DisposableEffect(exoController, song.id) {
         onDispose {
             runCatching {
-                if (!latestUseNativeFallback && !reachedEnd) {
-                    val pos = exoPlayer.currentPosition
-                    val dur = exoPlayer.duration
+                if (!latestUseNativeFallback && !latestReachedEnd) {
+                    val pos = exoController.currentPositionMs()
+                    val dur = exoController.currentDurationMs()
                     repo.savePlaybackProgress(
                         canonicalServerUrl = storageServerUrl,
                         username = username,
@@ -568,18 +637,17 @@ fun VideoPlayerDialog(
                     }
                 }
             }
-            runCatching { exoPlayer.removeListener(listener) }
-            runCatching { exoPlayer.removeAnalyticsListener(analyticsListener) }
         }
     }
 
     // ExoPlayer 播放期间每 10 秒异步节流保存一次观看进度（仅更新本地进度，不触发网络选集拉取）
-    LaunchedEffect(exoPlayer, song.id, isVideoPlaying, useNativeFallback) {
+    LaunchedEffect(exoController, song.id, isVideoPlaying, useNativeFallback) {
         if (!useNativeFallback && isVideoPlaying) {
             while (true) {
                 delay(10_000L)
-                val pos = exoPlayer.currentPosition
-                val dur = exoPlayer.duration
+                exoController.refreshProgress()
+                val pos = exoController.currentPositionMs()
+                val dur = exoController.currentDurationMs()
                 repo.savePlaybackProgress(
                     canonicalServerUrl = storageServerUrl,
                     username = username,
@@ -597,13 +665,16 @@ fun VideoPlayerDialog(
         }
     }
 
-    LaunchedEffect(playbackSpeed, song.id, exoPlayer) {
-        runCatching { exoPlayer.setPlaybackSpeed(playbackSpeed) }
+    LaunchedEffect(playbackSpeed, song.id, exoController) {
+        exoController.setPlaybackSpeed(playbackSpeed)
+    }
+    LaunchedEffect(aspectMode, song.id, exoController) {
+        exoController.setAspectMode(aspectMode)
     }
 
     // 无论横屏全屏还是竖屏播放，只要正在播放且无报错就保持屏幕常亮
-    DisposableEffect(isVideoPlaying, playbackError, nativeError, activity) {
-        if (isVideoPlaying && playbackError == null && nativeError == null) {
+    DisposableEffect(isVideoPlaying, classifiedError, activity) {
+        if (isVideoPlaying && classifiedError == null) {
             activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -667,6 +738,7 @@ fun VideoPlayerDialog(
     // 现在播放器是 Activity 里的浮层，得自己接管返回）
     BackHandler(enabled = true) {
         when {
+            showEngineMenu -> showEngineMenu = false
             showEpisodeSheet -> showEpisodeSheet = false
             showInfoHud -> showInfoHud = false
             isFullscreen -> isFullscreen = false
@@ -674,16 +746,15 @@ fun VideoPlayerDialog(
         }
     }
 
-    // 画面一律按视频原始比例显示（media3 PlayerView 默认的 RESIZE_MODE_FIT），
-    // 不做裁剪或拉伸：20:9 屏幕看 16:9 视频左右留下的黑边属于正常比例留白，不额外处理。
+    // 画面一律按当前 aspectMode 渲染（默认 FIT 居中不裁剪，跨内核切换完整继承）。
     Box(
         modifier = Modifier
             .fillMaxSize()
             .zIndex(1f)
             .background(Color.Black)
     ) {
-        // 视频渲染器视图：Full 变体保留 LibVLC 兜底；Lite 变体全程纯 Media3 + FFmpeg 音频扩展
-        if (useNativeFallback && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
+        // 视频渲染器视图：Full 变体由 VideoEngineSelector 智能调度 ExoPlayer / LibVLC；Lite 变体全程纯 Media3
+        if (engineSwitchNonce > 0 && useNativeFallback && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
             VideoFallbackEngine.FallbackVideoPlayerView(
                 song = song,
                 serverUrl = serverUrl,
@@ -694,15 +765,33 @@ fun VideoPlayerDialog(
                 playbackContext = latestPlaybackContext,
                 watchRepository = repo,
                 startFromBeginning = startFromBeginning,
-                retryTrigger = retryTrigger,
+                retryTrigger = retryTrigger + engineSwitchNonce * 1000,
+                launchOptions = launchOptions,
                 playbackSpeed = playbackSpeed,
+                aspectMode = aspectMode,
                 sessionBridge = sessionBridge,
+                onControllerReady = { ctrl -> vlcController = ctrl },
                 onBufferingChanged = { isBuffering = it },
                 onPlayingChanged = { isVideoPlaying = it },
                 onVideoSizeKnown = { w, h ->
                     if (w > 0 && h > 0) {
                         videoResolutionText = "${w}×${h}"
                     }
+                },
+                onFirstFrameConfirmed = {
+                    engineMemoryStore.recordSuccess(
+                        canonicalServerUrl = latestStorageServerUrl,
+                        mediaId = latestSong.id,
+                        versionFingerprint = latestVersionFingerprint,
+                        deviceFingerprint = deviceCapabilities.deviceFingerprint,
+                        engine = VideoEngineType.LIBVLC,
+                        reason = latestActiveDecision.reason.name
+                    )
+                    rememberedEngine = VideoEngineType.LIBVLC
+                },
+                onDiagnosticsUpdated = { vCodec, aCodec, _ ->
+                    vlcVideoCodecLabel = vCodec
+                    vlcAudioCodecLabel = aCodec
                 },
                 onControlsVisibilityChanged = { visible ->
                     fullscreenControlsVisible = visible
@@ -724,30 +813,21 @@ fun VideoPlayerDialog(
                 onError = { msg ->
                     isBuffering = false
                     isVideoPlaying = false
-                    nativeError = msg
+                    classifiedError = ClassifiedVideoError(
+                        category = VideoErrorCategory.UNKNOWN,
+                        headline = "LibVLC 播放失败",
+                        message = msg
+                    )
                 },
                 modifier = Modifier.fillMaxSize()
             )
         } else {
             val lifecycleOwner = LocalLifecycleOwner.current
-            DisposableEffect(lifecycleOwner, exoPlayer) {
-                var wasStopped = false
+            DisposableEffect(lifecycleOwner, exoController) {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
-                        Lifecycle.Event.ON_STOP -> wasStopped = true
-                        Lifecycle.Event.ON_START -> {
-                            if (wasStopped) {
-                                wasStopped = false
-                                exoPlayerView?.let { view ->
-                                    // 锁屏重新亮屏后重绑 Surface 并刷新当前帧，防止 SurfaceView 黑屏
-                                    view.player = null
-                                    view.player = exoPlayer
-                                    if (!exoPlayer.isPlaying && exoPlayer.currentPosition > 0L) {
-                                        exoPlayer.seekTo(exoPlayer.currentPosition)
-                                    }
-                                }
-                            }
-                        }
+                        Lifecycle.Event.ON_STOP -> exoController.onHostStop()
+                        Lifecycle.Event.ON_START -> exoController.onHostStart()
                         else -> Unit
                     }
                 }
@@ -769,23 +849,16 @@ fun VideoPlayerDialog(
                             }
                         )
                         exoPlayerView = this
+                        exoController.bindPlayerView(this)
                     }
+                },
+                update = { view ->
+                    exoController.bindPlayerView(view)
                 },
                 modifier = Modifier.fillMaxSize()
             )
         }
 
-        val classifiedError: ClassifiedVideoError? = remember(playbackError, nativeError) {
-            when {
-                nativeError != null -> ClassifiedVideoError(
-                    category = com.maifeipin.webmusic.ui.video.player.VideoErrorCategory.UNKNOWN,
-                    headline = "视频播放失败",
-                    message = nativeError!!
-                )
-                playbackError != null -> classifyExoPlaybackError(playbackError!!)
-                else -> null
-            }
-        }
         if (isBuffering && classifiedError == null) {
             CircularProgressIndicator(
                 color = GreenPrimary,
@@ -793,7 +866,8 @@ fun VideoPlayerDialog(
             )
         }
 
-        if (classifiedError != null) {
+        val currentError = classifiedError
+        if (currentError != null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -810,18 +884,18 @@ fun VideoPlayerDialog(
                     modifier = Modifier.size(44.dp)
                 )
                 Text(
-                    text = classifiedError.headline,
+                    text = currentError.headline,
                     color = Color.White,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = classifiedError.message,
+                    text = currentError.message,
                     color = Color.LightGray,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
                 )
-                classifiedError.codeLabel?.let { codeLabel ->
+                currentError.codeLabel?.let { codeLabel ->
                     Text(
                         text = "错误代码：$codeLabel",
                         color = Color.Gray,
@@ -829,7 +903,7 @@ fun VideoPlayerDialog(
                         textAlign = TextAlign.Center
                     )
                 }
-                classifiedError.causeDetail?.let { causeDetail ->
+                currentError.causeDetail?.let { causeDetail ->
                     Text(
                         text = causeDetail,
                         color = Color.Gray,
@@ -840,13 +914,14 @@ fun VideoPlayerDialog(
                     )
                 }
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.padding(top = 4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .horizontalScroll(rememberScrollState())
                 ) {
                     OutlinedButton(
                         onClick = {
-                            playbackError = null
-                            nativeError = null
+                            classifiedError = null
                             isBuffering = true
                             retryTrigger++
                         },
@@ -860,9 +935,33 @@ fun VideoPlayerDialog(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("重试")
                     }
+                    if (VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
+                        val altEngine = if (useNativeFallback) VideoEngineType.EXO else VideoEngineType.LIBVLC
+                        OutlinedButton(
+                            onClick = {
+                                engineMode = if (altEngine == VideoEngineType.LIBVLC) {
+                                    VideoEngineMode.FORCE_VLC
+                                } else {
+                                    VideoEngineMode.FORCE_EXO
+                                }
+                                triggerEngineSwitch(
+                                    altEngine,
+                                    EngineSelectionDecision(
+                                        engine = altEngine,
+                                        reason = EngineSelectionReason.MANUAL_OVERRIDE,
+                                        detail = "手动切换至 ${altEngine.displayName}"
+                                    ),
+                                    true
+                                )
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = GreenPrimary)
+                        ) {
+                            Text("切至 ${if (altEngine == VideoEngineType.LIBVLC) "LibVLC" else "Media3"}")
+                        }
+                    }
                     Button(
                         onClick = {
-                            exoPlayer.pause()
+                            if (useNativeFallback) vlcController?.pause() else exoController.pause()
                             scope.launch {
                                 openInExternalPlayer(
                                     context = context,
@@ -945,7 +1044,7 @@ fun VideoPlayerDialog(
 
                     IconButton(
                         onClick = {
-                            exoPlayer.pause()
+                            if (useNativeFallback) vlcController?.pause() else exoController.pause()
                             scope.launch {
                                 openInExternalPlayer(
                                     context = context,
@@ -1110,7 +1209,42 @@ fun VideoPlayerDialog(
                         )
                     }
 
-                    // 元数据透明画布开关
+                    // 内核选择与诊断胶囊（Full 支持手动切换 Media3 / LibVLC / 自动；Lite 仅展示 Media3 与诊断）
+                    Surface(
+                        color = if (useNativeFallback || engineMode != VideoEngineMode.AUTO) {
+                            GreenPrimary.copy(alpha = 0.22f)
+                        } else {
+                            Color.White.copy(alpha = 0.14f)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.clickable { showEngineMenu = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = "切换播放内核",
+                                tint = if (useNativeFallback || engineMode != VideoEngineMode.AUTO) GreenPrimary else Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = when {
+                                    useNativeFallback && engineMode == VideoEngineMode.FORCE_VLC -> "LibVLC·手动"
+                                    useNativeFallback -> "LibVLC"
+                                    engineMode == VideoEngineMode.FORCE_EXO -> "Media3·手动"
+                                    else -> "Media3"
+                                },
+                                color = if (useNativeFallback || engineMode != VideoEngineMode.AUTO) GreenPrimary else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    // 播放诊断透明画布开关
                     Surface(
                         color = if (showInfoHud) GreenPrimary.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.14f),
                         shape = RoundedCornerShape(12.dp),
@@ -1122,31 +1256,16 @@ fun VideoPlayerDialog(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Info,
-                                contentDescription = "视频信息",
+                                contentDescription = "播放诊断",
                                 tint = if (showInfoHud) GreenPrimary else Color.White,
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(3.dp))
                             Text(
-                                text = "信息",
+                                text = "诊断",
                                 color = if (showInfoHud) GreenPrimary else Color.White,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-
-                    if (useNativeFallback) {
-                        Surface(
-                            color = Color.White.copy(alpha = 0.16f),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(
-                                text = "VLC 内核",
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
                     }
@@ -1205,12 +1324,22 @@ fun VideoPlayerDialog(
                     }
                 }
                 IconButton(
+                    onClick = { showEngineMenu = true },
+                    modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Tune,
+                        contentDescription = "播放内核",
+                        tint = if (useNativeFallback) GreenPrimary else Color.White
+                    )
+                }
+                IconButton(
                     onClick = { showInfoHud = !showInfoHud },
                     modifier = Modifier.background(Color.Black.copy(alpha = 0.45f), CircleShape)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Info,
-                        contentDescription = "视频信息",
+                        contentDescription = "播放诊断",
                         tint = if (showInfoHud) GreenPrimary else Color.White
                     )
                 }
@@ -1268,7 +1397,7 @@ fun VideoPlayerDialog(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "视频元数据",
+                            text = "播放诊断与视频信息",
                             color = GreenPrimary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
@@ -1295,6 +1424,75 @@ fun VideoPlayerDialog(
                             fontSize = 11.sp
                         )
                     }
+                    val activeCap = if (useNativeFallback) {
+                        com.maifeipin.webmusic.ui.video.player.VideoEngineCapabilities.LIBVLC_DEFAULT
+                    } else {
+                        exoController.capabilities
+                    }
+                    Text(
+                        text = "内核：${activeEngine.displayName}（${engineMode.label}）• 倍速 ${if (playbackSpeed % 1f == 0f) "${playbackSpeed.toInt()}.0x" else "${playbackSpeed}x"} • ${aspectMode.label}",
+                        color = Color.White,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        text = "选择依据：${activeDecision.detail}",
+                        color = GreenPrimary.copy(alpha = 0.9f),
+                        fontSize = 11.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val vDecText = if (useNativeFallback) {
+                        vlcVideoCodecLabel ?: "LibVLC HW/SW"
+                    } else {
+                        listOfNotNull(exoTelemetry.videoDecoderName, exoTelemetry.videoMimeType)
+                            .joinToString(" / ")
+                            .ifEmpty { "等待视频解码器..." }
+                    }
+                    val aDecText = if (useNativeFallback) {
+                        vlcAudioCodecLabel ?: "LibVLC Audio"
+                    } else {
+                        val ch = exoTelemetry.audioChannelCount.takeIf { it > 0 }?.let { " ${it}ch" }.orEmpty()
+                        listOfNotNull(exoTelemetry.audioDecoderName, exoTelemetry.audioMimeType)
+                            .joinToString(" / ")
+                            .ifEmpty { "无音轨/待初始化" } + ch
+                    }
+                    Text(
+                        text = "视频解码：$vDecText${if (!useNativeFallback) " • 丢帧 ${exoTelemetry.droppedFrames}" else ""}",
+                        color = Color.LightGray,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "音频解码：$aDecText • 缓冲轨 ${if (activeCap.hasBufferedPosition) "真实位置" else "仅加载态"}",
+                        color = Color.LightGray,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "设备能力：${deviceCapabilities.toDiagnosticSummary()}",
+                        color = Color.LightGray,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    rememberedEngine?.let { mem ->
+                        Text(
+                            text = "本片记忆内核：${mem.displayName}",
+                            color = Color.LightGray,
+                            fontSize = 11.sp
+                        )
+                    }
+                    if (fallbackHistory.isNotEmpty()) {
+                        Text(
+                            text = "切换轨迹：${fallbackHistory.joinToString(" → ")}",
+                            color = Color(0xFFFFD54F),
+                            fontSize = 10.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     if (!song.album.isNullOrBlank()) {
                         Text(
                             text = "合集：${song.album}${if (effectivePlaylist.size > 1) "（第 ${currentIndex + 1}/${effectivePlaylist.size} 集）" else ""}",
@@ -1318,13 +1516,127 @@ fun VideoPlayerDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = "内核：${if (useNativeFallback) "LibVLC" else "ExoPlayer"} • 倍速 ${if (playbackSpeed % 1f == 0f) "${playbackSpeed.toInt()}.0x" else "${playbackSpeed}x"}",
-                        color = Color.LightGray,
-                        fontSize = 11.sp
-                    )
                 }
             }
+        }
+
+        // 内核选择与诊断菜单弹窗（Lite 不展示任何 LibVLC 入口）
+        if (showEngineMenu) {
+            AlertDialog(
+                onDismissRequest = { showEngineMenu = false },
+                containerColor = Color(0xFF1A1E1C),
+                titleContentColor = Color.White,
+                textContentColor = Color.LightGray,
+                title = {
+                    Text(
+                        text = "播放内核与诊断",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val availableModes = buildList {
+                            add(VideoEngineMode.AUTO)
+                            add(VideoEngineMode.FORCE_EXO)
+                            if (VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
+                                add(VideoEngineMode.FORCE_VLC)
+                            }
+                        }
+                        availableModes.forEach { option ->
+                            val selected = engineMode == option
+                            Surface(
+                                color = if (selected) GreenPrimary.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.05f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        showEngineMenu = false
+                                        if (engineMode != option) {
+                                            engineMode = option
+                                            val newDecision = VideoEngineSelector.selectInitialEngine(
+                                                hints = mediaHints,
+                                                capabilities = deviceCapabilities,
+                                                supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
+                                                mode = option,
+                                                rememberedEngine = rememberedEngine
+                                            )
+                                            if (newDecision.engine != activeEngine) {
+                                                triggerEngineSwitch(newDecision.engine, newDecision, true)
+                                            } else {
+                                                activeDecision = newDecision
+                                            }
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = option.label,
+                                            color = if (selected) GreenPrimary else Color.White,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        )
+                                        val desc = when (option) {
+                                            VideoEngineMode.AUTO -> "结合记忆内核、设备硬解能力与异常自动兜底"
+                                            VideoEngineMode.FORCE_EXO -> "优先硬件解码 + FFmpeg 音频扩展，低内存低延迟"
+                                            VideoEngineMode.FORCE_VLC -> "LibVLC 全能兼容解码，适合老旧 AVI/冷门编码"
+                                        }
+                                        Text(text = desc, color = Color.Gray, fontSize = 11.sp)
+                                    }
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = "当前选中",
+                                            tint = GreenPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    showEngineMenu = false
+                                    showInfoHud = true
+                                }
+                            ) {
+                                Text("查看播放诊断信息", color = GreenPrimary, fontSize = 12.sp)
+                            }
+                            if (rememberedEngine != null) {
+                                TextButton(
+                                    onClick = {
+                                        engineMemoryStore.clearForMedia(storageServerUrl, song.id)
+                                        rememberedEngine = null
+                                        Toast.makeText(context, "已清除本片内核记忆", Toast.LENGTH_SHORT).show()
+                                    }
+                                ) {
+                                    Text("清除本片记忆", color = Color(0xFFFF8A80), fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showEngineMenu = false }) {
+                        Text("关闭", color = Color.LightGray)
+                    }
+                }
+            )
         }
 
         // 同目录选集 + 最近播放双标签抽屉浮层（竖屏/横屏全屏均可用）
