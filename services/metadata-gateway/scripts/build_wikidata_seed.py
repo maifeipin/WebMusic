@@ -38,7 +38,7 @@ LIMIT __LIMIT__
 def run_sparql(query: str, timeout: float = 60.0) -> list[dict]:
     headers = {
         "Accept": "application/sparql-results+json",
-        "User-Agent": "MediaMetadataGatewaySeedBuilder/0.1.0 (homelab offline seed refresh)",
+        "User-Agent": "MediaMetadataGatewaySeedBuilder/0.1.0 (https://github.com/maifeipin/WebMusic; homelab-offline-seed) httpx",
     }
     with httpx.Client(timeout=timeout) as client:
         resp = client.get(SPARQL_ENDPOINT, params={"query": query}, headers=headers)
