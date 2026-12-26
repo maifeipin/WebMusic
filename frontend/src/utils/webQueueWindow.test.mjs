@@ -150,3 +150,76 @@ test('WebQueueWindow does not skip tracks when boundary fetch fails and recovers
     }
     assert.equal(win.snapshot().currentSong?.id, 101);
 });
+
+test('stepNext and stepPrev during in-flight background preload await the shared promise and never drop track switches', async () => {
+    const allIds = Array.from({ length: 300 }, (_, i) => i + 1);
+    let resolveTailGate;
+    let resolveHeadGate;
+    let tailFetchCount = 0;
+    let headFetchCount = 0;
+
+    const fetcher = async (ids) => {
+        // Initial window [50..150) when starting at #80
+        if (ids[0] === 151) {
+            tailFetchCount++;
+            await new Promise(resolve => { resolveTailGate = resolve; });
+        } else if (ids[0] === 1) {
+            headFetchCount++;
+            await new Promise(resolve => { resolveHeadGate = resolve; });
+        }
+        return ids.map(makeSong);
+    };
+
+    const win = new WebQueueWindow({
+        initialWindowSize: 100,
+        chunkSize: 50,
+        leadingPadding: 30,
+        prefetchThreshold: 15,
+        maxWindowSize: 250,
+    });
+
+    // Start at #81 -> initial window [50, 150) (IDs 51..150)
+    await win.startWithIds(allIds, 81, fetcher);
+    assert.equal(win.snapshot().windowStart, 50);
+    assert.equal(win.snapshot().windowEnd, 150);
+
+    // Step to #136 (within tail prefetchThreshold=15) and start background preload (suspends on tailGate)
+    while (win.snapshot().currentSong.id < 136) {
+        await win.stepNext(fetcher);
+    }
+    const bgTailPreload = win.ensureWindowAroundCurrent(fetcher);
+
+    // Rapidly reach tail edge #150 while background preload is STILL in-flight
+    while (win.snapshot().currentSong.id < 150) {
+        await win.stepNext(fetcher);
+    }
+    assert.equal(win.snapshot().currentSong.id, 150);
+
+    // Call stepNext() right at boundary #150 while preload is still in-flight: must await shared promise (NOT return null or duplicate fetch!)
+    const pendingNext = win.stepNext(fetcher);
+    resolveTailGate();
+    const [nextSnap] = await Promise.all([pendingNext, bgTailPreload]);
+
+    assert.ok(nextSnap, 'stepNext must not be swallowed during in-flight preload');
+    assert.equal(nextSnap.currentSong?.id, 151);
+    assert.equal(tailFetchCount, 1);
+
+    // Now test symmetric HEAD preload: walk back to #65 (within head prefetchThreshold=15), start HEAD preload, reach #51, press Prev
+    while (win.snapshot().currentSong.id > 65) {
+        await win.stepPrev(fetcher);
+    }
+    const bgHeadPreload = win.ensureWindowAroundCurrent(fetcher);
+    while (win.snapshot().currentSong.id > 51) {
+        await win.stepPrev(fetcher);
+    }
+    assert.equal(win.snapshot().currentSong.id, 51);
+
+    const pendingPrev = win.stepPrev(fetcher);
+    resolveHeadGate();
+    const [prevSnap] = await Promise.all([pendingPrev, bgHeadPreload]);
+
+    assert.ok(prevSnap, 'stepPrev must not be swallowed during in-flight preload');
+    assert.equal(prevSnap.currentSong?.id, 50);
+    assert.equal(headFetchCount, 1);
+});
+

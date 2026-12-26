@@ -45,7 +45,8 @@ export class WebQueueWindow<TSong extends WebQueueSong> {
     private windowEnd = 0;
     private activeSongs: TSong[] = [];
     private localIndex = -1;
-    private inFlight: 'HEAD' | 'TAIL' | null = null;
+    private inFlightDirection: 'HEAD' | 'TAIL' | null = null;
+    private inFlightPromise: Promise<boolean> | null = null;
     private metadataCache = new Map<number, TSong>();
 
     constructor(options: WebQueueWindowOptions = {}) {
@@ -103,7 +104,8 @@ export class WebQueueWindow<TSong extends WebQueueSong> {
         this.windowEnd = 0;
         this.activeSongs = [];
         this.localIndex = -1;
-        this.inFlight = null;
+        this.inFlightDirection = null;
+        this.inFlightPromise = null;
         this.metadataCache.clear();
         return this.sessionVersion;
     }
@@ -206,7 +208,7 @@ export class WebQueueWindow<TSong extends WebQueueSong> {
 
     /**
      * Advances to the next song in the complete ordered ID sequence,
-     * expanding on demand if currently at the hydrated tail edge.
+     * awaiting any in-flight preload or expanding on demand at the hydrated tail edge.
      */
     async stepNext(fetchSongsByIds: WebSongsFetcher<TSong>): Promise<WebQueueSnapshot<TSong> | null> {
         if (!this.activeSongs.length) return null;
@@ -216,15 +218,15 @@ export class WebQueueWindow<TSong extends WebQueueSong> {
         }
         if (!this.hasMoreTail) return null;
 
-        const expanded = await this.expandDirection('TAIL', fetchSongsByIds);
-        if (!expanded || this.localIndex >= this.activeSongs.length - 1) return null;
+        await this.expandDirection('TAIL', fetchSongsByIds);
+        if (this.localIndex >= this.activeSongs.length - 1) return null;
         this.localIndex++;
         return this.snapshot();
     }
 
     /**
      * Steps to the previous song in the complete ordered ID sequence,
-     * expanding on demand if currently at the hydrated head edge.
+     * awaiting any in-flight preload or expanding on demand at the hydrated head edge.
      */
     async stepPrev(fetchSongsByIds: WebSongsFetcher<TSong>): Promise<WebQueueSnapshot<TSong> | null> {
         if (!this.activeSongs.length) return null;
@@ -234,8 +236,8 @@ export class WebQueueWindow<TSong extends WebQueueSong> {
         }
         if (!this.hasMoreHead) return null;
 
-        const expanded = await this.expandDirection('HEAD', fetchSongsByIds);
-        if (!expanded || this.localIndex <= 0) return null;
+        await this.expandDirection('HEAD', fetchSongsByIds);
+        if (this.localIndex <= 0) return null;
         this.localIndex--;
         return this.snapshot();
     }
@@ -247,7 +249,7 @@ export class WebQueueWindow<TSong extends WebQueueSong> {
     async ensureWindowAroundCurrent(
         fetchSongsByIds: WebSongsFetcher<TSong>
     ): Promise<WebQueueSnapshot<TSong> | null> {
-        if (!this.activeSongs.length || this.inFlight !== null) return null;
+        if (!this.activeSongs.length || this.inFlightPromise !== null) return null;
 
         const distToTail = this.activeSongs.length - 1 - this.localIndex;
         if (this.hasMoreTail && distToTail <= this.prefetchThreshold) {
@@ -293,8 +295,15 @@ export class WebQueueWindow<TSong extends WebQueueSong> {
         direction: 'HEAD' | 'TAIL',
         fetchSongsByIds: WebSongsFetcher<TSong>
     ): Promise<boolean> {
-        if (this.inFlight !== null) return false;
         const version = this.sessionVersion;
+        if (this.inFlightPromise !== null) {
+            if (this.inFlightDirection === direction) {
+                return await this.inFlightPromise;
+            }
+            // Wait for opposite-direction preload to settle before checking whether this direction still needs expansion.
+            await this.inFlightPromise.catch(() => false);
+            if (version !== this.sessionVersion) return false;
+        }
 
         let rangeStart: number;
         let rangeEnd: number;
@@ -311,64 +320,92 @@ export class WebQueueWindow<TSong extends WebQueueSong> {
         const chunkIds = this.allIds.slice(rangeStart, rangeEnd);
         if (!chunkIds.length) return false;
 
-        this.inFlight = direction;
-        try {
-            const missing = this.getMissingIds(chunkIds);
-            if (missing.length > 0) {
-                const fetched = await fetchSongsByIds(missing);
+        const task = (async (): Promise<boolean> => {
+            try {
+                // Snapshot already-cached hits before writing newly fetched items so a full LRU cache never self-evicts this chunk.
+                const localById = new Map<number, TSong>();
+                const missing: number[] = [];
+                for (const id of chunkIds) {
+                    const cached = this.metadataCache.get(id);
+                    if (cached) {
+                        localById.set(id, cached);
+                    } else {
+                        missing.push(id);
+                    }
+                }
+                if (missing.length > 0) {
+                    const fetched = await fetchSongsByIds(missing);
+                    if (version !== this.sessionVersion) return false;
+                    for (const s of fetched) {
+                        if (s && typeof s.id === 'number') {
+                            localById.set(s.id, s);
+                            this.putCache(s);
+                        }
+                    }
+                }
+
                 if (version !== this.sessionVersion) return false;
-                for (const s of fetched) {
-                    if (s && typeof s.id === 'number') this.putCache(s);
+                const resolved: TSong[] = [];
+                for (const id of chunkIds) {
+                    const s = localById.get(id);
+                    if (s && (s.mediaType || 'audio') !== 'video') {
+                        resolved.push(s);
+                    }
                 }
-            }
+                const validSet = new Set(resolved.map(s => s.id));
+                const removedInvalid = this.removeInvalidIdsInRange(rangeStart, rangeEnd, validSet);
 
-            if (version !== this.sessionVersion) return false;
-            const resolved = this.resolvePlayableInOrder(chunkIds);
-            const validSet = new Set(resolved.map(s => s.id));
-            const removedInvalid = this.removeInvalidIdsInRange(rangeStart, rangeEnd, validSet);
+                if (direction === 'TAIL') {
+                    this.activeSongs.push(...resolved);
+                    this.windowEnd = Math.min(this.allIds.length, rangeEnd - removedInvalid);
 
-            if (direction === 'TAIL') {
-                this.activeSongs.push(...resolved);
-                this.windowEnd = Math.min(this.allIds.length, rangeEnd - removedInvalid);
+                    const overflow = Math.max(0, this.activeSongs.length - this.maxWindowSize);
+                    const safeHead = Math.max(0, this.localIndex - this.leadingPadding);
+                    const evict = Math.min(overflow, safeHead);
+                    if (evict > 0) {
+                        this.activeSongs.splice(0, evict);
+                        this.windowStart += evict;
+                        this.localIndex -= evict;
+                    }
+                } else {
+                    this.activeSongs.unshift(...resolved);
+                    this.localIndex += resolved.length;
+                    this.windowStart = rangeStart;
+                    this.windowEnd = Math.max(this.windowStart, this.windowEnd - removedInvalid);
 
-                const overflow = Math.max(0, this.activeSongs.length - this.maxWindowSize);
-                const safeHead = Math.max(0, this.localIndex - this.leadingPadding);
-                const evict = Math.min(overflow, safeHead);
-                if (evict > 0) {
-                    this.activeSongs.splice(0, evict);
-                    this.windowStart += evict;
-                    this.localIndex -= evict;
+                    const overflow = Math.max(0, this.activeSongs.length - this.maxWindowSize);
+                    const safeTail = Math.max(
+                        0,
+                        this.activeSongs.length - 1 - this.localIndex - this.prefetchThreshold
+                    );
+                    const evict = Math.min(overflow, safeTail);
+                    if (evict > 0) {
+                        this.activeSongs.splice(this.activeSongs.length - evict, evict);
+                        this.windowEnd -= evict;
+                    }
                 }
-            } else {
-                this.activeSongs.unshift(...resolved);
-                this.localIndex += resolved.length;
-                this.windowStart = rangeStart;
-                this.windowEnd = Math.max(this.windowStart, this.windowEnd - removedInvalid);
 
-                const overflow = Math.max(0, this.activeSongs.length - this.maxWindowSize);
-                const safeTail = Math.max(
-                    0,
-                    this.activeSongs.length - 1 - this.localIndex - this.prefetchThreshold
-                );
-                const evict = Math.min(overflow, safeTail);
-                if (evict > 0) {
-                    this.activeSongs.splice(this.activeSongs.length - evict, evict);
-                    this.windowEnd -= evict;
+                if (version === this.sessionVersion) {
+                    this.inFlightDirection = null;
+                    this.inFlightPromise = null;
                 }
+                // If every ID in this chunk was deleted/non-audio, keep moving along the same direction automatically.
+                if (resolved.length === 0 && (direction === 'TAIL' ? this.hasMoreTail : this.hasMoreHead)) {
+                    return await this.expandDirection(direction, fetchSongsByIds);
+                }
+                return true;
+            } catch (err) {
+                if (version === this.sessionVersion) {
+                    this.inFlightDirection = null;
+                    this.inFlightPromise = null;
+                }
+                throw err;
             }
+        })();
 
-            this.inFlight = null;
-            // If every ID in this chunk was deleted/non-audio, keep moving along the same direction automatically.
-            if (resolved.length === 0 && (direction === 'TAIL' ? this.hasMoreTail : this.hasMoreHead)) {
-                return await this.expandDirection(direction, fetchSongsByIds);
-            }
-            return true;
-        } catch (err) {
-            if (version === this.sessionVersion) {
-                this.inFlight = null;
-            }
-            throw err;
-        }
+        this.inFlightDirection = direction;
+        this.inFlightPromise = task;
+        return await task;
     }
 
     private putCache(song: TSong) {
