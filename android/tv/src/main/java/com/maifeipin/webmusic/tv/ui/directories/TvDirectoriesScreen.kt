@@ -1,5 +1,6 @@
 package com.maifeipin.webmusic.tv.ui.directories
 
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -167,7 +168,11 @@ fun TvDirectoriesScreen(
         treeFocusTrigger++
     }
 
+    var suppressTreePreviewUntilMs by remember { mutableLongStateOf(0L) }
+
     fun enterContentBody() {
+        session.cancelPendingPreview()
+        suppressTreePreviewUntilMs = SystemClock.uptimeMillis() + 700L
         activeZone = TvDirectoryFocusZone.CONTENT_BODY
         localContentRestoreToken++
     }
@@ -186,6 +191,8 @@ fun TvDirectoriesScreen(
     LaunchedEffect(pendingLocateRequest, host.auth.isAuthenticated) {
         val req = pendingLocateRequest ?: return@LaunchedEffect
         if (!host.auth.isAuthenticated) return@LaunchedEffect
+        session.cancelPendingPreview()
+        suppressTreePreviewUntilMs = SystemClock.uptimeMillis() + 900L
         session.revealAndSelectDirectory(req)
         onConsumePendingLocate()
         // 定位后焦点直接落在右侧目标文件上（若带 highlightMediaId）或内容区
@@ -358,8 +365,17 @@ fun TvDirectoriesScreen(
                         onRetryRoots = { session.refreshAll() },
                         onRowFocused = { row ->
                             focusedTreeRow = row
-                            // 280ms 防抖预览：绝不提前加载播放队列、绝不抢焦点、绝不覆写正式历史
-                            session.scheduleFocusPreview(row.node, delayMs = 280L)
+                            // 280ms 防抖预览：绝不提前加载播放队列、绝不抢焦点、绝不覆写正式历史；
+                            // 同时在右侧子目录钻取/加载保护期内屏蔽 Compose 焦点逃逸引发的误预览
+                            if (TvDirectoryFocusRules.shouldScheduleTreePreview(
+                                    isContentLoading = uiState.isContentLoading,
+                                    activeOverlay = activeOverlay,
+                                    nowMs = SystemClock.uptimeMillis(),
+                                    suppressPreviewUntilMs = suppressTreePreviewUntilMs
+                                )
+                            ) {
+                                session.scheduleFocusPreview(row.node, delayMs = 280L)
+                            }
                         },
                         onRowConfirm = { row ->
                             session.selectDirectory(row.node.ref, pushToHistory = true, alsoExpandInTree = true)

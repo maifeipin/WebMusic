@@ -103,6 +103,19 @@ object TvDirectoryFocusRules {
         activeOverlay == TvDirectoryOverlay.NONE
 
     /**
+     * 防止右侧切目录加载瞬间（内容区列表清空换 loading 态）Compose 自动寻焦掠过左侧目录树顶部节点，
+     * 进而触发 280ms 预览反杀覆盖刚刚进入的目标目录。
+     */
+    fun shouldScheduleTreePreview(
+        isContentLoading: Boolean,
+        activeOverlay: TvDirectoryOverlay,
+        nowMs: Long,
+        suppressPreviewUntilMs: Long
+    ): Boolean = !isContentLoading &&
+        activeOverlay == TvDirectoryOverlay.NONE &&
+        nowMs >= suppressPreviewUntilMs
+
+    /**
      * 目录树焦点行按【右键】：
      * - 未展开且有子目录 → 原地展开子目录（焦点留在树内，不跳右侧）；
      * - 已展开或叶子目录 → 正式确认选中并切入右侧内容区。

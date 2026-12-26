@@ -2,6 +2,7 @@ package com.maifeipin.webmusic.tv.ui.directories
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -455,6 +456,16 @@ fun TvDirectoryContentPane(
         }
 
         // ==================== 3. 主内容独立滚动区 ====================
+        val loadingAnchorRequester = remember { FocusRequester() }
+        LaunchedEffect(uiState.isContentLoading, activeZone, activeOverlay, isVideoPlayerActive) {
+            if (uiState.isContentLoading &&
+                uiState.contentSubfolders.isEmpty() &&
+                uiState.contentItems.isEmpty() &&
+                TvDirectoryFocusRules.shouldRestoreContentBodyFocus(activeZone, isVideoPlayerActive, activeOverlay)
+            ) {
+                runCatching { loadingAnchorRequester.requestFocus() }
+            }
+        }
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -472,7 +483,14 @@ fun TvDirectoryContentPane(
                     )
                 }
                 uiState.isContentLoading && uiState.contentSubfolders.isEmpty() && uiState.contentItems.isEmpty() -> {
-                    TvLoadingPane("正在加载目录内容...")
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .focusRequester(loadingAnchorRequester)
+                            .focusable()
+                    ) {
+                        TvLoadingPane("正在加载目录内容...")
+                    }
                 }
                 uiState.contentError != null && uiState.contentSubfolders.isEmpty() && uiState.contentItems.isEmpty() -> {
                     TvEmptyOrErrorCard(

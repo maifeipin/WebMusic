@@ -233,4 +233,40 @@ class TvDirectoryFocusControllerTest {
             TvDirectoryFocusRules.zoneAfterTreeCollapseToggle(TvDirectoryFocusZone.CONTENT_BODY, nowCollapsed = false)
         )
     }
+
+    @Test
+    fun `tree focus preview is suppressed during content loading, overlay, or right-pane drill-in grace window`() {
+        assertFalse(
+            TvDirectoryFocusRules.shouldScheduleTreePreview(
+                isContentLoading = true,
+                activeOverlay = TvDirectoryOverlay.NONE,
+                nowMs = 2000L,
+                suppressPreviewUntilMs = 0L
+            )
+        )
+        assertFalse(
+            TvDirectoryFocusRules.shouldScheduleTreePreview(
+                isContentLoading = false,
+                activeOverlay = TvDirectoryOverlay.CONTEXT_MENU,
+                nowMs = 2000L,
+                suppressPreviewUntilMs = 0L
+            )
+        )
+        assertFalse(
+            TvDirectoryFocusRules.shouldScheduleTreePreview(
+                isContentLoading = false,
+                activeOverlay = TvDirectoryOverlay.NONE,
+                nowMs = 1500L,
+                suppressPreviewUntilMs = 1700L
+            )
+        )
+        assertTrue(
+            TvDirectoryFocusRules.shouldScheduleTreePreview(
+                isContentLoading = false,
+                activeOverlay = TvDirectoryOverlay.NONE,
+                nowMs = 1700L,
+                suppressPreviewUntilMs = 1700L
+            )
+        )
+    }
 }

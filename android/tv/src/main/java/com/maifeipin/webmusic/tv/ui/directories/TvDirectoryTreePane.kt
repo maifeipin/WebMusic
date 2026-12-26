@@ -48,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -127,7 +128,7 @@ fun TvDirectoryTreePane(
         }
     }
 
-    LaunchedEffect(treeFocusTrigger, pendingJumpNodeKey, rows.size) {
+    LaunchedEffect(treeFocusTrigger, pendingJumpNodeKey) {
         val targetKey = pendingJumpNodeKey
             ?: uiState.lastTreeNodeKey
             ?: uiState.selectedNodeKey
@@ -137,7 +138,12 @@ fun TvDirectoryTreePane(
         val idx = rows.indexOfFirst { it.node.nodeKey == targetKey }.takeIf { it >= 0 } ?: 0
         val effectiveKey = rows.getOrNull(idx)?.node?.nodeKey ?: return@LaunchedEffect
         runCatching { listState.scrollToItem((idx - 2).coerceAtLeast(0)) }
-        runCatching { treeRegistry.requesterFor(effectiveKey).requestFocus() }
+        withFrameNanos { }
+        val focused = runCatching { treeRegistry.requesterFor(effectiveKey).requestFocus(); true }.getOrDefault(false)
+        if (!focused) {
+            withFrameNanos { }
+            runCatching { treeRegistry.requesterFor(effectiveKey).requestFocus() }
+        }
         if (pendingJumpNodeKey != null) {
             onConsumedJumpNode()
         }
