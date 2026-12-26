@@ -401,25 +401,35 @@ public sealed class StorageReadRouter : IStorageReadRouter
                             : $"{sharePrefix}/{targetShareRel}";
 
                         var items = new List<BrowsableItem>();
-                        foreach (var entryPath in Directory.EnumerateFileSystemEntries(canonicalTarget))
+                        var dirInfo = new DirectoryInfo(canonicalTarget);
+                        foreach (var fsInfo in dirInfo.EnumerateFileSystemInfos())
                         {
-                            var name = Path.GetFileName(entryPath);
-                            if (string.IsNullOrEmpty(name) || name == "." || name == ".." || MediaFileFilter.IsIgnoredSystemFile(name))
+                            var name = fsInfo.Name;
+                            if (string.IsNullOrEmpty(name) || name == "." || name == ".." ||
+                                MediaFileFilter.IsIgnoredSystemFile(name) ||
+                                MediaFileFilter.IsTemporaryDownloadFile(name))
                             {
                                 continue;
                             }
 
-                            var isDir = Directory.Exists(entryPath);
+                            var isDir = fsInfo is DirectoryInfo;
+                            long? sizeBytes = null;
+                            DateTime? lastModUtc = null;
+                            try
+                            {
+                                lastModUtc = fsInfo.LastWriteTimeUtc > DateTime.MinValue ? fsInfo.LastWriteTimeUtc : null;
+                            }
+                            catch (IOException) { /* ignore unreadable timestamp */ }
+
                             if (isDir)
                             {
-                                if (ResolveCanonicalDirectoryInsideRoot(entryPath, canonicalSourceRoot) == null)
+                                if (ResolveCanonicalDirectoryInsideRoot(fsInfo.FullName, canonicalSourceRoot) == null)
                                 {
                                     continue;
                                 }
                             }
-                            else
+                            else if (fsInfo is FileInfo fileInfo)
                             {
-                                var fileInfo = new FileInfo(entryPath);
                                 if (fileInfo.LinkTarget != null)
                                 {
                                     var target = fileInfo.ResolveLinkTarget(returnFinalTarget: true);
@@ -428,13 +438,20 @@ public sealed class StorageReadRouter : IStorageReadRouter
                                         continue;
                                     }
                                 }
+                                try
+                                {
+                                    sizeBytes = fileInfo.Length;
+                                }
+                                catch (IOException) { /* ignore unreadable size */ }
                             }
 
                             items.Add(new BrowsableItem
                             {
                                 Name = name,
                                 Type = isDir ? "Directory" : "File",
-                                Path = $"{browseBase}/{name}"
+                                Path = $"{browseBase}/{name}",
+                                SizeBytes = sizeBytes,
+                                LastModifiedUtc = lastModUtc
                             });
                         }
 

@@ -288,14 +288,23 @@ public class SmbService : ISmbService
                         {
                             if (item is FileDirectoryInformation fileInfo)
                             {
-                                if (fileInfo.FileName == "." || fileInfo.FileName == ".." || MediaFileFilter.IsIgnoredSystemFile(fileInfo.FileName)) continue;
+                                if (fileInfo.FileName == "." || fileInfo.FileName == ".." ||
+                                    MediaFileFilter.IsIgnoredSystemFile(fileInfo.FileName) ||
+                                    MediaFileFilter.IsTemporaryDownloadFile(fileInfo.FileName)) continue;
                                 
                                 bool isDir = (fileInfo.FileAttributes & SMBLibrary.FileAttributes.Directory) == SMBLibrary.FileAttributes.Directory;
+                                DateTime? lastModUtc = fileInfo.LastWriteTime > DateTime.MinValue
+                                    ? (fileInfo.LastWriteTime.Kind == DateTimeKind.Utc
+                                        ? fileInfo.LastWriteTime
+                                        : fileInfo.LastWriteTime.ToUniversalTime())
+                                    : null;
                                 results.Add(new BrowsableItem
                                 {
                                     Name = fileInfo.FileName,
                                     Type = isDir ? "Directory" : "File",
-                                    Path = path + "/" + fileInfo.FileName
+                                    Path = path + "/" + fileInfo.FileName,
+                                    SizeBytes = isDir ? null : fileInfo.EndOfFile,
+                                    LastModifiedUtc = lastModUtc
                                 });
                             }
                         }
@@ -653,6 +662,8 @@ public class BrowsableItem
     public required string Name { get; set; }
     public required string Type { get; set; } // "Share", "Directory", "File"
     public required string Path { get; set; }
+    public long? SizeBytes { get; set; }
+    public DateTime? LastModifiedUtc { get; set; }
 }
 
 

@@ -67,22 +67,36 @@ public class FilesController : ControllerBase
     }
 
     [HttpGet("browse")]
-    public async Task<IActionResult> Browse([FromQuery] int? sourceId, [FromQuery] string path = "")
+    public async Task<IActionResult> Browse(
+        [FromQuery] int? sourceId,
+        [FromQuery] string path = "",
+        [FromQuery] string? sortBy = null,
+        [FromQuery] string? sortDirection = null)
     {
         if (!IsSafeRelativePath(path)) return BadRequest("Invalid path.");
         if (sourceId == null || sourceId == 0)
         {
-            // List Sources as root
+            // List authorized ScanSources as root entries.
             var userId = GetUserId();
             var isAdmin = User.IsInRole("Admin");
             var sources = await _context.ScanSources
+                .AsNoTracking()
                 .Where(s => s.UserId == null || s.UserId == userId || isAdmin)
+                .OrderBy(s => s.Id)
                 .ToListAsync();
-            var items = sources.Select(s => new {
+            var items = sources.Select(s => new
+            {
                 Name = s.Name,
                 Type = "Source",
-                Path = s.Path, // Return actual Source Path for display
-                SourceId = s.Id
+                Path = s.Path,
+                SourceId = s.Id,
+                SizeBytes = (long?)null,
+                LastModifiedUtc = (DateTime?)null,
+                MediaType = "folder",
+                MediaId = (int?)null,
+                IsPendingMetadata = false,
+                DurationSeconds = (double?)null,
+                IsZeroSize = false
             }).ToList();
             return Ok(items);
         }
@@ -96,28 +110,6 @@ public class FilesController : ControllerBase
 
         try
         {
-            // List contents relative to source path
-            // path is relative to source.Path
-            
-            // SmbService.ListContents takes full config. We need to adapt it.
-            // SmbService.ListContents logic relies on credential, and treats path as Share/Folder
-            // But source.Path defines the root.
-            // We need a method in SmbService that lists relative to ScanSource.
-            // Current ListContents is "Raw SMB" (Share/Folder).
-            // Current ListFiles is "Relative to Source".
-            
-            // Let's use ListContents but we must resolve the path correctly.
-            // Actually, for "File Browser", raw SMB view might be confusing if user expects Source Root.
-            // But we implemented "ListFiles" (recursive string list) and "ListContents" (one level detailed).
-            // ListContents returns BrowsableItem. 
-            // We need to resolve the full relative path if Source has a subfolder.
-            // SmbService.cs:83 ParseSourcePath(source, out server, out share, out baseDir);
-            
-            // Re-implement path logic here or use SmbService helper?
-            // Let's rely on SmbService logic.
-            // We need to pass the FULL path (BaseDir + RelativePath) to ListContents?
-            // No, ListContents takes (Credential, Path). Path = Share/Base/Rel.
-            
             List<BrowsableItem> items;
             string backend = StorageReadBackend.Smb;
             if (_readRouter != null)
@@ -130,16 +122,95 @@ public class FilesController : ControllerBase
                 items = _smbService.ListContents(source.StorageCredential!, fullPath);
             }
             Response.Headers["X-WebMusic-Storage-Backend"] = backend;
-            
-            return Ok(items.Select(i => new {
-                i.Name,
-                i.Type,
-                // Client only cares about relative path from Source Root?
-                // Or we keep full path state in client? 
-                // Let's return the Relative Path that Client should send next.
-                Path = string.IsNullOrEmpty(path) ? i.Name : $"{path}/{i.Name}",
-                SourceId = sourceId
-            }));
+
+            var normPath = (path ?? string.Empty).Replace('\\', '/').Trim('/');
+            var shareRelParent = GetRelativePathToShare(source, normPath).Replace('\\', '/').Trim('/');
+            var lowerShareRelParent = shareRelParent.ToLowerInvariant();
+            var lowerRelParent = normPath.ToLowerInvariant();
+
+            // Single indexed lookup for already-indexed media inside this exact directory
+            // (matches both legacy share-relative ParentPath and relative ParentPath).
+            var indexedLookup = new Dictionary<string, (int Id, bool IsPending, double DurationSeconds)>(StringComparer.OrdinalIgnoreCase);
+            var existingInDir = await _context.MediaFiles
+                .AsNoTracking()
+                .Where(m => m.ScanSourceId == source.Id && !m.IsDeleted)
+                .Where(m =>
+                    m.ParentPath.Replace("\\", "/").ToLower() == lowerShareRelParent ||
+                    m.ParentPath.Replace("\\", "/").ToLower() == lowerRelParent)
+                .Select(m => new { m.Id, m.FilePath, m.FileHash, m.Duration })
+                .ToListAsync();
+
+            foreach (var row in existingInDir)
+            {
+                var fileName = Path.GetFileName((row.FilePath ?? string.Empty).Replace('\\', '/'));
+                if (!string.IsNullOrEmpty(fileName) && !indexedLookup.ContainsKey(fileName))
+                {
+                    indexedLookup[fileName] = (
+                        row.Id,
+                        MediaFileFilter.IsDiscoveryPendingHash(row.FileHash),
+                        row.Duration.TotalSeconds
+                    );
+                }
+            }
+
+            var projected = items
+                .Where(i => !MediaFileFilter.IsIgnoredSystemFile(i.Name) && !MediaFileFilter.IsTemporaryDownloadFile(i.Name))
+                .Select(i =>
+                {
+                    var isDir = string.Equals(i.Type, "Directory", StringComparison.OrdinalIgnoreCase);
+                    var mediaType = isDir
+                        ? "folder"
+                        : MediaFileFilter.GetMediaType(i.Name) switch
+                        {
+                            "video" => "video",
+                            "audio" => "audio",
+                            _ => "other"
+                        };
+                    (int Id, bool IsPending, double DurationSeconds)? match =
+                        !isDir && indexedLookup.TryGetValue(i.Name, out var found) ? found : null;
+
+                    return new
+                    {
+                        i.Name,
+                        i.Type,
+                        Path = string.IsNullOrEmpty(normPath) ? i.Name : $"{normPath}/{i.Name}",
+                        SourceId = source.Id,
+                        i.SizeBytes,
+                        i.LastModifiedUtc,
+                        MediaType = mediaType,
+                        MediaId = match?.Id,
+                        IsPendingMetadata = match?.IsPending ?? false,
+                        DurationSeconds = match?.DurationSeconds,
+                        IsZeroSize = !isDir && i.SizeBytes.HasValue && i.SizeBytes.Value <= 0
+                    };
+                })
+                .ToList();
+
+            var naturalComparer = Comparer<string>.Create(VideoEpisodeNaturalComparer.CompareNatural);
+            var desc = string.Equals(sortDirection, "desc", StringComparison.OrdinalIgnoreCase);
+            var ordered = string.Equals(sortBy, "modified", StringComparison.OrdinalIgnoreCase)
+                ? (desc
+                    ? projected
+                        .OrderByDescending(x => x.MediaType == "folder")
+                        .ThenByDescending(x => x.LastModifiedUtc ?? DateTime.MinValue)
+                        .ThenBy(x => x.Name, naturalComparer)
+                        .ToList()
+                    : projected
+                        .OrderByDescending(x => x.MediaType == "folder")
+                        .ThenBy(x => x.LastModifiedUtc ?? DateTime.MaxValue)
+                        .ThenBy(x => x.Name, naturalComparer)
+                        .ToList())
+                : (desc
+                    ? projected
+                        .OrderByDescending(x => x.MediaType == "folder")
+                        .ThenByDescending(x => x.Name, naturalComparer)
+                        .ToList()
+                    : projected
+                        .OrderByDescending(x => x.MediaType == "folder")
+                        .ThenBy(x => x.Name, naturalComparer)
+                        .ToList());
+
+            return Ok(ordered);
         }
         catch (Exception ex)
         {
