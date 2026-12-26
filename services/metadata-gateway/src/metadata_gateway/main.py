@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -11,11 +13,21 @@ from metadata_gateway import SERVICE_NAME, __version__
 from metadata_gateway.api.router import api_router
 from metadata_gateway.config import Settings
 from metadata_gateway.core.schemas import ErrorDetail, ErrorResponse
+from metadata_gateway.runtime import GatewayRuntime
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, runtime: GatewayRuntime | None = None) -> FastAPI:
     """Create the MediaMetadataGateway FastAPI application."""
-    cfg = settings or Settings()
+    cfg = settings or (runtime.settings if runtime is not None else Settings())
+    rt = runtime or GatewayRuntime(cfg)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await rt.startup()
+        try:
+            yield
+        finally:
+            await rt.shutdown()
 
     app = FastAPI(
         title=SERVICE_NAME,
@@ -25,6 +37,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "TMDB v3, IMDb daily TSV, Wikidata ID resolution, pluggable Douban provider, and "
             "SSRF-safe disk-cached image proxy."
         ),
+        lifespan=lifespan,
         openapi_tags=[
             {"name": "Operations", "description": "Liveness and readiness probes."},
             {"name": "Videos", "description": "Video search, cross-platform ID resolution, full/season metadata, and batch ratings."},
@@ -33,8 +46,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ],
     )
     app.state.settings = cfg
-    app.state.started_at = time.monotonic()
-    app.state.runtime = None
+    app.state.started_at = rt.started_at
+    app.state.runtime = rt
+
+    @app.middleware("http")
+    async def _metrics_middleware(request: Request, call_next: Any) -> Response:
+        start = time.perf_counter()
+        response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        route = request.scope.get("route")
+        route_label = getattr(route, "path", request.url.path)
+        rt.metrics.record_request(f"{request.method} {route_label}", elapsed_ms)
+        return response
 
     @app.exception_handler(HTTPException)
     async def _http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
