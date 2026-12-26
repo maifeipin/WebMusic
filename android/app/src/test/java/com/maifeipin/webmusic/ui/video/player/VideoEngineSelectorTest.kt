@@ -117,38 +117,54 @@ class VideoEngineSelectorTest {
     }
 
     @Test
-    fun rememberedEngineAndManualOverrideRespectPriorityAndLiteSingleEngineBoundary() {
-        val hints = VideoMediaHints(extension = "avi")
-        val remembered = VideoEngineSelector.selectInitialEngine(
+    fun rememberedRoutePreservesVlcSoftwareStrategyAndRespectsPriorityAndLiteBoundary() {
+        val hints = VideoMediaHints(extension = "mkv")
+        val rememberedSw = VideoEngineSelector.selectInitialEngine(
             hints = hints,
             capabilities = tvLikeCaps,
             supportsVlcFallback = true,
             mode = VideoEngineMode.AUTO,
-            rememberedEngine = VideoEngineType.LIBVLC
+            rememberedRoute = SuccessfulPlaybackRoute.VLC_SOFTWARE
         )
-        assertEquals(VideoEngineType.LIBVLC, remembered.engine)
-        assertEquals(EngineSelectionReason.REMEMBERED_SUCCESS, remembered.reason)
+        assertEquals(VideoEngineType.LIBVLC, rememberedSw.engine)
+        assertEquals(SuccessfulPlaybackRoute.VLC_SOFTWARE, rememberedSw.route)
+        assertTrue(rememberedSw.preferSoftwareVideoDecode)
+        assertEquals(EngineSelectionReason.REMEMBERED_SUCCESS, rememberedSw.reason)
 
-        // Manual EXO overrides remembered LIBVLC
+        val rememberedAuto = VideoEngineSelector.selectInitialEngine(
+            hints = VideoMediaHints(extension = "avi"),
+            capabilities = tvLikeCaps,
+            supportsVlcFallback = true,
+            mode = VideoEngineMode.AUTO,
+            rememberedRoute = SuccessfulPlaybackRoute.VLC_AUTO
+        )
+        assertEquals(VideoEngineType.LIBVLC, rememberedAuto.engine)
+        assertEquals(SuccessfulPlaybackRoute.VLC_AUTO, rememberedAuto.route)
+        assertFalse(rememberedAuto.preferSoftwareVideoDecode)
+
+        // Manual EXO overrides remembered VLC_SOFTWARE
         val manualExo = VideoEngineSelector.selectInitialEngine(
             hints = hints,
             capabilities = tvLikeCaps,
             supportsVlcFallback = true,
             mode = VideoEngineMode.FORCE_EXO,
-            rememberedEngine = VideoEngineType.LIBVLC
+            rememberedRoute = SuccessfulPlaybackRoute.VLC_SOFTWARE
         )
         assertEquals(VideoEngineType.EXO, manualExo.engine)
+        assertEquals(SuccessfulPlaybackRoute.EXO_DEFAULT, manualExo.route)
+        assertFalse(manualExo.preferSoftwareVideoDecode)
         assertEquals(EngineSelectionReason.MANUAL_OVERRIDE, manualExo.reason)
 
-        // Lite NEVER selects LIBVLC even with manual FORCE_VLC or remembered LIBVLC
+        // Lite NEVER selects LIBVLC even with manual FORCE_VLC or remembered VLC_SOFTWARE
         val liteDecision = VideoEngineSelector.selectInitialEngine(
             hints = VideoMediaHints(extension = "rmvb"),
             capabilities = phoneLikeCaps,
             supportsVlcFallback = false,
             mode = VideoEngineMode.FORCE_VLC,
-            rememberedEngine = VideoEngineType.LIBVLC
+            rememberedRoute = SuccessfulPlaybackRoute.VLC_SOFTWARE
         )
         assertEquals(VideoEngineType.EXO, liteDecision.engine)
+        assertEquals(SuccessfulPlaybackRoute.EXO_DEFAULT, liteDecision.route)
         assertEquals(EngineSelectionReason.LITE_SINGLE_ENGINE, liteDecision.reason)
     }
 
@@ -202,7 +218,63 @@ class VideoEngineSelectorTest {
             assertEquals(VideoEngineType.LIBVLC, fb!!.engine)
         }
 
-        // Anti-loop: if LIBVLC was already tried or is current, NEVER loop back
+        // Forward fallback: VIDEO_DECODE_ERROR / VIDEO_TRACK_UNSUPPORTED select VLC_SOFTWARE; STALL selects VLC_AUTO
+        val decodeFb = VideoEngineSelector.decideRuntimeFallback(
+            currentEngine = VideoEngineType.EXO,
+            attemptedEngines = setOf(VideoEngineType.EXO),
+            mode = VideoEngineMode.AUTO,
+            supportsVlcFallback = true,
+            failureKind = RuntimeFailureKind.VIDEO_DECODE_ERROR
+        )
+        assertNotNull(decodeFb)
+        assertEquals(SuccessfulPlaybackRoute.VLC_SOFTWARE, decodeFb!!.route)
+        assertTrue(decodeFb.preferSoftwareVideoDecode)
+
+        val stallFb = VideoEngineSelector.decideRuntimeFallback(
+            currentEngine = VideoEngineType.EXO,
+            attemptedEngines = setOf(VideoEngineType.EXO),
+            mode = VideoEngineMode.AUTO,
+            supportsVlcFallback = true,
+            failureKind = RuntimeFailureKind.STALLED_BUFFERING
+        )
+        assertNotNull(stallFb)
+        assertEquals(SuccessfulPlaybackRoute.VLC_AUTO, stallFb!!.route)
+        assertFalse(stallFb.preferSoftwareVideoDecode)
+
+        // Reverse fallback: remembered LIBVLC fails (non-network) when EXO not yet attempted -> try EXO once!
+        val reverseFb = VideoEngineSelector.decideRuntimeFallback(
+            currentEngine = VideoEngineType.LIBVLC,
+            attemptedEngines = setOf(VideoEngineType.LIBVLC),
+            mode = VideoEngineMode.AUTO,
+            supportsVlcFallback = true,
+            failureKind = RuntimeFailureKind.VIDEO_DECODE_ERROR
+        )
+        assertNotNull(reverseFb)
+        assertEquals(VideoEngineType.EXO, reverseFb!!.engine)
+        assertEquals(SuccessfulPlaybackRoute.EXO_DEFAULT, reverseFb.route)
+        assertEquals(EngineSelectionReason.FALLBACK_VLC_FAILED_TO_EXO, reverseFb.reason)
+
+        // Reverse fallback MUST NOT trigger on network error or manual FORCE_VLC
+        assertNull(
+            VideoEngineSelector.decideRuntimeFallback(
+                currentEngine = VideoEngineType.LIBVLC,
+                attemptedEngines = setOf(VideoEngineType.LIBVLC),
+                mode = VideoEngineMode.AUTO,
+                supportsVlcFallback = true,
+                failureKind = RuntimeFailureKind.NETWORK_OR_SOURCE
+            )
+        )
+        assertNull(
+            VideoEngineSelector.decideRuntimeFallback(
+                currentEngine = VideoEngineType.LIBVLC,
+                attemptedEngines = setOf(VideoEngineType.LIBVLC),
+                mode = VideoEngineMode.FORCE_VLC,
+                supportsVlcFallback = true,
+                failureKind = RuntimeFailureKind.VIDEO_DECODE_ERROR
+            )
+        )
+
+        // Anti-loop: once both EXO and LIBVLC have been attempted, NEVER loop in either direction
         assertNull(
             VideoEngineSelector.decideRuntimeFallback(
                 currentEngine = VideoEngineType.EXO,
@@ -215,7 +287,7 @@ class VideoEngineSelectorTest {
         assertNull(
             VideoEngineSelector.decideRuntimeFallback(
                 currentEngine = VideoEngineType.LIBVLC,
-                attemptedEngines = setOf(VideoEngineType.LIBVLC),
+                attemptedEngines = setOf(VideoEngineType.EXO, VideoEngineType.LIBVLC),
                 mode = VideoEngineMode.AUTO,
                 supportsVlcFallback = true,
                 failureKind = RuntimeFailureKind.VIDEO_DECODE_ERROR
@@ -301,7 +373,7 @@ class VideoEngineSelectorTest {
                 bufferedPositionMs = 0L
             )
         )
-        // Buffer < 4s and actively advancing on slow Wi-Fi -> NEVER trigger
+        // Buffer < 4s ahead and actively advancing on slow Wi-Fi -> NEVER trigger
         assertFalse(
             VideoEngineSelector.shouldTriggerStallFallback(
                 extension = "mkv",
@@ -311,9 +383,85 @@ class VideoEngineSelectorTest {
                 hasNetworkLoadError = false,
                 hasStreamMetadataOrDecoder = true,
                 bufferAdvanceLastWindowMs = 1_500L,
+                currentPositionMs = 0L,
                 bufferedPositionMs = 2_500L
             )
         )
+        // Resuming at 30:00 (1,800,000ms) on slow Wi-Fi with only 500ms ahead -> MUST NOT mis-trigger despite absolute buffered > 4s!
+        assertFalse(
+            VideoEngineSelector.shouldTriggerStallFallback(
+                extension = "mkv",
+                elapsedSinceOpenMs = 16_000L,
+                playbackConfirmed = false,
+                isBuffering = true,
+                hasNetworkLoadError = false,
+                hasStreamMetadataOrDecoder = true,
+                bufferAdvanceLastWindowMs = 600L,
+                currentPositionMs = 1_800_000L,
+                bufferedPositionMs = 1_800_500L
+            )
+        )
+        // Resuming at 30:00 with >= 4s buffered AHEAD yet still stuck in STATE_BUFFERING -> trigger!
+        assertTrue(
+            VideoEngineSelector.shouldTriggerStallFallback(
+                extension = "avi",
+                elapsedSinceOpenMs = 9_000L,
+                playbackConfirmed = false,
+                isBuffering = true,
+                hasNetworkLoadError = false,
+                hasStreamMetadataOrDecoder = true,
+                bufferAdvanceLastWindowMs = 2_000L,
+                currentPositionMs = 1_800_000L,
+                bufferedPositionMs = 1_805_000L
+            )
+        )
+    }
+
+    @Test
+    fun vlcPlaybackConfirmationRequiresEffectiveVideoOutputAndSustainedAdvance() {
+        val tracker = VlcPlaybackConfirmationTracker(
+            minStableDurationMs = 3_500L,
+            minPositionAdvanceMs = 1_500L,
+            noPtsFallbackStableMs = 5_000L
+        )
+
+        // 1. Audio-only / no video output (vout=0, size=0x0) -> NEVER confirms even after 10s
+        assertFalse(tracker.onPlaying(positionMs = 0L, nowWallMs = 1_000L))
+        assertFalse(tracker.onProgressTick(positionMs = 8_000L, nowWallMs = 11_000L))
+        assertFalse(tracker.isConfirmed)
+
+        // 2. Brief flash + decode error before 3.5s stability window -> NEVER confirms
+        tracker.reset()
+        tracker.onVideoOutputChanged(voutCount = 1, videoWidth = 1920, videoHeight = 1080)
+        assertFalse(tracker.onPlaying(positionMs = 0L, nowWallMs = 1_000L))
+        assertFalse(tracker.onProgressTick(positionMs = 2_000L, nowWallMs = 3_000L))
+        tracker.onError()
+        assertFalse(tracker.onProgressTick(positionMs = 5_000L, nowWallMs = 8_000L))
+        assertFalse(tracker.isConfirmed)
+
+        // 3. Frozen single frame while stuck buffering -> NEVER confirms
+        tracker.reset()
+        tracker.onVideoOutputChanged(voutCount = 1, videoWidth = 720, videoHeight = 576)
+        assertFalse(tracker.onPlaying(positionMs = 0L, nowWallMs = 1_000L))
+        tracker.onBufferingChanged(buffering = true, nowWallMs = 1_500L)
+        assertFalse(tracker.onProgressTick(positionMs = 0L, nowWallMs = 10_000L))
+        assertFalse(tracker.isConfirmed)
+
+        // 4. Normal playback: vout>0, playing stably >= 3.5s and position advanced >= 1.5s -> confirms ONCE!
+        tracker.reset()
+        tracker.onVideoOutputChanged(voutCount = 1, videoWidth = 1920, videoHeight = 1080)
+        assertFalse(tracker.onPlaying(positionMs = 10_000L, nowWallMs = 1_000L))
+        assertFalse(tracker.onProgressTick(positionMs = 12_000L, nowWallMs = 3_500L)) // only 2.5s stable
+        assertTrue(tracker.onProgressTick(positionMs = 13_600L, nowWallMs = 4_600L))  // 3.6s stable & +3.6s pos!
+        assertTrue(tracker.isConfirmed)
+        assertFalse(tracker.onProgressTick(positionMs = 15_000L, nowWallMs = 6_000L)) // only fires once
+
+        // 5. Raw MPEG-TS with no PTS time (pos stays 0) but vout>0 and unbuffered stable >= 5.0s -> confirms!
+        tracker.reset()
+        tracker.onVideoOutputChanged(voutCount = 1, videoWidth = 1440, videoHeight = 1080)
+        assertFalse(tracker.onPlaying(positionMs = 0L, nowWallMs = 1_000L))
+        assertFalse(tracker.onProgressTick(positionMs = 0L, nowWallMs = 5_000L)) // 4s < 5s
+        assertTrue(tracker.onProgressTick(positionMs = 0L, nowWallMs = 6_200L))  // 5.2s stable!
     }
 
     @Test
@@ -340,12 +488,14 @@ class VideoEngineSelectorTest {
             contentVersion = "v1"
         )
         val fpV1 = VideoEngineMemoryStore.buildVersionFingerprint(songV1)
-        store.recordSuccess("https://music.maifeipin.com/", 271969, fpV1, tvLikeCaps.deviceFingerprint, VideoEngineType.LIBVLC, "STALL")
+        store.recordSuccess("https://music.maifeipin.com/", 271969, fpV1, tvLikeCaps.deviceFingerprint, SuccessfulPlaybackRoute.VLC_SOFTWARE, "VIDEO_DECODE_ERROR")
 
-        // Exact hit (trailing slash normalized)
+        // Exact hit (trailing slash normalized) preserves VLC_SOFTWARE decoding strategy!
         val hit = store.getRemembered("https://music.maifeipin.com", 271969, fpV1, tvLikeCaps.deviceFingerprint)
         assertNotNull(hit)
         assertEquals(VideoEngineType.LIBVLC, hit!!.engineTypeOrNull())
+        assertEquals(SuccessfulPlaybackRoute.VLC_SOFTWARE, hit.routeOrNull())
+        assertTrue(hit.routeOrNull()!!.preferSoftwareVideoDecode)
 
         // Different device fingerprint -> invalidated
         assertNull(store.getRemembered("https://music.maifeipin.com", 271969, fpV1, phoneLikeCaps.deviceFingerprint))

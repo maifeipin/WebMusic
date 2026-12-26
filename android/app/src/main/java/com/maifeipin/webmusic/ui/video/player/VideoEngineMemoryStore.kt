@@ -7,18 +7,32 @@ import com.google.gson.reflect.TypeToken
 import com.maifeipin.webmusic.core.network.MediaFileDto
 
 /**
- * 持久化记住的单文件上次成功播放内核记录。
+ * 持久化记住的单文件上次成功播放策略（细化到 EXO_DEFAULT / VLC_AUTO / VLC_SOFTWARE）。
  * 通过 versionFingerprint（contentVersion / fileHash / sizeBytes / localFilePath）与 deviceFingerprint 联合校验，
  * 文件版本变化或跨设备备份还原时自动失效。
  */
 data class RememberedEngineRecord(
     val engineName: String,
+    val routeName: String? = null,
     val versionFingerprint: String,
     val deviceFingerprint: String,
     val reason: String,
     val updatedAtMs: Long
 ) {
-    fun engineTypeOrNull(): VideoEngineType? = runCatching { VideoEngineType.valueOf(engineName) }.getOrNull()
+    fun engineTypeOrNull(): VideoEngineType? =
+        routeOrNull()?.engine ?: runCatching { VideoEngineType.valueOf(engineName) }.getOrNull()
+
+    fun routeOrNull(): SuccessfulPlaybackRoute? {
+        val rawRoute = routeName
+        if (!rawRoute.isNullOrBlank()) {
+            runCatching { SuccessfulPlaybackRoute.valueOf(rawRoute) }.getOrNull()?.let { return it }
+        }
+        return when (runCatching { VideoEngineType.valueOf(engineName) }.getOrNull()) {
+            VideoEngineType.EXO -> SuccessfulPlaybackRoute.EXO_DEFAULT
+            VideoEngineType.LIBVLC -> SuccessfulPlaybackRoute.VLC_AUTO
+            null -> null
+        }
+    }
 }
 
 interface KeyValueStorage {
@@ -62,7 +76,7 @@ class VideoEngineMemoryStore(
             saveMapLocked(map)
             return null
         }
-        if (record.engineTypeOrNull() == null) {
+        if (record.routeOrNull() == null) {
             map.remove(key)
             saveMapLocked(map)
             return null
@@ -75,14 +89,15 @@ class VideoEngineMemoryStore(
         mediaId: Int,
         versionFingerprint: String,
         deviceFingerprint: String,
-        engine: VideoEngineType,
+        route: SuccessfulPlaybackRoute,
         reason: String
     ) = synchronized(lock) {
         val key = buildEntryKey(canonicalServerUrl, mediaId)
         val map = loadMapLocked()
         map.remove(key)
         map[key] = RememberedEngineRecord(
-            engineName = engine.name,
+            engineName = route.engine.name,
+            routeName = route.name,
             versionFingerprint = versionFingerprint,
             deviceFingerprint = deviceFingerprint,
             reason = reason,
@@ -94,6 +109,22 @@ class VideoEngineMemoryStore(
         }
         saveMapLocked(map)
     }
+
+    fun recordSuccess(
+        canonicalServerUrl: String,
+        mediaId: Int,
+        versionFingerprint: String,
+        deviceFingerprint: String,
+        engine: VideoEngineType,
+        reason: String
+    ) = recordSuccess(
+        canonicalServerUrl = canonicalServerUrl,
+        mediaId = mediaId,
+        versionFingerprint = versionFingerprint,
+        deviceFingerprint = deviceFingerprint,
+        route = SuccessfulPlaybackRoute.fromEngineAndDecode(engine, preferSoftwareVideoDecode = false),
+        reason = reason
+    )
 
     fun clearForMedia(canonicalServerUrl: String, mediaId: Int) = synchronized(lock) {
         val key = buildEntryKey(canonicalServerUrl, mediaId)
@@ -120,7 +151,7 @@ class VideoEngineMemoryStore(
 
     companion object {
         private const val PREF_FILE = "webmusic_video_engine_memory"
-        private const val PREF_KEY_RECORDS = "engine_memory_v2"
+        private const val PREF_KEY_RECORDS = "engine_memory_v3"
         private const val MAX_ENTRIES = 500
 
         @Volatile

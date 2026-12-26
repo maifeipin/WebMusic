@@ -83,17 +83,19 @@ internal fun VlcVideoPlayerView(
     onBufferingChanged: (Boolean) -> Unit,
     onPlayingChanged: (Boolean) -> Unit,
     onVideoSizeKnown: (Int, Int) -> Unit = { _, _ -> },
-    onFirstFrameConfirmed: () -> Unit = {},
+    onPlaybackConfirmed: (SuccessfulPlaybackRoute) -> Unit = {},
     onDiagnosticsUpdated: (videoCodec: String?, audioCodec: String?, audioChannels: Int) -> Unit = { _, _, _ -> },
+    onStartupTimingUpdated: (String) -> Unit = {},
     onControlsVisibilityChanged: (Boolean) -> Unit = {},
     onProgressSaved: () -> Unit = {},
     onWatchCompletionChanged: () -> Unit = {},
     onEnded: () -> Unit,
-    onError: (String) -> Unit,
+    onError: (message: String, isNetworkError: Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val viewMountAtMs = remember { SystemClock.elapsedRealtime() }
     var isPlaying by remember { mutableStateOf(false) }
     var isBufferingLocal by remember { mutableStateOf(true) }
     var showControls by remember { mutableStateOf(true) }
@@ -101,6 +103,7 @@ internal fun VlcVideoPlayerView(
     var positionMs by remember { mutableLongStateOf(0L) }
     var isSeeking by remember { mutableStateOf(false) }
     var surfaceEpoch by remember { mutableIntStateOf(0) }
+    var ticketCostMs by remember(song.id, localFilePath, retryTrigger) { mutableLongStateOf(-1L) }
     var remoteTicketUrl by remember(song.id, localFilePath, retryTrigger, serverUrl, token) {
         mutableStateOf<String?>(null)
     }
@@ -108,35 +111,45 @@ internal fun VlcVideoPlayerView(
     LaunchedEffect(song.id, localFilePath, retryTrigger, serverUrl, token) {
         if (!localFilePath.isNullOrEmpty()) {
             remoteTicketUrl = null
+            ticketCostMs = 0L
             return@LaunchedEffect
         }
         isBufferingLocal = true
         onBufferingChanged(true)
+        val t0 = SystemClock.elapsedRealtime()
         val resolved = resolveScopedStreamUrl(serverUrl, song.id, token)
+        ticketCostMs = SystemClock.elapsedRealtime() - t0
         resolved.onSuccess { url ->
             remoteTicketUrl = url
         }.onFailure { err ->
             Log.e(VIDEO_PLAYER_TAG, "Failed to obtain stream ticket for LibVLC song=${song.id}", err)
             isBufferingLocal = false
             onBufferingChanged(false)
-            onError("获取视频流票据失败：${err.message ?: "请检查登录状态"}")
+            onError("获取视频流票据失败：${err.message ?: "请检查登录状态"}", true)
         }
     }
 
-    val libVlc = remember {
-        LibVLC(
+    val libVlcInitPair = remember {
+        val t0 = SystemClock.elapsedRealtime()
+        val instance = LibVLC(
             context.applicationContext,
             arrayListOf(
                 "--network-caching=1500"
             )
         )
+        instance to (SystemClock.elapsedRealtime() - t0)
     }
+    val libVlc = libVlcInitPair.first
+    val libVlcInitMs = libVlcInitPair.second
     val vlcPlayer = remember(libVlc) { VlcMediaPlayer(libVlc) }
     val vlcController = remember(vlcPlayer) {
         VlcVideoPlayerController(
             vlcPlayer = vlcPlayer,
             onRequestSurfaceReattach = { surfaceEpoch++ }
         )
+    }
+    val confirmationTracker = remember(song.id, localFilePath, retryTrigger) {
+        VlcPlaybackConfirmationTracker()
     }
 
     DisposableEffect(vlcController) {
@@ -148,11 +161,38 @@ internal fun VlcVideoPlayerView(
 
     val hostView = LocalView.current
     val latestOnEnded by rememberUpdatedState(onEnded)
-    val latestOnFirstFrameConfirmed by rememberUpdatedState(onFirstFrameConfirmed)
+    val latestOnPlaybackConfirmed by rememberUpdatedState(onPlaybackConfirmed)
     val latestOnDiagnosticsUpdated by rememberUpdatedState(onDiagnosticsUpdated)
+    val latestOnStartupTimingUpdated by rememberUpdatedState(onStartupTimingUpdated)
+    val latestOnError by rememberUpdatedState(onError)
     val latestPlaybackSpeed by rememberUpdatedState(playbackSpeed)
     val latestAspectMode by rememberUpdatedState(aspectMode)
     val latestLaunchOptions by rememberUpdatedState(launchOptions)
+
+    // 定期评估 LibVLC 稳定播放观察期（兼容无 PTS 时长信息的原始 TS 流，并防止短暂假播污染记忆）
+    LaunchedEffect(song.id, localFilePath, retryTrigger, isPlaying, isBufferingLocal) {
+        if (!isPlaying || isBufferingLocal) return@LaunchedEffect
+        val route = SuccessfulPlaybackRoute.fromEngineAndDecode(
+            engine = VideoEngineType.LIBVLC,
+            preferSoftwareVideoDecode = latestLaunchOptions.preferSoftwareVideoDecode
+        )
+        while (!confirmationTracker.isConfirmed) {
+            delay(1_000L)
+            val livePos = runCatching { vlcPlayer.time }.getOrDefault(positionMs).coerceAtLeast(0L)
+            val vt = runCatching { vlcPlayer.currentVideoTrack }.getOrNull()
+            if (vt != null && vt.width > 0 && vt.height > 0) {
+                confirmationTracker.onVideoOutputChanged(voutCount = 0, videoWidth = vt.width, videoHeight = vt.height)
+            }
+            if (confirmationTracker.onProgressTick(livePos, SystemClock.elapsedRealtime())) {
+                Log.i(
+                    VIDEO_PERF_TAG,
+                    "engine=LIBVLC event=playback-confirmed song=${song.id} route=$route posMs=$livePos"
+                )
+                latestOnPlaybackConfirmed(route)
+                break
+            }
+        }
+    }
 
     LaunchedEffect(playbackSpeed, song.id, vlcController) {
         vlcController.setPlaybackSpeed(playbackSpeed)
@@ -222,7 +262,40 @@ internal fun VlcVideoPlayerView(
         var lastSavedWallMs = 0L
         var endedReached = false
         val openAtMs = SystemClock.elapsedRealtime()
+        var playCalledAtMs = openAtMs
+        var openingDeltaMs = -1L
+        var firstBufDeltaMs = -1L
+        var buf100DeltaMs = -1L
+        var voutDeltaMs = -1L
+        var playingDeltaMs = -1L
+        var firstAdvanceDeltaMs = -1L
         var loggedFirstPlay = false
+        val activeRoute = SuccessfulPlaybackRoute.fromEngineAndDecode(
+            engine = VideoEngineType.LIBVLC,
+            preferSoftwareVideoDecode = switchOpts.preferSoftwareVideoDecode
+        )
+        confirmationTracker.reset()
+
+        fun publishStartupTiming(tag: String) {
+            val parts = buildList {
+                if (ticketCostMs >= 0L) add("票据 ${ticketCostMs}ms")
+                add("VLC初始化 ${libVlcInitMs}ms")
+                add("挂载到Play ${(playCalledAtMs - viewMountAtMs).coerceAtLeast(0L)}ms")
+                if (openingDeltaMs >= 0L) add("开流 ${openingDeltaMs}ms")
+                if (firstBufDeltaMs >= 0L) add("首缓冲 ${firstBufDeltaMs}ms")
+                if (buf100DeltaMs >= 0L) add("满缓冲 ${buf100DeltaMs}ms")
+                if (voutDeltaMs >= 0L) add("首画(Vout) ${voutDeltaMs}ms")
+                if (playingDeltaMs >= 0L) add("起播 ${playingDeltaMs}ms")
+                if (firstAdvanceDeltaMs >= 0L) add("推进 ${firstAdvanceDeltaMs}ms")
+            }
+            val summary = parts.joinToString(" · ")
+            Log.i(
+                VIDEO_PERF_TAG,
+                "engine=LIBVLC event=startup-stage stage=$tag song=${song.id} route=$activeRoute summary=\"$summary\""
+            )
+            hostView.post { latestOnStartupTimingUpdated(summary) }
+        }
+
         isBufferingLocal = true
         onBufferingChanged(true)
         durationMs = 0L
@@ -244,9 +317,15 @@ internal fun VlcVideoPlayerView(
         )
 
         vlcPlayer.setEventListener { event ->
+            val nowWall = SystemClock.elapsedRealtime()
             when (event.type) {
                 VlcMediaPlayer.Event.Opening -> {
+                    if (openingDeltaMs < 0L) {
+                        openingDeltaMs = (nowWall - playCalledAtMs).coerceAtLeast(0L)
+                        publishStartupTiming("opening")
+                    }
                     isBufferingLocal = true
+                    confirmationTracker.onBufferingChanged(true, nowWall)
                     vlcController.updateRuntimeState(isBuffering = true)
                     onBufferingChanged(true)
                     bridgePlayer.updateVlcState(isPlaying, true, positionMs, durationMs, false)
@@ -254,10 +333,34 @@ internal fun VlcVideoPlayerView(
                 VlcMediaPlayer.Event.Buffering -> {
                     // 注意：event.buffering 仅代表本次局部缓冲完成度，不用于推算整片已缓冲时间位置
                     val buffering = event.buffering < 100f
+                    if (firstBufDeltaMs < 0L) {
+                        firstBufDeltaMs = (nowWall - playCalledAtMs).coerceAtLeast(0L)
+                    }
+                    if (!buffering && buf100DeltaMs < 0L) {
+                        buf100DeltaMs = (nowWall - playCalledAtMs).coerceAtLeast(0L)
+                        publishStartupTiming("buf100")
+                    }
                     isBufferingLocal = buffering
+                    confirmationTracker.onBufferingChanged(buffering, nowWall)
                     vlcController.updateRuntimeState(isBuffering = buffering)
                     onBufferingChanged(buffering)
                     bridgePlayer.updateVlcState(isPlaying, buffering, positionMs, durationMs, false)
+                }
+                VlcMediaPlayer.Event.Vout -> {
+                    val voutCount = event.voutCount
+                    val vt = runCatching { vlcPlayer.currentVideoTrack }.getOrNull()
+                    if (voutCount > 0 && voutDeltaMs < 0L) {
+                        voutDeltaMs = (nowWall - playCalledAtMs).coerceAtLeast(0L)
+                        publishStartupTiming("vout")
+                    }
+                    confirmationTracker.onVideoOutputChanged(
+                        voutCount = voutCount,
+                        videoWidth = vt?.width ?: 0,
+                        videoHeight = vt?.height ?: 0
+                    )
+                    if (vt != null && vt.width > 0 && vt.height > 0) {
+                        onVideoSizeKnown(vt.width, vt.height)
+                    }
                 }
                 VlcMediaPlayer.Event.Playing -> {
                     isPlaying = true
@@ -265,20 +368,27 @@ internal fun VlcVideoPlayerView(
                     onPlayingChanged(true)
                     onBufferingChanged(false)
                     val vt = runCatching { vlcPlayer.currentVideoTrack }.getOrNull()
+                    confirmationTracker.onVideoOutputChanged(
+                        voutCount = 0,
+                        videoWidth = vt?.width ?: 0,
+                        videoHeight = vt?.height ?: 0
+                    )
                     if (!loggedFirstPlay) {
                         loggedFirstPlay = true
-                        val costMs = SystemClock.elapsedRealtime() - openAtMs
+                        playingDeltaMs = (nowWall - playCalledAtMs).coerceAtLeast(0L)
+                        val costMs = nowWall - openAtMs
                         Log.i(
                             VIDEO_PERF_TAG,
-                            "engine=LIBVLC event=first-play song=${song.id} cost=${costMs}ms size=${vt?.width ?: 0}x${vt?.height ?: 0}"
+                            "engine=LIBVLC event=first-play song=${song.id} route=$activeRoute cost=${costMs}ms size=${vt?.width ?: 0}x${vt?.height ?: 0}"
                         )
+                        publishStartupTiming("playing")
                         hostView.post {
                             latestOnDiagnosticsUpdated(
-                                vt?.codec?.takeIf { it.isNotBlank() } ?: "LibVLC HW/SW",
+                                vt?.codec?.takeIf { it.isNotBlank() }
+                                    ?: if (switchOpts.preferSoftwareVideoDecode) "LibVLC SW" else "LibVLC HW/SW",
                                 "LibVLC Audio",
                                 0
                             )
-                            latestOnFirstFrameConfirmed()
                         }
                     }
                     val curTrack = runCatching { vlcPlayer.videoTrack }.getOrDefault(-1)
@@ -311,8 +421,12 @@ internal fun VlcVideoPlayerView(
                         appliedInitialPause = true
                         vlcController.pause()
                     }
+                    val actuallyPlaying = !shouldPauseAfterFirstPlay || !appliedInitialPause
+                    if (actuallyPlaying && confirmationTracker.onPlaying(positionMs, nowWall)) {
+                        hostView.post { latestOnPlaybackConfirmed(activeRoute) }
+                    }
                     vlcController.updateRuntimeState(
-                        isPlaying = !shouldPauseAfterFirstPlay || appliedInitialPause.not(),
+                        isPlaying = actuallyPlaying,
                         isBuffering = false,
                         firstFrameRendered = true,
                         positionMs = positionMs,
@@ -325,6 +439,7 @@ internal fun VlcVideoPlayerView(
                 VlcMediaPlayer.Event.Paused,
                 VlcMediaPlayer.Event.Stopped -> {
                     isPlaying = false
+                    confirmationTracker.onPausedOrStopped()
                     vlcController.updateRuntimeState(isPlaying = false)
                     onPlayingChanged(false)
                     bridgePlayer.updateVlcState(false, isBufferingLocal, positionMs, durationMs, false)
@@ -350,7 +465,24 @@ internal fun VlcVideoPlayerView(
                 }
                 VlcMediaPlayer.Event.TimeChanged -> {
                     if (!isSeeking) {
-                        positionMs = event.timeChanged.coerceAtLeast(0L)
+                        val nextPos = event.timeChanged.coerceAtLeast(0L)
+                        if (firstAdvanceDeltaMs < 0L && nextPos > initialResumeMs) {
+                            firstAdvanceDeltaMs = (nowWall - playCalledAtMs).coerceAtLeast(0L)
+                            publishStartupTiming("advance")
+                        }
+                        positionMs = nextPos
+                        val vt = runCatching { vlcPlayer.currentVideoTrack }.getOrNull()
+                        if (vt != null && vt.width > 0 && vt.height > 0) {
+                            confirmationTracker.onVideoOutputChanged(0, vt.width, vt.height)
+                            onVideoSizeKnown(vt.width, vt.height)
+                        }
+                        if (confirmationTracker.onProgressTick(positionMs, nowWall)) {
+                            Log.i(
+                                VIDEO_PERF_TAG,
+                                "engine=LIBVLC event=playback-confirmed song=${song.id} route=$activeRoute posMs=$positionMs"
+                            )
+                            hostView.post { latestOnPlaybackConfirmed(activeRoute) }
+                        }
                         vlcController.updateRuntimeState(positionMs = positionMs)
                         bridgePlayer.updatePositionOnly(positionMs)
                         val now = System.currentTimeMillis()
@@ -382,14 +514,17 @@ internal fun VlcVideoPlayerView(
                     }
                 }
                 VlcMediaPlayer.Event.EncounteredError -> {
-                    Log.e(VIDEO_PLAYER_TAG, "LibVLC playback encountered error for song=${song.id}")
+                    Log.e(VIDEO_PLAYER_TAG, "LibVLC playback encountered error for song=${song.id} route=$activeRoute")
+                    confirmationTracker.onError()
                     isPlaying = false
                     isBufferingLocal = false
                     vlcController.updateRuntimeState(isPlaying = false, isBuffering = false)
                     onPlayingChanged(false)
                     onBufferingChanged(false)
                     bridgePlayer.updateVlcState(false, false, positionMs, durationMs, false)
-                    onError("LibVLC 内核播放失败，请检查网络或尝试外部播放器打开。")
+                    hostView.post {
+                        latestOnError("LibVLC 内核播放失败，请检查网络或尝试外部播放器打开。", false)
+                    }
                 }
             }
         }
@@ -409,18 +544,20 @@ internal fun VlcVideoPlayerView(
                 val url = remoteTicketUrl ?: throw IllegalStateException("视频流票据未就绪")
                 Media(libVlc, Uri.parse(url))
             }
-            // 若因系统硬解拒绝/不支持视频轨而切入 LibVLC（如电视播 H.264 10-bit），直接跳过故障硬解走软解加速首帧
+            // 若因系统硬解拒绝/不支持视频轨（或命中 VLC_SOFTWARE 记忆策略）进入 LibVLC，直接跳过故障硬解走软解
             media.setHWDecoderEnabled(!switchOpts.preferSoftwareVideoDecode, false)
             vlcPlayer.media = media
             media.release()
+            playCalledAtMs = SystemClock.elapsedRealtime()
             vlcPlayer.play()
             runCatching { vlcPlayer.rate = latestPlaybackSpeed }
             vlcController.applyAspectMode(latestAspectMode)
         } catch (ex: Exception) {
             Log.e(VIDEO_PLAYER_TAG, "LibVLC media init failed", ex)
+            confirmationTracker.onError()
             isBufferingLocal = false
             onBufferingChanged(false)
-            onError("LibVLC 内核初始化失败：${ex.message ?: "未知错误"}")
+            latestOnError("LibVLC 内核初始化失败：${ex.message ?: "未知错误"}", false)
         }
 
         onDispose {

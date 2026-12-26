@@ -13,6 +13,33 @@ enum class VideoEngineType(val displayName: String) {
 }
 
 /**
+ * 单文件成功播放策略（细化到播放内核 + 解码策略）：
+ * - EXO_DEFAULT：Media3 / 系统解码 + FFmpeg 音频扩展
+ * - VLC_AUTO：LibVLC 默认解码（硬件优先、失败自动回落软解）
+ * - VLC_SOFTWARE：LibVLC 强制软解（避免硬解明确拒绝的片源二次打开重踩故障硬解）
+ */
+enum class SuccessfulPlaybackRoute(
+    val engine: VideoEngineType,
+    val preferSoftwareVideoDecode: Boolean,
+    val displayName: String
+) {
+    EXO_DEFAULT(VideoEngineType.EXO, false, "Media3 / 系统解码"),
+    VLC_AUTO(VideoEngineType.LIBVLC, false, "LibVLC 自动解码"),
+    VLC_SOFTWARE(VideoEngineType.LIBVLC, true, "LibVLC 软件解码");
+
+    companion object {
+        fun fromEngineAndDecode(
+            engine: VideoEngineType,
+            preferSoftwareVideoDecode: Boolean
+        ): SuccessfulPlaybackRoute = when {
+            engine == VideoEngineType.EXO -> EXO_DEFAULT
+            preferSoftwareVideoDecode -> VLC_SOFTWARE
+            else -> VLC_AUTO
+        }
+    }
+}
+
+/**
  * 播放器内核选择模式：
  * - AUTO：默认走 VideoEngineSelector（记忆内核 + 设备能力 + 媒体编码 + 运行时自动兜底）
  * - FORCE_EXO：手动固定使用 Media3 / ExoPlayer（不自动切 VLC）

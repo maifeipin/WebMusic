@@ -51,13 +51,14 @@ object VideoFallbackEngine {
         onBufferingChanged: (Boolean) -> Unit,
         onPlayingChanged: (Boolean) -> Unit,
         onVideoSizeKnown: (Int, Int) -> Unit,
-        onFirstFrameConfirmed: () -> Unit,
+        onPlaybackConfirmed: (SuccessfulPlaybackRoute) -> Unit,
         onDiagnosticsUpdated: (videoCodec: String?, audioCodec: String?, audioChannels: Int) -> Unit,
+        onStartupTimingUpdated: (String) -> Unit,
         onControlsVisibilityChanged: (Boolean) -> Unit,
         onProgressSaved: () -> Unit,
         onWatchCompletionChanged: () -> Unit,
         onEnded: () -> Unit,
-        onError: (String) -> Unit,
+        onError: (message: String, isNetworkError: Boolean) -> Unit,
         modifier: Modifier
     ) {
         // Lite 变体不包含 LibVLC 兜底视图，此分支不会被激活

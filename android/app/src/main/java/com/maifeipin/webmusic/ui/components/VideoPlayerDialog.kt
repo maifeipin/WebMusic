@@ -81,6 +81,7 @@ import com.maifeipin.webmusic.ui.video.player.EngineSelectionDecision
 import com.maifeipin.webmusic.ui.video.player.EngineSelectionReason
 import com.maifeipin.webmusic.ui.video.player.ExoVideoPlayerController
 import com.maifeipin.webmusic.ui.video.player.RuntimeFailureKind
+import com.maifeipin.webmusic.ui.video.player.SuccessfulPlaybackRoute
 import com.maifeipin.webmusic.ui.video.player.VIDEO_PERF_TAG
 import com.maifeipin.webmusic.ui.video.player.VideoAspectMode
 import com.maifeipin.webmusic.ui.video.player.VideoEngineMemoryStore
@@ -99,7 +100,7 @@ private data class CommittedEngineLaunch(
     val nonce: Int,
     val decision: EngineSelectionDecision,
     val launchOptions: VideoSwitchLaunchOptions,
-    val rememberedEngine: VideoEngineType?
+    val rememberedRoute: SuccessfulPlaybackRoute?
 )
 
 /**
@@ -268,14 +269,14 @@ fun VideoPlayerDialog(
     }
 
     var engineMode by remember(song.id) { mutableStateOf(VideoEngineMode.AUTO) }
-    var rememberedEngine by remember(song.id, versionFingerprint, storageServerUrl) {
+    var rememberedRoute by remember(song.id, versionFingerprint, storageServerUrl) {
         mutableStateOf(
             engineMemoryStore.getRemembered(
                 canonicalServerUrl = storageServerUrl,
                 mediaId = song.id,
                 versionFingerprint = versionFingerprint,
                 deviceFingerprint = deviceCapabilities.deviceFingerprint
-            )?.engineTypeOrNull()
+            )?.routeOrNull()
         )
     }
     var activeDecision by remember(song.id) {
@@ -285,7 +286,7 @@ fun VideoPlayerDialog(
                 capabilities = deviceCapabilities,
                 supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
                 mode = VideoEngineMode.AUTO,
-                rememberedEngine = rememberedEngine
+                rememberedRoute = rememberedRoute
             )
         )
     }
@@ -298,7 +299,8 @@ fun VideoPlayerDialog(
                 playWhenReady = true,
                 playbackSpeed = playbackSpeed,
                 aspectMode = aspectMode,
-                isEngineSwitch = false
+                isEngineSwitch = false,
+                preferSoftwareVideoDecode = activeDecision.preferSoftwareVideoDecode
             )
         )
     }
@@ -313,6 +315,7 @@ fun VideoPlayerDialog(
     var vlcController by remember { mutableStateOf<VideoPlayerController?>(null) }
     var vlcVideoCodecLabel by remember(song.id) { mutableStateOf<String?>(null) }
     var vlcAudioCodecLabel by remember(song.id) { mutableStateOf<String?>(null) }
+    var vlcStartupTiming by remember(song.id) { mutableStateOf<String?>(null) }
     var reachedEnd by remember(song.id) { mutableStateOf(false) }
 
     val activeEngine = activeDecision.engine
@@ -332,10 +335,10 @@ fun VideoPlayerDialog(
                 mediaId = song.id,
                 versionFingerprint = versionFingerprint,
                 deviceFingerprint = deviceCapabilities.deviceFingerprint,
-                engine = VideoEngineType.EXO,
+                route = SuccessfulPlaybackRoute.EXO_DEFAULT,
                 reason = activeDecision.reason.name
             )
-            rememberedEngine = VideoEngineType.EXO
+            rememberedRoute = SuccessfulPlaybackRoute.EXO_DEFAULT
         }
     }
     val latestOnPlaybackEnded by rememberUpdatedState<() -> Unit> {
@@ -418,14 +421,16 @@ fun VideoPlayerDialog(
         } else {
             "自动兜底：${decision.reason.label}"
         }
-        if (!isManual && rememberedEngine == activeDecision.engine) {
-            // 若上次记忆的内核实际播放失败或卡死，立即清除失效记忆，避免下次打开重复踩坑
+        if (!isManual && rememberedRoute?.engine == activeDecision.engine) {
+            // 若上次记忆的策略实际播放失败或卡死，立即清除失效记忆，避免下次打开重复踩坑
             engineMemoryStore.clearForMedia(storageServerUrl, song.id)
-            rememberedEngine = null
+            rememberedRoute = null
         }
-        val preferSwDecode = !isManual && targetEngine == VideoEngineType.LIBVLC && (
-            decision.reason == EngineSelectionReason.FALLBACK_VIDEO_DECODE_ERROR ||
-                decision.reason == EngineSelectionReason.FALLBACK_VIDEO_TRACK_UNSUPPORTED
+        val preferSwDecode = decision.preferSoftwareVideoDecode || (
+            !isManual && targetEngine == VideoEngineType.LIBVLC && (
+                decision.reason == EngineSelectionReason.FALLBACK_VIDEO_DECODE_ERROR ||
+                    decision.reason == EngineSelectionReason.FALLBACK_VIDEO_TRACK_UNSUPPORTED
+                )
             )
         fallbackHistory = (fallbackHistory + note).takeLast(6)
         attemptedEngines = attemptedEngines + targetEngine
@@ -457,7 +462,7 @@ fun VideoPlayerDialog(
             nonce = nextNonce,
             decision = decision,
             launchOptions = nextLaunchOpts,
-            rememberedEngine = rememberedEngine
+            rememberedRoute = rememberedRoute
         )
         if (!isManual) {
             Toast.makeText(context, "已自动切换至 ${targetEngine.displayName}", Toast.LENGTH_SHORT).show()
@@ -492,21 +497,22 @@ fun VideoPlayerDialog(
         isVideoPlaying = false
         vlcVideoCodecLabel = null
         vlcAudioCodecLabel = null
+        vlcStartupTiming = null
 
         val remembered = engineMemoryStore.getRemembered(
             canonicalServerUrl = storageServerUrl,
             mediaId = song.id,
             versionFingerprint = versionFingerprint,
             deviceFingerprint = deviceCapabilities.deviceFingerprint
-        )?.engineTypeOrNull()
-        rememberedEngine = remembered
+        )?.routeOrNull()
+        rememberedRoute = remembered
 
         val decision = VideoEngineSelector.selectInitialEngine(
             hints = mediaHints,
             capabilities = deviceCapabilities,
             supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
             mode = engineMode,
-            rememberedEngine = remembered
+            rememberedRoute = remembered
         )
         val savedResume = if (startFromBeginning) {
             0L
@@ -522,7 +528,8 @@ fun VideoPlayerDialog(
             playWhenReady = true,
             playbackSpeed = playbackSpeed,
             aspectMode = aspectMode,
-            isEngineSwitch = false
+            isEngineSwitch = false,
+            preferSoftwareVideoDecode = decision.preferSoftwareVideoDecode
         )
         launchOptions = initialOpts
         val nextNonce = launchNonceCounter + 1
@@ -531,7 +538,7 @@ fun VideoPlayerDialog(
             nonce = nextNonce,
             decision = decision,
             launchOptions = initialOpts,
-            rememberedEngine = remembered
+            rememberedRoute = remembered
         )
     }
 
@@ -544,7 +551,8 @@ fun VideoPlayerDialog(
         Log.i(
             VIDEO_PERF_TAG,
             "flavor=${BuildConfig.PLAYER_FLAVOR} event=open song=${song.id} ext=${mediaHints.extension} " +
-                "selected=${decision.engine} reason=${decision.reason} mode=$engineMode remembered=${activeLaunch.rememberedEngine} " +
+                "selected=${decision.engine} route=${decision.route} preferSw=${currentLaunch.preferSoftwareVideoDecode} " +
+                "reason=${decision.reason} mode=$engineMode remembered=${activeLaunch.rememberedRoute} " +
                 "startMs=${currentLaunch.startPositionMs ?: 0L} switch=${currentLaunch.isEngineSwitch}"
         )
         if (decision.engine == VideoEngineType.LIBVLC && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
@@ -577,7 +585,7 @@ fun VideoPlayerDialog(
         }
     }
 
-    // 持续异常缓冲守护（区分慢网/断网与解复用同步卡死，例如创维 TV 上 AVI XVID 渲染首帧预览后永久卡在 STATE_BUFFERING）
+    // 持续异常缓冲守护（采用相对当前播放位置的实际前向缓冲时长，避免 30 分钟断点续播时弱网误判）
     LaunchedEffect(song.id, activeEngine, activeLaunch?.nonce, engineMode) {
         if (activeLaunch == null ||
             activeEngine != VideoEngineType.EXO ||
@@ -587,8 +595,8 @@ fun VideoPlayerDialog(
             return@LaunchedEffect
         }
         val windowStartWall = SystemClock.elapsedRealtime()
-        var lastBufferedMs = exoController.currentBufferedPositionMs()
-        var lastWindowBufferedMs = lastBufferedMs
+        var lastAheadMs = (exoController.currentBufferedPositionMs() - exoController.currentPositionMs()).coerceAtLeast(0L)
+        var lastWindowAheadMs = lastAheadMs
         var ticks = 0
         while (true) {
             delay(2_000L)
@@ -600,11 +608,13 @@ fun VideoPlayerDialog(
                 break
             }
             val now = SystemClock.elapsedRealtime()
+            val curPos = exoController.currentPositionMs()
             val curBuffered = exoController.currentBufferedPositionMs()
-            val advance = (curBuffered - lastWindowBufferedMs).coerceAtLeast(0L)
+            val curAhead = (curBuffered - curPos).coerceAtLeast(0L)
+            val advance = (curAhead - lastWindowAheadMs).coerceAtLeast(0L)
             if (ticks % 2 == 0) {
-                lastWindowBufferedMs = lastBufferedMs
-                lastBufferedMs = curBuffered
+                lastWindowAheadMs = lastAheadMs
+                lastAheadMs = curAhead
             }
             val elapsed = now - (tel.mediaOpenAtMs.takeIf { it > 0L } ?: windowStartWall)
             val shouldFallback = VideoEngineSelector.shouldTriggerStallFallback(
@@ -615,6 +625,7 @@ fun VideoPlayerDialog(
                 hasNetworkLoadError = tel.hasNetworkLoadError,
                 hasStreamMetadataOrDecoder = tel.hasStreamMetadataOrDecoder,
                 bufferAdvanceLastWindowMs = advance,
+                currentPositionMs = curPos,
                 bufferedPositionMs = curBuffered
             )
             if (shouldFallback) {
@@ -628,7 +639,7 @@ fun VideoPlayerDialog(
                 if (decision != null) {
                     Log.w(
                         VIDEO_PERF_TAG,
-                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=stall-fallback song=${song.id} ext=${mediaHints.extension} elapsed=${elapsed}ms buf=${curBuffered}ms"
+                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=stall-fallback song=${song.id} ext=${mediaHints.extension} elapsed=${elapsed}ms pos=${curPos}ms ahead=${curAhead}ms"
                     )
                     triggerEngineSwitchRef[0]?.invoke(decision.engine, decision, false)
                 }
@@ -819,20 +830,23 @@ fun VideoPlayerDialog(
                         videoResolutionText = "${w}×${h}"
                     }
                 },
-                onFirstFrameConfirmed = {
+                onPlaybackConfirmed = { confirmedRoute ->
                     engineMemoryStore.recordSuccess(
                         canonicalServerUrl = latestStorageServerUrl,
                         mediaId = latestSong.id,
                         versionFingerprint = latestVersionFingerprint,
                         deviceFingerprint = deviceCapabilities.deviceFingerprint,
-                        engine = VideoEngineType.LIBVLC,
+                        route = confirmedRoute,
                         reason = latestActiveDecision.reason.name
                     )
-                    rememberedEngine = VideoEngineType.LIBVLC
+                    rememberedRoute = confirmedRoute
                 },
                 onDiagnosticsUpdated = { vCodec, aCodec, _ ->
                     vlcVideoCodecLabel = vCodec
                     vlcAudioCodecLabel = aCodec
+                },
+                onStartupTimingUpdated = { timingSummary ->
+                    vlcStartupTiming = timingSummary
                 },
                 onControlsVisibilityChanged = { visible ->
                     fullscreenControlsVisible = visible
@@ -851,14 +865,38 @@ fun VideoPlayerDialog(
                         selector(next)
                     }
                 },
-                onError = { msg ->
-                    isBuffering = false
-                    isVideoPlaying = false
-                    classifiedError = ClassifiedVideoError(
-                        category = VideoErrorCategory.UNKNOWN,
-                        headline = "LibVLC 播放失败",
-                        message = msg
+                onError = { msg, isNetworkError ->
+                    val failureKind = if (isNetworkError) {
+                        RuntimeFailureKind.NETWORK_OR_SOURCE
+                    } else {
+                        RuntimeFailureKind.VIDEO_DECODE_ERROR
+                    }
+                    val reverseDecision = VideoEngineSelector.decideRuntimeFallback(
+                        currentEngine = VideoEngineType.LIBVLC,
+                        attemptedEngines = latestAttemptedEngines,
+                        mode = latestEngineMode,
+                        supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
+                        failureKind = failureKind
                     )
+                    if (reverseDecision != null) {
+                        Log.w(
+                            VIDEO_PERF_TAG,
+                            "flavor=${BuildConfig.PLAYER_FLAVOR} engine=LIBVLC event=reverse-fallback song=${latestSong.id} target=${reverseDecision.engine} reason=${reverseDecision.reason}"
+                        )
+                        triggerEngineSwitchRef[0]?.invoke(reverseDecision.engine, reverseDecision, false)
+                    } else {
+                        isBuffering = false
+                        isVideoPlaying = false
+                        classifiedError = ClassifiedVideoError(
+                            category = if (isNetworkError) {
+                                VideoErrorCategory.NETWORK_OR_FILE_UNAVAILABLE
+                            } else {
+                                VideoErrorCategory.UNKNOWN
+                            },
+                            headline = if (isNetworkError) "网络或文件不可用" else "LibVLC 播放失败",
+                            message = msg
+                        )
+                    }
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -1518,11 +1556,20 @@ fun VideoPlayerDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    rememberedEngine?.let { mem ->
+                    rememberedRoute?.let { mem ->
                         Text(
-                            text = "本片记忆内核：${mem.displayName}",
+                            text = "本片记忆策略：${mem.displayName}",
                             color = Color.LightGray,
                             fontSize = 11.sp
+                        )
+                    }
+                    if (useNativeFallback && !vlcStartupTiming.isNullOrBlank()) {
+                        Text(
+                            text = "起播分段：$vlcStartupTiming",
+                            color = Color(0xFF80CBC4),
+                            fontSize = 10.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     if (fallbackHistory.isNotEmpty()) {
@@ -1600,7 +1647,7 @@ fun VideoPlayerDialog(
                                                 capabilities = deviceCapabilities,
                                                 supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
                                                 mode = option,
-                                                rememberedEngine = rememberedEngine
+                                                rememberedRoute = rememberedRoute
                                             )
                                             if (newDecision.engine != activeEngine) {
                                                 triggerEngineSwitch(newDecision.engine, newDecision, true)
@@ -1658,11 +1705,11 @@ fun VideoPlayerDialog(
                             ) {
                                 Text("查看播放诊断信息", color = GreenPrimary, fontSize = 12.sp)
                             }
-                            if (rememberedEngine != null) {
+                            if (rememberedRoute != null) {
                                 TextButton(
                                     onClick = {
                                         engineMemoryStore.clearForMedia(storageServerUrl, song.id)
-                                        rememberedEngine = null
+                                        rememberedRoute = null
                                         Toast.makeText(context, "已清除本片内核记忆", Toast.LENGTH_SHORT).show()
                                     }
                                 ) {
