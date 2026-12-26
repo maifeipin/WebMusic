@@ -120,7 +120,7 @@ class VideoEngineMemoryStore(
 
     companion object {
         private const val PREF_FILE = "webmusic_video_engine_memory"
-        private const val PREF_KEY_RECORDS = "engine_memory_v1"
+        private const val PREF_KEY_RECORDS = "engine_memory_v2"
         private const val MAX_ENTRIES = 500
 
         @Volatile

@@ -226,19 +226,25 @@ object VideoEngineSelector {
     }
 
     /**
-     * 判断 ExoPlayer 首帧前持续异常缓冲是否应归因于解复用/解码卡死（而非网络故障）。
-     * 仅在无网络加载报错、且已经拿到流头/轨道或初始化了解码器的前提下触发，避免断网/慢网误切内核。
+     * 判断 ExoPlayer 起播阶段持续异常缓冲是否应归因于解复用/音视频同步卡死（而非网络故障）。
+     * 关键边界：
+     * 1. 以 playbackConfirmed（真正进入 STATE_READY / 播放态）而非单帧预览作为成功判据，
+     *    防止电视端 Media3 AviExtractor 渲染出首帧预览后永久卡死在 STATE_BUFFERING 却逃逸守护；
+     * 2. 仅在无网络加载报错、且已拿到流头/轨道或初始化了解码器时触发；
+     * 3. 若已缓存 >= 4 秒数据仍无法起播（局域网持续拉流却卡死同步）或最近窗口缓冲停滞（< 500ms），
+     *    即触发自动切至 LibVLC；仅在「缓冲 < 4 秒且仍在稳步增长（慢网正常缓冲中）」时继续等待。
      */
     fun shouldTriggerStallFallback(
         extension: String,
         elapsedSinceOpenMs: Long,
-        firstFrameRendered: Boolean,
+        playbackConfirmed: Boolean,
         isBuffering: Boolean,
         hasNetworkLoadError: Boolean,
         hasStreamMetadataOrDecoder: Boolean,
-        bufferAdvanceLastWindowMs: Long
+        bufferAdvanceLastWindowMs: Long,
+        bufferedPositionMs: Long = 0L
     ): Boolean {
-        if (firstFrameRendered || !isBuffering || hasNetworkLoadError) return false
+        if (playbackConfirmed || !isBuffering || hasNetworkLoadError) return false
         if (!hasStreamMetadataOrDecoder) return false
         val thresholdMs = when (extension.lowercase()) {
             "avi" -> 8_000L
@@ -246,8 +252,7 @@ object VideoEngineSelector {
             else -> 14_000L
         }
         if (elapsedSinceOpenMs < thresholdMs) return false
-        // 若缓冲位置仍在持续增长（正常慢速下载），暂不判定为卡死
-        if (bufferAdvanceLastWindowMs >= 500L) return false
+        if (bufferedPositionMs < 4_000L && bufferAdvanceLastWindowMs >= 500L) return false
         return true
     }
 

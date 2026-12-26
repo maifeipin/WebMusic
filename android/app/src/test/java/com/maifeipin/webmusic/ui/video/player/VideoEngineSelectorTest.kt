@@ -236,16 +236,43 @@ class VideoEngineSelectorTest {
 
     @Test
     fun stallFallbackDistinguishesDemuxHangFromNetworkErrorOrHealthyBuffering() {
-        // Real TV AVI XVID hang: stream/decoder ready, buffer stuck at 0, elapsed 9s, no load error -> trigger!
+        // Real TV AVI XVID hang (case A: buffer stuck at 0 after decoders ready) -> trigger!
         assertTrue(
             VideoEngineSelector.shouldTriggerStallFallback(
                 extension = "avi",
                 elapsedSinceOpenMs = 9_000L,
-                firstFrameRendered = false,
+                playbackConfirmed = false,
                 isBuffering = true,
                 hasNetworkLoadError = false,
                 hasStreamMetadataOrDecoder = true,
-                bufferAdvanceLastWindowMs = 0L
+                bufferAdvanceLastWindowMs = 0L,
+                bufferedPositionMs = 0L
+            )
+        )
+        // Real TV AVI XVID hang (case B: fast LAN keeps buffering past 4s, preview frame drawn, still stuck in STATE_BUFFERING) -> trigger!
+        assertTrue(
+            VideoEngineSelector.shouldTriggerStallFallback(
+                extension = "avi",
+                elapsedSinceOpenMs = 9_000L,
+                playbackConfirmed = false,
+                isBuffering = true,
+                hasNetworkLoadError = false,
+                hasStreamMetadataOrDecoder = true,
+                bufferAdvanceLastWindowMs = 4_000L,
+                bufferedPositionMs = 18_000L
+            )
+        )
+        // Already confirmed playing (mid-playback rebuffer) -> NEVER trigger
+        assertFalse(
+            VideoEngineSelector.shouldTriggerStallFallback(
+                extension = "avi",
+                elapsedSinceOpenMs = 20_000L,
+                playbackConfirmed = true,
+                isBuffering = true,
+                hasNetworkLoadError = false,
+                hasStreamMetadataOrDecoder = true,
+                bufferAdvanceLastWindowMs = 0L,
+                bufferedPositionMs = 12_000L
             )
         )
         // Network load error active -> NEVER trigger
@@ -253,11 +280,12 @@ class VideoEngineSelectorTest {
             VideoEngineSelector.shouldTriggerStallFallback(
                 extension = "avi",
                 elapsedSinceOpenMs = 15_000L,
-                firstFrameRendered = false,
+                playbackConfirmed = false,
                 isBuffering = true,
                 hasNetworkLoadError = true,
                 hasStreamMetadataOrDecoder = true,
-                bufferAdvanceLastWindowMs = 0L
+                bufferAdvanceLastWindowMs = 0L,
+                bufferedPositionMs = 0L
             )
         )
         // No headers/decoder received yet (slow connect / dead server) -> NEVER trigger
@@ -265,23 +293,25 @@ class VideoEngineSelectorTest {
             VideoEngineSelector.shouldTriggerStallFallback(
                 extension = "avi",
                 elapsedSinceOpenMs = 15_000L,
-                firstFrameRendered = false,
+                playbackConfirmed = false,
                 isBuffering = true,
                 hasNetworkLoadError = false,
                 hasStreamMetadataOrDecoder = false,
-                bufferAdvanceLastWindowMs = 0L
+                bufferAdvanceLastWindowMs = 0L,
+                bufferedPositionMs = 0L
             )
         )
-        // Buffer actively advancing on slow Wi-Fi -> NEVER trigger
+        // Buffer < 4s and actively advancing on slow Wi-Fi -> NEVER trigger
         assertFalse(
             VideoEngineSelector.shouldTriggerStallFallback(
                 extension = "mkv",
                 elapsedSinceOpenMs = 16_000L,
-                firstFrameRendered = false,
+                playbackConfirmed = false,
                 isBuffering = true,
                 hasNetworkLoadError = false,
                 hasStreamMetadataOrDecoder = true,
-                bufferAdvanceLastWindowMs = 2_000L
+                bufferAdvanceLastWindowMs = 1_500L,
+                bufferedPositionMs = 2_500L
             )
         )
     }

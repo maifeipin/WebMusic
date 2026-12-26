@@ -95,6 +95,13 @@ import com.maifeipin.webmusic.ui.video.player.VideoSwitchLaunchOptions
 import com.maifeipin.webmusic.ui.video.player.openInExternalPlayer
 import java.io.File
 
+private data class CommittedEngineLaunch(
+    val nonce: Int,
+    val decision: EngineSelectionDecision,
+    val launchOptions: VideoSwitchLaunchOptions,
+    val rememberedEngine: VideoEngineType?
+)
+
 /**
  * 格式化视频播放器顶部副标题：
  * - 自动去除首尾空格并过滤空白字段；
@@ -297,7 +304,8 @@ fun VideoPlayerDialog(
     }
     var initialRequestedResumeMs by remember(song.id) { mutableLongStateOf(0L) }
     var retryTrigger by remember { mutableIntStateOf(0) }
-    var engineSwitchNonce by remember(song.id) { mutableIntStateOf(0) }
+    var launchNonceCounter by remember(song.id, localFilePath) { mutableIntStateOf(0) }
+    var committedLaunch by remember(song.id, localFilePath) { mutableStateOf<CommittedEngineLaunch?>(null) }
 
     var isBuffering by remember { mutableStateOf(true) }
     var isVideoPlaying by remember { mutableStateOf(false) }
@@ -310,139 +318,160 @@ fun VideoPlayerDialog(
     val activeEngine = activeDecision.engine
     val useNativeFallback = activeEngine == VideoEngineType.LIBVLC && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK
 
-    // 通过 rememberUpdatedState 把最新状态暴露给稳定回调，避免重建 ExoVideoPlayerController
-    val latestSong by rememberUpdatedState(song)
-    val latestStorageServerUrl by rememberUpdatedState(storageServerUrl)
-    val latestUsername by rememberUpdatedState(username)
-    val latestVersionFingerprint by rememberUpdatedState(versionFingerprint)
-    val latestEngineMode by rememberUpdatedState(engineMode)
-    val latestActiveDecision by rememberUpdatedState(activeDecision)
-    val latestAttemptedEngines by rememberUpdatedState(attemptedEngines)
-    val latestPlaybackSpeed by rememberUpdatedState(playbackSpeed)
-    val latestAspectMode by rememberUpdatedState(aspectMode)
-    val latestIsFullscreen by rememberUpdatedState(isFullscreen)
-    val latestIsLocked by rememberUpdatedState(isLockedState)
-    val latestInitialRequestedResumeMs by rememberUpdatedState(initialRequestedResumeMs)
-    val latestVlcController by rememberUpdatedState(vlcController)
+    // 使用 rememberUpdatedState 代理所有跨集回调，避免 remember { ExoVideoPlayerController } 捕获到上一集的 remember(song.id) 状态
+    val exoControllerHolder = remember { arrayOfNulls<ExoVideoPlayerController>(1) }
+    val triggerEngineSwitchRef = remember { arrayOfNulls<(VideoEngineType, EngineSelectionDecision, Boolean) -> Unit>(1) }
 
-    lateinit var exoControllerRef: ExoVideoPlayerController
-    lateinit var triggerEngineSwitch: (target: VideoEngineType, decision: EngineSelectionDecision, isManual: Boolean) -> Unit
+    val latestOnPlaybackConfirmed by rememberUpdatedState<(Int, Int, Int) -> Unit> { confirmedSongId, width, height ->
+        if (confirmedSongId == song.id) {
+            if (width > 0 && height > 0) {
+                videoResolutionText = "${width}×${height}"
+            }
+            engineMemoryStore.recordSuccess(
+                canonicalServerUrl = storageServerUrl,
+                mediaId = song.id,
+                versionFingerprint = versionFingerprint,
+                deviceFingerprint = deviceCapabilities.deviceFingerprint,
+                engine = VideoEngineType.EXO,
+                reason = activeDecision.reason.name
+            )
+            rememberedEngine = VideoEngineType.EXO
+        }
+    }
+    val latestOnPlaybackEnded by rememberUpdatedState<() -> Unit> {
+        reachedEnd = true
+        val dur = exoControllerHolder[0]?.currentDurationMs()?.takeIf { it > 0L } ?: song.resolvedDurationMs()
+        repo.markCompleted(
+            canonicalServerUrl = storageServerUrl,
+            username = username,
+            song = song,
+            playbackContext = latestPlaybackContext,
+            durationMs = dur
+        )
+        latestOnWatchCompletionChanged?.invoke()
+        val next = latestNextEpisode
+        val selector = latestOnSelectEpisode
+        if (next != null && selector != null) {
+            Toast.makeText(
+                context,
+                "自动连播下一集：${next.title ?: "第 ${latestCurrentIndex + 2} 集"}",
+                Toast.LENGTH_SHORT
+            ).show()
+            selector(next)
+        }
+    }
+    val latestOnRuntimeFailure by rememberUpdatedState<(RuntimeFailureKind, ClassifiedVideoError, Int) -> Unit> { failureKind, error, _ ->
+        val fallbackDecision = VideoEngineSelector.decideRuntimeFallback(
+            currentEngine = activeDecision.engine,
+            attemptedEngines = attemptedEngines,
+            mode = engineMode,
+            supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
+            failureKind = failureKind
+        )
+        if (fallbackDecision != null) {
+            Log.w(
+                VIDEO_PERF_TAG,
+                "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=auto-fallback song=${song.id} kind=$failureKind target=${fallbackDecision.engine} reason=${fallbackDecision.reason}"
+            )
+            triggerEngineSwitchRef[0]?.invoke(fallbackDecision.engine, fallbackDecision, false)
+        } else {
+            classifiedError = error
+            isBuffering = false
+            isVideoPlaying = false
+        }
+    }
 
     val exoController = remember {
         ExoVideoPlayerController(
             appContext = context.applicationContext,
-            onFirstFrameConfirmed = { confirmedSongId, width, height ->
-                if (confirmedSongId == latestSong.id) {
-                    if (width > 0 && height > 0) {
-                        videoResolutionText = "${width}×${height}"
-                    }
-                    engineMemoryStore.recordSuccess(
-                        canonicalServerUrl = latestStorageServerUrl,
-                        mediaId = latestSong.id,
-                        versionFingerprint = latestVersionFingerprint,
-                        deviceFingerprint = deviceCapabilities.deviceFingerprint,
-                        engine = VideoEngineType.EXO,
-                        reason = latestActiveDecision.reason.name
-                    )
-                    rememberedEngine = VideoEngineType.EXO
-                }
+            onPlaybackConfirmed = { confirmedSongId, width, height ->
+                latestOnPlaybackConfirmed(confirmedSongId, width, height)
             },
-            onPlaybackEnded = {
-                reachedEnd = true
-                val dur = exoControllerRef.currentDurationMs().takeIf { it > 0L } ?: latestSong.resolvedDurationMs()
-                repo.markCompleted(
-                    canonicalServerUrl = latestStorageServerUrl,
-                    username = latestUsername,
-                    song = latestSong,
-                    playbackContext = latestPlaybackContext,
-                    durationMs = dur
-                )
-                latestOnWatchCompletionChanged?.invoke()
-                val next = latestNextEpisode
-                val selector = latestOnSelectEpisode
-                if (next != null && selector != null) {
-                    Toast.makeText(
-                        context,
-                        "自动连播下一集：${next.title ?: "第 ${latestCurrentIndex + 2} 集"}",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    selector(next)
-                }
-            },
-            onRuntimeFailure = { failureKind, error, _ ->
-                val fallbackDecision = VideoEngineSelector.decideRuntimeFallback(
-                    currentEngine = latestActiveDecision.engine,
-                    attemptedEngines = latestAttemptedEngines,
-                    mode = latestEngineMode,
-                    supportsVlcFallback = VideoFallbackEngine.SUPPORTS_VLC_FALLBACK,
-                    failureKind = failureKind
-                )
-                if (fallbackDecision != null) {
-                    Log.w(
-                        VIDEO_PERF_TAG,
-                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=auto-fallback song=${latestSong.id} kind=$failureKind target=${fallbackDecision.engine} reason=${fallbackDecision.reason}"
-                    )
-                    triggerEngineSwitch(fallbackDecision.engine, fallbackDecision, false)
-                } else {
-                    classifiedError = error
-                    isBuffering = false
-                    isVideoPlaying = false
-                }
+            onPlaybackEnded = { latestOnPlaybackEnded() },
+            onRuntimeFailure = { failureKind, error, errorCode ->
+                latestOnRuntimeFailure(failureKind, error, errorCode)
             }
         )
     }
-    exoControllerRef = exoController
+    exoControllerHolder[0] = exoController
 
     val exoUiState by exoController.uiState.collectAsState()
     val exoTelemetry by exoController.telemetry.collectAsState()
     val exoPlayer = exoController.exoPlayer
     val sessionBridge = remember(exoPlayer) { VideoFallbackEngine.createSessionBridge(exoPlayer) }
 
-    triggerEngineSwitch = { targetEngine, decision, isManual ->
+    val triggerEngineSwitch: (VideoEngineType, EngineSelectionDecision, Boolean) -> Unit = { targetEngine, decision, isManual ->
         val currentCtrl: VideoPlayerController =
-            if (latestActiveDecision.engine == VideoEngineType.LIBVLC && latestVlcController != null) {
-                latestVlcController!!
+            if (activeDecision.engine == VideoEngineType.LIBVLC && vlcController != null) {
+                vlcController!!
             } else {
                 exoController
             }
         val snapshot = currentCtrl.captureSnapshot(
-            isFullscreen = latestIsFullscreen,
-            isLocked = latestIsLocked,
+            isFullscreen = isFullscreen,
+            isLocked = isLockedState,
             playbackContext = latestPlaybackContext
         )
-        val inheritedPosMs = snapshot.positionMs.takeIf { it > 0L } ?: latestInitialRequestedResumeMs
+        val inheritedPosMs = snapshot.positionMs.takeIf { it > 0L } ?: initialRequestedResumeMs
         val note = if (isManual) {
-            "手动切换：${latestActiveDecision.engine.displayName} → ${targetEngine.displayName}"
+            "手动切换：${activeDecision.engine.displayName} → ${targetEngine.displayName}"
         } else {
             "自动兜底：${decision.reason.label}"
         }
+        if (!isManual && rememberedEngine == activeDecision.engine) {
+            // 若上次记忆的内核实际播放失败或卡死，立即清除失效记忆，避免下次打开重复踩坑
+            engineMemoryStore.clearForMedia(storageServerUrl, song.id)
+            rememberedEngine = null
+        }
+        val preferSwDecode = !isManual && targetEngine == VideoEngineType.LIBVLC && (
+            decision.reason == EngineSelectionReason.FALLBACK_VIDEO_DECODE_ERROR ||
+                decision.reason == EngineSelectionReason.FALLBACK_VIDEO_TRACK_UNSUPPORTED
+            )
         fallbackHistory = (fallbackHistory + note).takeLast(6)
-        attemptedEngines = latestAttemptedEngines + targetEngine
+        attemptedEngines = attemptedEngines + targetEngine
         playbackSpeed = snapshot.playbackSpeed
         aspectMode = snapshot.aspectMode
         isFullscreen = snapshot.isFullscreen
         isLockedState = snapshot.isLocked
-        launchOptions = VideoSwitchLaunchOptions(
+        val nextLaunchOpts = VideoSwitchLaunchOptions(
             startPositionMs = inheritedPosMs,
             playWhenReady = if (isManual) snapshot.playWhenReady else true,
             playbackSpeed = snapshot.playbackSpeed,
             aspectMode = snapshot.aspectMode,
-            isEngineSwitch = true
+            isEngineSwitch = true,
+            preferSoftwareVideoDecode = preferSwDecode
         )
+        launchOptions = nextLaunchOpts
         classifiedError = null
         isBuffering = true
         isVideoPlaying = false
         if (targetEngine == VideoEngineType.LIBVLC) {
             exoController.pause()
         } else {
-            latestVlcController?.pause()
+            vlcController?.pause()
         }
         activeDecision = decision
-        engineSwitchNonce++
+        val nextNonce = launchNonceCounter + 1
+        launchNonceCounter = nextNonce
+        committedLaunch = CommittedEngineLaunch(
+            nonce = nextNonce,
+            decision = decision,
+            launchOptions = nextLaunchOpts,
+            rememberedEngine = rememberedEngine
+        )
         if (!isManual) {
             Toast.makeText(context, "已自动切换至 ${targetEngine.displayName}", Toast.LENGTH_SHORT).show()
         }
     }
+    triggerEngineSwitchRef[0] = triggerEngineSwitch
+
+    // 保留给长生命周期协程（如 stall watchdog / VLC 回调）读取最新值的状态引用
+    val latestSong by rememberUpdatedState(song)
+    val latestStorageServerUrl by rememberUpdatedState(storageServerUrl)
+    val latestVersionFingerprint by rememberUpdatedState(versionFingerprint)
+    val latestEngineMode by rememberUpdatedState(engineMode)
+    val latestActiveDecision by rememberUpdatedState(activeDecision)
+    val latestAttemptedEngines by rememberUpdatedState(attemptedEngines)
 
     // 同步 ExoPlayer UI 状态（仅当 ExoPlayer 为当前活跃内核时）
     LaunchedEffect(exoUiState, useNativeFallback) {
@@ -488,25 +517,34 @@ fun VideoPlayerDialog(
         activeDecision = decision
         attemptedEngines = setOf(decision.engine)
         fallbackHistory = emptyList()
-        launchOptions = VideoSwitchLaunchOptions(
+        val initialOpts = VideoSwitchLaunchOptions(
             startPositionMs = savedResume,
             playWhenReady = true,
             playbackSpeed = playbackSpeed,
             aspectMode = aspectMode,
             isEngineSwitch = false
         )
-        engineSwitchNonce++
+        launchOptions = initialOpts
+        val nextNonce = launchNonceCounter + 1
+        launchNonceCounter = nextNonce
+        committedLaunch = CommittedEngineLaunch(
+            nonce = nextNonce,
+            decision = decision,
+            launchOptions = initialOpts,
+            rememberedEngine = remembered
+        )
     }
 
-    // 统一驱动 ExoPlayer 准备或待机（配合 LibVLC MediaSession 占位；engineSwitchNonce==0 时等待初始决策就绪，杜绝双次开流）
-    LaunchedEffect(song.id, localFilePath, engineSwitchNonce) {
-        if (engineSwitchNonce == 0) return@LaunchedEffect
-        val decision = activeDecision
-        val currentLaunch = launchOptions
+    // 在组合期按值捕获不可变启动令牌：杜绝首帧两个 LaunchedEffect 同帧串联导致双次 event=open / 双次 prepare()
+    val activeLaunch = committedLaunch
+    LaunchedEffect(song.id, localFilePath, activeLaunch) {
+        if (activeLaunch == null) return@LaunchedEffect
+        val decision = activeLaunch.decision
+        val currentLaunch = activeLaunch.launchOptions
         Log.i(
             VIDEO_PERF_TAG,
             "flavor=${BuildConfig.PLAYER_FLAVOR} event=open song=${song.id} ext=${mediaHints.extension} " +
-                "selected=${decision.engine} reason=${decision.reason} mode=$engineMode remembered=$rememberedEngine " +
+                "selected=${decision.engine} reason=${decision.reason} mode=$engineMode remembered=${activeLaunch.rememberedEngine} " +
                 "startMs=${currentLaunch.startPositionMs ?: 0L} switch=${currentLaunch.isEngineSwitch}"
         )
         if (decision.engine == VideoEngineType.LIBVLC && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
@@ -539,9 +577,10 @@ fun VideoPlayerDialog(
         }
     }
 
-    // 持续异常缓冲守护（区分慢网/断网与解复用同步卡死，例如创维 TV 上 AVI XVID 停在 STATE_BUFFERING 无音画输出）
-    LaunchedEffect(song.id, activeEngine, engineSwitchNonce, engineMode) {
-        if (activeEngine != VideoEngineType.EXO ||
+    // 持续异常缓冲守护（区分慢网/断网与解复用同步卡死，例如创维 TV 上 AVI XVID 渲染首帧预览后永久卡在 STATE_BUFFERING）
+    LaunchedEffect(song.id, activeEngine, activeLaunch?.nonce, engineMode) {
+        if (activeLaunch == null ||
+            activeEngine != VideoEngineType.EXO ||
             !VideoFallbackEngine.SUPPORTS_VLC_FALLBACK ||
             engineMode != VideoEngineMode.AUTO
         ) {
@@ -554,9 +593,10 @@ fun VideoPlayerDialog(
         while (true) {
             delay(2_000L)
             ticks++
+            exoController.refreshProgress()
             val ui = exoController.uiState.value
             val tel = exoController.telemetry.value
-            if (ui.firstFrameRendered || ui.error != null) {
+            if (ui.playbackConfirmed || ui.error != null) {
                 break
             }
             val now = SystemClock.elapsedRealtime()
@@ -570,11 +610,12 @@ fun VideoPlayerDialog(
             val shouldFallback = VideoEngineSelector.shouldTriggerStallFallback(
                 extension = mediaHints.extension,
                 elapsedSinceOpenMs = elapsed,
-                firstFrameRendered = ui.firstFrameRendered,
+                playbackConfirmed = ui.playbackConfirmed,
                 isBuffering = ui.isBuffering,
                 hasNetworkLoadError = tel.hasNetworkLoadError,
                 hasStreamMetadataOrDecoder = tel.hasStreamMetadataOrDecoder,
-                bufferAdvanceLastWindowMs = advance
+                bufferAdvanceLastWindowMs = advance,
+                bufferedPositionMs = curBuffered
             )
             if (shouldFallback) {
                 val decision = VideoEngineSelector.decideRuntimeFallback(
@@ -589,7 +630,7 @@ fun VideoPlayerDialog(
                         VIDEO_PERF_TAG,
                         "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=stall-fallback song=${song.id} ext=${mediaHints.extension} elapsed=${elapsed}ms buf=${curBuffered}ms"
                     )
-                    triggerEngineSwitch(decision.engine, decision, false)
+                    triggerEngineSwitchRef[0]?.invoke(decision.engine, decision, false)
                 }
                 break
             }
@@ -754,7 +795,7 @@ fun VideoPlayerDialog(
             .background(Color.Black)
     ) {
         // 视频渲染器视图：Full 变体由 VideoEngineSelector 智能调度 ExoPlayer / LibVLC；Lite 变体全程纯 Media3
-        if (engineSwitchNonce > 0 && useNativeFallback && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
+        if (activeLaunch != null && useNativeFallback && VideoFallbackEngine.SUPPORTS_VLC_FALLBACK) {
             VideoFallbackEngine.FallbackVideoPlayerView(
                 song = song,
                 serverUrl = serverUrl,
@@ -765,8 +806,8 @@ fun VideoPlayerDialog(
                 playbackContext = latestPlaybackContext,
                 watchRepository = repo,
                 startFromBeginning = startFromBeginning,
-                retryTrigger = retryTrigger + engineSwitchNonce * 1000,
-                launchOptions = launchOptions,
+                retryTrigger = retryTrigger + activeLaunch.nonce * 1000,
+                launchOptions = activeLaunch.launchOptions,
                 playbackSpeed = playbackSpeed,
                 aspectMode = aspectMode,
                 sessionBridge = sessionBridge,
@@ -1385,7 +1426,7 @@ fun VideoPlayerDialog(
                         end = 14.dp,
                         top = if (isFullscreen) 14.dp else 108.dp
                     )
-                    .widthIn(max = 360.dp)
+                    .widthIn(max = 390.dp)
             ) {
                 Column(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -1460,14 +1501,14 @@ fun VideoPlayerDialog(
                         text = "视频解码：$vDecText${if (!useNativeFallback) " • 丢帧 ${exoTelemetry.droppedFrames}" else ""}",
                         color = Color.LightGray,
                         fontSize = 11.sp,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "音频解码：$aDecText • 缓冲轨 ${if (activeCap.hasBufferedPosition) "真实位置" else "仅加载态"}",
                         color = Color.LightGray,
                         fontSize = 11.sp,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(

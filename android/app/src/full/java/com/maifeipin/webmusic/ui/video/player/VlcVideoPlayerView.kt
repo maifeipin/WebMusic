@@ -127,8 +127,6 @@ internal fun VlcVideoPlayerView(
         LibVLC(
             context.applicationContext,
             arrayListOf(
-                "--no-drop-late-frames",
-                "--no-skip-frames",
                 "--network-caching=1500"
             )
         )
@@ -411,7 +409,8 @@ internal fun VlcVideoPlayerView(
                 val url = remoteTicketUrl ?: throw IllegalStateException("视频流票据未就绪")
                 Media(libVlc, Uri.parse(url))
             }
-            media.setHWDecoderEnabled(true, false)
+            // 若因系统硬解拒绝/不支持视频轨而切入 LibVLC（如电视播 H.264 10-bit），直接跳过故障硬解走软解加速首帧
+            media.setHWDecoderEnabled(!switchOpts.preferSoftwareVideoDecode, false)
             vlcPlayer.media = media
             media.release()
             vlcPlayer.play()

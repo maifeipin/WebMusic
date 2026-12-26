@@ -90,7 +90,9 @@ data class VideoSwitchLaunchOptions(
     val playWhenReady: Boolean = true,
     val playbackSpeed: Float = 1.0f,
     val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
-    val isEngineSwitch: Boolean = false
+    val isEngineSwitch: Boolean = false,
+    /** 当因设备硬解拒绝/不支持视频轨自动切入 LibVLC 时，跳过二次探测故障硬解直接走软解加速首帧 */
+    val preferSoftwareVideoDecode: Boolean = false
 )
 
 /** 低频 UI 状态（不随 300ms 进度轮询频繁变化）。 */
@@ -99,6 +101,8 @@ data class VideoUiState(
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = true,
     val firstFrameRendered: Boolean = false,
+    /** 真正进入可播/在播态（避免仅渲染缓冲首帧但卡死在 STATE_BUFFERING 时误判成功） */
+    val playbackConfirmed: Boolean = false,
     val durationMs: Long = 0L,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,

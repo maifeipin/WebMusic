@@ -59,7 +59,7 @@ data class ExoRuntimeTelemetry(
 @OptIn(UnstableApi::class)
 class ExoVideoPlayerController(
     private val appContext: Context,
-    private val onFirstFrameConfirmed: (songId: Int, width: Int, height: Int) -> Unit = { _, _, _ -> },
+    private val onPlaybackConfirmed: (songId: Int, width: Int, height: Int) -> Unit = { _, _, _ -> },
     private val onPlaybackEnded: () -> Unit = {},
     private val onRuntimeFailure: (kind: RuntimeFailureKind, error: ClassifiedVideoError, errorCode: Int) -> Unit = { _, _, _ -> }
 ) : VideoPlayerController {
@@ -87,11 +87,34 @@ class ExoVideoPlayerController(
     private var wasStoppedByHost: Boolean = false
     private var activeSongId: Int = -1
     private var firstFrameLogged: Boolean = false
+    private var playbackConfirmedReported: Boolean = false
+    private var lastVideoWidth: Int = 0
+    private var lastVideoHeight: Int = 0
     private var unsupportedVideoTrackReported: Boolean = false
     private var pendingSeekStartMs: Long = 0L
     private var totalDroppedFrames: Long = 0L
     private var isActiveEngine: Boolean = true
     private var released: Boolean = false
+
+    private fun tryConfirmPlayback() {
+        if (!isActiveEngine || released || playbackConfirmedReported) return
+        if (!firstFrameLogged) return
+        val ready = exoPlayer.playbackState == Player.STATE_READY
+        if (!ready) return
+        if (exoPlayer.playWhenReady && !exoPlayer.isPlaying) return
+        playbackConfirmedReported = true
+        val width = lastVideoWidth.takeIf { it > 0 } ?: exoPlayer.videoFormat?.width ?: 0
+        val height = lastVideoHeight.takeIf { it > 0 } ?: exoPlayer.videoFormat?.height ?: 0
+        _uiState.update {
+            it.copy(
+                playbackConfirmed = true,
+                isBuffering = false,
+                videoWidth = if (width > 0) width else it.videoWidth,
+                videoHeight = if (height > 0) height else it.videoHeight
+            )
+        }
+        onPlaybackConfirmed(activeSongId, width, height)
+    }
 
     private val analyticsListener = object : AnalyticsListener {
         override fun onRenderedFirstFrame(
@@ -107,6 +130,10 @@ class ExoVideoPlayerController(
             val aFmt = exoPlayer.audioFormat
             val width = vFmt?.width ?: 0
             val height = vFmt?.height ?: 0
+            if (width > 0 && height > 0) {
+                lastVideoWidth = width
+                lastVideoHeight = height
+            }
             Log.i(
                 VIDEO_PERF_TAG,
                 "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=first-frame song=$activeSongId cost=${costMs}ms " +
@@ -125,12 +152,13 @@ class ExoVideoPlayerController(
             _uiState.update {
                 it.copy(
                     firstFrameRendered = true,
-                    isBuffering = false,
                     videoWidth = if (width > 0) width else it.videoWidth,
                     videoHeight = if (height > 0) height else it.videoHeight
                 )
             }
-            onFirstFrameConfirmed(activeSongId, width, height)
+            // 仅当播放器真实进入 STATE_READY（且 playWhenReady 时已在播）才确认播放成功，
+            // 避免渲染出缓冲预览帧却卡死在 STATE_BUFFERING 时被误记为成功内核。
+            tryConfirmPlayback()
         }
 
         override fun onDroppedVideoFrames(
@@ -225,6 +253,7 @@ class ExoVideoPlayerController(
             _uiState.update { it.copy(isPlaying = isPlaying) }
             if (isPlaying) {
                 _telemetry.update { it.copy(hasNetworkLoadError = false) }
+                tryConfirmPlayback()
             }
             refreshProgress()
         }
@@ -307,6 +336,7 @@ class ExoVideoPlayerController(
                 )
             }
             if (playbackState == Player.STATE_READY) {
+                tryConfirmPlayback()
                 if (pendingSeekStartMs > 0L) {
                     val seekCost = SystemClock.elapsedRealtime() - pendingSeekStartMs
                     pendingSeekStartMs = 0L
@@ -369,6 +399,7 @@ class ExoVideoPlayerController(
                 isPlaying = false,
                 isBuffering = false,
                 firstFrameRendered = false,
+                playbackConfirmed = false,
                 error = null
             )
         }
@@ -379,6 +410,9 @@ class ExoVideoPlayerController(
         isActiveEngine = true
         activeSongId = request.song.id
         firstFrameLogged = false
+        playbackConfirmedReported = false
+        lastVideoWidth = 0
+        lastVideoHeight = 0
         unsupportedVideoTrackReported = false
         pendingSeekStartMs = 0L
         totalDroppedFrames = 0L
@@ -394,6 +428,7 @@ class ExoVideoPlayerController(
                 isPlaying = false,
                 isBuffering = true,
                 firstFrameRendered = false,
+                playbackConfirmed = false,
                 durationMs = 0L,
                 videoWidth = 0,
                 videoHeight = 0,
@@ -496,6 +531,7 @@ class ExoVideoPlayerController(
 
     fun refreshProgress() {
         if (released || !isActiveEngine) return
+        tryConfirmPlayback()
         val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
         val dur = exoPlayer.duration.takeIf { it > 0L } ?: _uiState.value.durationMs
         val buf = exoPlayer.bufferedPosition.coerceAtLeast(0L)
