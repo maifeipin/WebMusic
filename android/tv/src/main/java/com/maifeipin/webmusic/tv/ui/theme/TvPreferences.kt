@@ -50,10 +50,31 @@ class TvPreferences private constructor(context: Context) {
         get() = TvVideoViewMode.fromKey(prefs.getString(KEY_VIDEO_VIEW_MODE, TvVideoViewMode.GRID.storageKey))
         set(value) = prefs.edit().putString(KEY_VIDEO_VIEW_MODE, value.storageKey).apply()
 
+    fun getRecentSearches(): List<String> {
+        val raw = prefs.getString(KEY_RECENT_SEARCHES, null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(MAX_RECENT_SEARCHES)
+    }
+
+    fun recordRecentSearch(query: String): List<String> {
+        val clean = query.trim().replace('\n', ' ')
+        if (clean.isEmpty()) return getRecentSearches()
+        val updated = (listOf(clean) + getRecentSearches().filterNot { it.equals(clean, ignoreCase = true) })
+            .take(MAX_RECENT_SEARCHES)
+        prefs.edit().putString(KEY_RECENT_SEARCHES, updated.joinToString("\n")).apply()
+        return updated
+    }
+
+    fun clearRecentSearches() {
+        prefs.edit().remove(KEY_RECENT_SEARCHES).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "webmusic_tv_prefs"
         private const val KEY_FONT_SCALE = "tv_font_scale"
         private const val KEY_VIDEO_VIEW_MODE = "tv_video_view_mode"
+        private const val KEY_RECENT_SEARCHES = "tv_recent_searches"
+        private const val MAX_RECENT_SEARCHES = 10
 
         @Volatile
         private var instance: TvPreferences? = null

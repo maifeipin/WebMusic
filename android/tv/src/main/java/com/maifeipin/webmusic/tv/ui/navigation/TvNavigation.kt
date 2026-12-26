@@ -413,7 +413,7 @@ private fun TvRailMiniPlayerCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (isPlaying) "正在播放 · 确认切换" else "已暂停 · 确认续播",
+                    text = if (isPlaying) "播放中 · 确认开全屏歌词" else "已暂停 · 确认开全屏歌词",
                     style = TvTheme.typography.badge.copy(color = TvColors.AccentGreen),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

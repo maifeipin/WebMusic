@@ -10,18 +10,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,9 +32,8 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusProperties
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -47,33 +41,41 @@ import com.maifeipin.webmusic.core.network.ActiveRouteKind
 import com.maifeipin.webmusic.core.network.ResolvedNetworkRoute
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.tv.ui.auth.TvQrLoginScreen
-import com.maifeipin.webmusic.tv.ui.focus.TvFocusButton
+import com.maifeipin.webmusic.tv.ui.directories.TvDirectoriesScreen
+import com.maifeipin.webmusic.tv.ui.favorites.TvFavoritesScreen
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusMemory
 import com.maifeipin.webmusic.tv.ui.home.TvHomePreviewScreen
+import com.maifeipin.webmusic.tv.ui.music.TvFullMusicPlayerScreen
+import com.maifeipin.webmusic.tv.ui.music.TvMusicScreen
+import com.maifeipin.webmusic.tv.ui.music.TvMusicSubTab
 import com.maifeipin.webmusic.tv.ui.navigation.TvLeftNavRail
 import com.maifeipin.webmusic.tv.ui.navigation.TvNavDestination
 import com.maifeipin.webmusic.tv.ui.navigation.TvNavRegistry
 import com.maifeipin.webmusic.tv.ui.remote.LocalTvRemoteCommandBus
 import com.maifeipin.webmusic.tv.ui.remote.TvRemoteCommandBus
+import com.maifeipin.webmusic.tv.ui.search.TvSearchScreen
 import com.maifeipin.webmusic.tv.ui.settings.TvSettingsScreen
 import com.maifeipin.webmusic.tv.ui.theme.TvColors
+import com.maifeipin.webmusic.tv.ui.theme.TvFontScale
 import com.maifeipin.webmusic.tv.ui.theme.TvLayoutSpec
 import com.maifeipin.webmusic.tv.ui.theme.TvPreferences
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
+import com.maifeipin.webmusic.tv.ui.theme.TvVideoViewMode
+import com.maifeipin.webmusic.tv.ui.video.TvVideoScreen
 import com.maifeipin.webmusic.ui.components.VideoPlayerDialog
-import com.maifeipin.webmusic.ui.host.NetworkLinkMode
 import com.maifeipin.webmusic.ui.host.WebMusicHostState
+import com.maifeipin.webmusic.ui.video.VideoHomeTab
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Android TV 独立应用视觉根容器（阶段 3.1E-1）：
- * - 通过 BoxWithConstraints 实时计算 TvLayoutSpec（自适应 960×540 / 1280×720 / 1920×1080 4K 电视）；
- * - 未登录全屏展示 TV 扫码登录页（隐藏左侧导航）；
- * - 登录后呈现固定自适应左侧导航栏 + 顶栏（标题/网络状态/时钟）+ 右侧内容区；
- * - 完整系统返回逐层退出（全屏播放器 → 内容焦点回侧栏 → 非首页回首页 → 首页双击退出）。
+ * Android TV 独立应用视觉根容器（阶段 3.1E-2 完整全栏目版）：
+ * - 自适应 TvLayoutSpec（960×540 / 1280×720 / 1920×1080 4K 电视）+ 三档字号全页面生效；
+ * - 固定自适应左侧导航栏 + 7 大完整栏目（首页 / 视频 / 音乐 / 收藏 / 目录 / 搜索 / 设置）；
+ * - 全屏视频播放浮层与全屏大字同步歌词浮层均隐藏左侧导航，关闭后自动递增 focusRestoreToken 恢复原目录/原条目焦点；
+ * - 完整系统返回逐层退出（全屏播放器/歌词 → 子目录栈 → 内容焦点回侧栏 → 非首页回首页 → 首页双击退出）。
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -84,6 +86,9 @@ fun TvAppRoot(
     val context = LocalContext.current
     val tvPrefs = remember(context) { TvPreferences.getInstance(context) }
     var fontScale by remember { mutableStateOf(tvPrefs.fontScale) }
+    var videoViewMode by remember { mutableStateOf(tvPrefs.videoViewMode) }
+    var showFullMusicPlayer by remember { mutableStateOf(false) }
+    var focusRestoreToken by remember { mutableLongStateOf(0L) }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -108,15 +113,35 @@ fun TvAppRoot(
             } else {
                 TvAuthenticatedShell(
                     host = host,
+                    tvPrefs = tvPrefs,
                     fontScale = fontScale,
                     onChangeFontScale = { nextScale ->
                         fontScale = nextScale
                         tvPrefs.fontScale = nextScale
+                    },
+                    videoViewMode = videoViewMode,
+                    onChangeVideoViewMode = { nextMode ->
+                        videoViewMode = nextMode
+                        tvPrefs.videoViewMode = nextMode
+                    },
+                    focusRestoreToken = focusRestoreToken,
+                    onBumpFocusRestore = { focusRestoreToken++ },
+                    onOpenFullMusicPlayer = { showFullMusicPlayer = true }
+                )
+            }
+
+            // 全屏大字同步歌词与音频播控浮层（隐藏左侧导航栏）
+            if (host.auth.isAuthenticated && showFullMusicPlayer && host.video.activeSong == null) {
+                TvFullMusicPlayerScreen(
+                    host = host,
+                    onDismiss = {
+                        showFullMusicPlayer = false
+                        focusRestoreToken++
                     }
                 )
             }
 
-            // 全屏视频播放浮层（阶段 3.1E-3 将替换为 TvVideoPlayerOverlay，本阶段继续无缝复用双内核播放）
+            // 全屏视频播放浮层（阶段 3.1E-3 将升级为 TvVideoPlayerOverlay，本阶段保持双内核播放能力并完善退出焦点恢复）
             val activeVideo = host.video.activeSong
             if (activeVideo != null) {
                 val currentCtx = host.video.activeContext ?: VideoPlaybackContext.forMediaItem(activeVideo)
@@ -150,6 +175,7 @@ fun TvAppRoot(
                         onDismiss = {
                             host.video.dismiss()
                             host.library.videoViewModel.refreshLocalStores(resolveNextUp = true)
+                            focusRestoreToken++
                         }
                     )
                 }
@@ -165,13 +191,20 @@ fun TvAppRoot(
 @Composable
 private fun TvAuthenticatedShell(
     host: WebMusicHostState,
-    fontScale: com.maifeipin.webmusic.tv.ui.theme.TvFontScale,
-    onChangeFontScale: (com.maifeipin.webmusic.tv.ui.theme.TvFontScale) -> Unit
+    tvPrefs: TvPreferences,
+    fontScale: TvFontScale,
+    onChangeFontScale: (TvFontScale) -> Unit,
+    videoViewMode: TvVideoViewMode,
+    onChangeVideoViewMode: (TvVideoViewMode) -> Unit,
+    focusRestoreToken: Long,
+    onBumpFocusRestore: () -> Unit,
+    onOpenFullMusicPlayer: () -> Unit
 ) {
     val context = LocalContext.current
     val layout = TvTheme.layout
     val navItems = remember { TvNavRegistry.defaultItems() }
     var selectedDestination by remember { mutableStateOf(TvNavDestination.HOME) }
+    var musicSubTab by remember { mutableStateOf(TvMusicSubTab.ALL) }
     val focusMemory = remember { TvFocusMemory() }
 
     val railFocusRequesters = remember {
@@ -204,6 +237,7 @@ private fun TvAuthenticatedShell(
     }
 
     // 分层系统返回键：内容区聚焦 → 先回左侧导航；侧栏非首页 → 回首页；侧栏在首页 → 双击退出
+    // 注：视频目录钻取栈、音乐目录钻取栈、歌单详情栈各自内部注册更内层的 BackHandler，会优先拦截逐级返回。
     BackHandler(enabled = host.video.activeSong == null) {
         if (isFocusInContent) {
             runCatching { currentRailRequester.requestFocus() }
@@ -231,12 +265,13 @@ private fun TvAuthenticatedShell(
             isAudioPlaying = host.audio.isPlaying,
             onSelectDestination = { nextDest ->
                 selectedDestination = nextDest
+                onBumpFocusRestore()
             },
             onMoveFocusToContent = {
                 runCatching { currentContentRequester.requestFocus() }
             },
             onMiniPlayerClick = {
-                host.audio.onPlayPauseClick()
+                onOpenFullMusicPlayer()
             },
             modifier = Modifier.onFocusChanged { state ->
                 if (state.hasFocus) isFocusInContent = false
@@ -277,8 +312,104 @@ private fun TvAuthenticatedShell(
                         focusMemory = focusMemory,
                         firstFocusRequester = currentContentRequester,
                         leftRailFocusRequester = currentRailRequester,
-                        onNavigateToVideos = { selectedDestination = TvNavDestination.VIDEO },
-                        onNavigateToMusic = { selectedDestination = TvNavDestination.MUSIC }
+                        focusRestoreToken = focusRestoreToken,
+                        onNavigateToVideos = {
+                            selectedDestination = TvNavDestination.VIDEO
+                            onBumpFocusRestore()
+                        },
+                        onNavigateToRecentVideos = {
+                            host.library.videoViewModel.selectHomeTab(VideoHomeTab.RECENT)
+                            selectedDestination = TvNavDestination.VIDEO
+                            onBumpFocusRestore()
+                        },
+                        onOpenVideoDirectory = { ref, highlightId ->
+                            host.library.videoViewModel.openDirectory(ref = ref, highlightMediaId = highlightId)
+                            selectedDestination = TvNavDestination.VIDEO
+                            onBumpFocusRestore()
+                        },
+                        onNavigateToDirectories = {
+                            selectedDestination = TvNavDestination.DIRECTORIES
+                            onBumpFocusRestore()
+                        },
+                        onNavigateToMusic = {
+                            selectedDestination = TvNavDestination.MUSIC
+                            onBumpFocusRestore()
+                        }
+                    )
+                    TvNavDestination.VIDEO -> TvVideoScreen(
+                        host = host,
+                        focusMemory = focusMemory,
+                        viewMode = videoViewMode,
+                        onChangeViewMode = onChangeVideoViewMode,
+                        firstFocusRequester = currentContentRequester,
+                        leftRailFocusRequester = currentRailRequester,
+                        focusRestoreToken = focusRestoreToken,
+                        onOpenGlobalSearch = {
+                            selectedDestination = TvNavDestination.SEARCH
+                        }
+                    )
+                    TvNavDestination.MUSIC -> TvMusicScreen(
+                        host = host,
+                        activeSubTab = musicSubTab,
+                        onSelectSubTab = { musicSubTab = it },
+                        focusMemory = focusMemory,
+                        firstFocusRequester = currentContentRequester,
+                        leftRailFocusRequester = currentRailRequester,
+                        focusRestoreToken = focusRestoreToken,
+                        onOpenFullLyricsPlayer = onOpenFullMusicPlayer
+                    )
+                    TvNavDestination.FAVORITES -> TvFavoritesScreen(
+                        host = host,
+                        focusMemory = focusMemory,
+                        firstFocusRequester = currentContentRequester,
+                        leftRailFocusRequester = currentRailRequester,
+                        focusRestoreToken = focusRestoreToken,
+                        onLocateVideoInDirectory = { video ->
+                            host.library.videoViewModel.openVideoParentDirectory(video)
+                            selectedDestination = TvNavDestination.VIDEO
+                            onBumpFocusRestore()
+                        },
+                        onLocateAudioInDirectory = { song ->
+                            host.library.musicDirectoryViewModel.openSongParentDirectory(song)
+                            musicSubTab = TvMusicSubTab.DIRECTORY
+                            selectedDestination = TvNavDestination.MUSIC
+                            onBumpFocusRestore()
+                        }
+                    )
+                    TvNavDestination.DIRECTORIES -> TvDirectoriesScreen(
+                        host = host,
+                        firstFocusRequester = currentContentRequester,
+                        leftRailFocusRequester = currentRailRequester,
+                        onOpenVideoDirectory = { ref ->
+                            host.library.videoViewModel.openDirectory(ref = ref)
+                            selectedDestination = TvNavDestination.VIDEO
+                            onBumpFocusRestore()
+                        },
+                        onOpenAudioRootSource = { node ->
+                            host.library.musicDirectoryViewModel.openRootSource(node)
+                            musicSubTab = TvMusicSubTab.DIRECTORY
+                            selectedDestination = TvNavDestination.MUSIC
+                            onBumpFocusRestore()
+                        }
+                    )
+                    TvNavDestination.SEARCH -> TvSearchScreen(
+                        host = host,
+                        tvPrefs = tvPrefs,
+                        focusMemory = focusMemory,
+                        firstFocusRequester = currentContentRequester,
+                        leftRailFocusRequester = currentRailRequester,
+                        focusRestoreToken = focusRestoreToken,
+                        onLocateVideoInDirectory = { video ->
+                            host.library.videoViewModel.openVideoParentDirectory(video)
+                            selectedDestination = TvNavDestination.VIDEO
+                            onBumpFocusRestore()
+                        },
+                        onLocateAudioInDirectory = { song ->
+                            host.library.musicDirectoryViewModel.openSongParentDirectory(song)
+                            musicSubTab = TvMusicSubTab.DIRECTORY
+                            selectedDestination = TvNavDestination.MUSIC
+                            onBumpFocusRestore()
+                        }
                     )
                     TvNavDestination.SETTINGS -> TvSettingsScreen(
                         host = host,
@@ -286,16 +417,6 @@ private fun TvAuthenticatedShell(
                         onChangeFontScale = onChangeFontScale,
                         firstFocusRequester = currentContentRequester,
                         leftRailFocusRequester = currentRailRequester
-                    )
-                    TvNavDestination.VIDEO,
-                    TvNavDestination.MUSIC,
-                    TvNavDestination.FAVORITES,
-                    TvNavDestination.DIRECTORIES,
-                    TvNavDestination.SEARCH -> TvPhase31E2PlaceholderPage(
-                        destination = selectedDestination,
-                        firstFocusRequester = currentContentRequester,
-                        leftRailFocusRequester = currentRailRequester,
-                        onReturnHome = { selectedDestination = TvNavDestination.HOME }
                     )
                 }
             }
@@ -313,7 +434,7 @@ private fun TvTopHeaderBar(
     val typography = TvTheme.typography
     val linkColor = when (resolvedRoute.activeKind) {
         ActiveRouteKind.LAN_DIRECT -> TvColors.AccentGreen
-        ActiveRouteKind.TAILSCALE -> androidx.compose.ui.graphics.Color(0xFFBA68C8)
+        ActiveRouteKind.TAILSCALE -> Color(0xFFBA68C8)
         ActiveRouteKind.PUBLIC_HTTPS -> TvColors.LinkPublicBlue
     }
     val linkText = buildString {
@@ -372,69 +493,6 @@ private fun TvTopHeaderBar(
                     fontWeight = FontWeight.SemiBold
                 )
             )
-        }
-    }
-}
-
-@OptIn(ExperimentalComposeUiApi::class)
-@Composable
-private fun TvPhase31E2PlaceholderPage(
-    destination: TvNavDestination,
-    firstFocusRequester: FocusRequester,
-    leftRailFocusRequester: FocusRequester,
-    onReturnHome: () -> Unit
-) {
-    val typography = TvTheme.typography
-    LaunchedEffect(destination) {
-        runCatching { firstFocusRequester.requestFocus() }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(
-            shape = RoundedCornerShape(20.dp),
-            color = TvColors.Surface,
-            border = BorderStroke(1.5.dp, TvColors.SubtleBorder)
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 40.dp, vertical = 34.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Icon(
-                    imageVector = destination.icon,
-                    contentDescription = null,
-                    tint = TvColors.AccentGreen,
-                    modifier = Modifier.size(54.dp)
-                )
-                Text(text = "${destination.label}（阶段 3.1E-2 即将上线）", style = typography.sectionTitle)
-                Text(
-                    text = "当前为 3.1E-1 TV 视觉骨架、大字号与焦点导航基线验收版本；复核通过后将立即补齐本页完整大屏交互。",
-                    style = typography.subtitle
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    TvFocusButton(
-                        text = "返回首页",
-                        isPrimary = true,
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = null,
-                                tint = androidx.compose.ui.graphics.Color.Black,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        },
-                        onClick = onReturnHome,
-                        modifier = Modifier
-                            .focusRequester(firstFocusRequester)
-                            .focusProperties { left = leftRailFocusRequester }
-                    )
-                }
-            }
         }
     }
 }
