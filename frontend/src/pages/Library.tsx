@@ -1,13 +1,16 @@
 import { useEffect, useState, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { usePlayer } from '../context/PlayerContext';
-import { getFiles, getGroups, getSongsByIds } from '../services/api';
+import { getDirectoryIds, getFiles, getGroups, getSongsByIds } from '../services/api';
 import { Play, Music, Folder, List, Grid, ChevronRight, ChevronDown, ArrowUp, ArrowDown, CheckSquare, Square, X, ListPlus, HardDrive, Heart, ListMusic, SlidersHorizontal, Eye, EyeOff, Lock } from 'lucide-react';
-import DirectoryTree from '../components/DirectoryTree';
+import DirectoryTree, { makeFolderKey } from '../components/DirectoryTree';
 import AddToPlaylistModal from '../components/AddToPlaylistModal';
 import { FileManager } from '../components/FileManager';
 
 interface Song {
     id: number;
+    scanSourceId?: number;
+    parentPath?: string;
     title: string;
     artist: string;
     album: string;
@@ -44,6 +47,7 @@ type SortDirection = 'asc' | 'desc';
 interface ActiveFilter {
     field: 'artist' | 'album' | 'genre' | 'path';
     value: string;
+    sourceId?: number;
 }
 
 interface ColumnVisibility {
@@ -181,6 +185,7 @@ const describeAudioQuality = (song: Song): AudioQualityView => {
 };
 
 export default function Library() {
+    const [searchParams, setSearchParams] = useSearchParams();
     const [viewMode, setViewMode] = useState<'flat' | 'group' | 'directory'>('flat');
     const [groupBy, setGroupBy] = useState<string>('artist');
 
@@ -199,12 +204,36 @@ export default function Library() {
 
     const [selectedIds, setSelectedIds] = useState<number[]>([]);
     const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+    const [selectedFolderTargets, setSelectedFolderTargets] = useState<Record<string, { path: string; sourceId?: number }>>({});
     const [selectedPathCounts, setSelectedPathCounts] = useState<Record<string, number>>({});
     const [resolvingSelection, setResolvingSelection] = useState(false);
     const [defaultPlaylistName, setDefaultPlaylistName] = useState('');
     const [resolvedIds, setResolvedIds] = useState<number[]>([]);
 
-    const [activeFilter, setActiveFilter] = useState<ActiveFilter | null>(null);
+    const [activeFilter, setActiveFilter] = useState<ActiveFilter | null>(() => {
+        const pathParam = searchParams.get('path');
+        const sourceParam = searchParams.get('sourceId');
+        const parsedSource = sourceParam != null && sourceParam !== '' && !Number.isNaN(Number(sourceParam))
+            ? Number(sourceParam)
+            : undefined;
+        if (pathParam !== null || parsedSource !== undefined) {
+            return { field: 'path', value: pathParam ?? '', sourceId: parsedSource };
+        }
+        return null;
+    });
+
+    // React to navigation from Favorites / History / Playlists "所在目录"
+    useEffect(() => {
+        const pathParam = searchParams.get('path');
+        const sourceParam = searchParams.get('sourceId');
+        if (pathParam === null && sourceParam === null) return;
+        const parsedSource = sourceParam != null && sourceParam !== '' && !Number.isNaN(Number(sourceParam))
+            ? Number(sourceParam)
+            : undefined;
+        setViewMode('flat');
+        setActiveFilter({ field: 'path', value: pathParam ?? '', sourceId: parsedSource });
+        setPage(1);
+    }, [searchParams]);
 
     // Add to Playlist Modal
     const [showAddToPlaylist, setShowAddToPlaylist] = useState(false);
@@ -320,7 +349,7 @@ export default function Library() {
         }
     };
 
-    const { playSong, playQueue, isFavorite, toggleLike, queue } = usePlayer();
+    const { playSong, playQueue, playQueueByIds, isFavorite, toggleLike, queue } = usePlayer();
 
     // Debounce search input (300ms) for both normal typing and IME commit.
     // Entering IME composition sets isComposing=true, which runs effect cleanup
@@ -340,6 +369,7 @@ export default function Library() {
     useEffect(() => {
         setSelectedIds([]);
         setSelectedPaths([]);
+        setSelectedFolderTargets({});
         setSelectedPathCounts({});
 
         if (viewMode === 'flat') fetchSongs();
@@ -371,9 +401,12 @@ export default function Library() {
         }
         if (activeFilter) {
             if (activeFilter.field === 'path') {
-                // For path filtering, use the path parameter with recursive
+                // Scope by explicit sourceId + path to prevent cross-NAS folder mixing
                 params.path = activeFilter.value;
                 params.recursive = false; // Only this directory
+                if (activeFilter.sourceId != null) {
+                    params.sourceId = activeFilter.sourceId;
+                }
             } else {
                 params.filterBy = activeFilter.field;
                 params.filterValue = activeFilter.value;
@@ -505,16 +538,53 @@ export default function Library() {
         if (songsToPlay.length > 0) playQueue(songsToPlay, 0);
     };
 
-    const handlePlayFolder = async (path: string) => {
+    const handlePlayFolder = async (path: string, sourceId?: number) => {
         try {
-            const res = await getFiles({ page: 1, pageSize: 2000, path: path, recursive: true });
-            const songs = res.data.files;
-            if (songs.length > 0) {
-                playQueue(songs, 0);
-            } else {
+            const res = await getDirectoryIds({
+                path,
+                sourceId,
+                recursive: true,
+                mediaType: 'audio',
+                sortBy: 'title',
+                sortDirection: 'asc'
+            });
+            const ids = Array.isArray(res.data) ? res.data : [];
+            const started = await playQueueByIds(ids);
+            if (!started) {
                 alert("No songs found in this folder.");
             }
         } catch (e) { console.error(e); }
+    };
+
+    const handlePlayDirectoryFile = async (
+        id: number,
+        title: string,
+        artist: string,
+        album: string,
+        path?: string,
+        duration?: number,
+        sourceId?: number,
+        parentPath?: string
+    ) => {
+        try {
+            if (parentPath !== undefined || sourceId !== undefined) {
+                const res = await getDirectoryIds({
+                    path: parentPath ?? '',
+                    sourceId,
+                    recursive: false,
+                    mediaType: 'audio',
+                    sortBy: 'title',
+                    sortDirection: 'asc'
+                });
+                const ids = Array.isArray(res.data) ? res.data : [];
+                if (ids.length > 0 && await playQueueByIds(ids, id)) {
+                    return;
+                }
+            }
+        } catch (e) {
+            console.error(e);
+        }
+        handlePlay({ id, scanSourceId: sourceId, parentPath, title, artist, album, genre: '', year: 0, duration: duration || 0, filePath: path });
     };
 
     const toggleSelect = (id: number) => {
@@ -523,23 +593,30 @@ export default function Library() {
         );
     };
 
-    const toggleSelectPath = (path: string, count?: number) => {
+    const toggleSelectPath = (path: string, count?: number, sourceId?: number) => {
+        const key = makeFolderKey(path, sourceId);
         setSelectedPaths(prev => {
-            const isSelected = prev.includes(path);
+            const isSelected = prev.includes(key);
             if (isSelected) {
+                setSelectedFolderTargets(t => {
+                    const copy = { ...t };
+                    delete copy[key];
+                    return copy;
+                });
                 if (count !== undefined) {
                     setSelectedPathCounts(c => {
                         const copy = { ...c };
-                        delete copy[path];
+                        delete copy[key];
                         return copy;
                     });
                 }
-                return prev.filter(x => x !== path);
+                return prev.filter(x => x !== key);
             } else {
+                setSelectedFolderTargets(t => ({ ...t, [key]: { path, sourceId } }));
                 if (count !== undefined) {
-                    setSelectedPathCounts(c => ({ ...c, [path]: count }));
+                    setSelectedPathCounts(c => ({ ...c, [key]: count }));
                 }
-                return [...prev, path];
+                return [...prev, key];
             }
         });
     };
@@ -557,12 +634,21 @@ export default function Library() {
         if (selectedPaths.length > 0) {
             setResolvingSelection(true);
             try {
-                const promises = selectedPaths.map(path => getFiles({ path, recursive: true, pageSize: 20000 }));
+                const promises = selectedPaths.map(key => {
+                    const target = selectedFolderTargets[key] || { path: key };
+                    return getDirectoryIds({
+                        path: target.path,
+                        sourceId: target.sourceId,
+                        recursive: true,
+                        mediaType: 'audio',
+                        sortBy: 'title',
+                        sortDirection: 'asc'
+                    });
+                });
                 const results = await Promise.all(promises);
                 results.forEach(res => {
-                    if (res.data && res.data.files) {
-                        const ids = res.data.files.map((f: any) => f.id);
-                        allIds = [...allIds, ...ids];
+                    if (Array.isArray(res.data)) {
+                        allIds = [...allIds, ...res.data];
                     }
                 });
             } catch (e) {
@@ -582,12 +668,14 @@ export default function Library() {
             return;
         }
 
-        // Resolve for mixed selection
+        // Resolve for mixed selection (batched via getSongsByIds, supports >500 songs cleanly)
         const ids = await resolveSelection();
         if (ids.length > 0) {
             try {
                 const res = await getSongsByIds(ids);
-                playQueue(res.data, 0);
+                if (res.data.length > 0) {
+                    playQueue(res.data, 0);
+                }
             } catch (e) { console.error(e); }
         }
     };
@@ -599,8 +687,9 @@ export default function Library() {
 
         let name = '';
         if (selectedPaths.length === 1 && selectedIds.length === 0) {
-            const parts = selectedPaths[0].split(/[/\\]/);
-            name = parts[parts.length - 1] || parts[parts.length - 2] || 'New Playlist';
+            const targetPath = selectedFolderTargets[selectedPaths[0]]?.path ?? selectedPaths[0];
+            const parts = targetPath.split(/[/\\]/).filter(Boolean);
+            name = parts[parts.length - 1] || 'New Playlist';
         }
         setDefaultPlaylistName(name);
 
@@ -621,25 +710,32 @@ export default function Library() {
         return normalized;
     };
 
-    const handleCellClick = (field: 'artist' | 'album' | 'genre' | 'path', value: string, filePath?: string) => {
+    const handleCellClick = (
+        field: 'artist' | 'album' | 'genre' | 'path',
+        value: string,
+        filePath?: string,
+        sourceId?: number
+    ) => {
         if (!value && field !== 'path') return;
 
         let filterValue = value;
 
-        // For path, extract directory from the full file path
+        // For path, prefer normalized parentPath or extract directory from full filePath
         if (field === 'path') {
-            if (!filePath) return;
-            filterValue = extractDirectoryPath(filePath);
-            if (!filterValue) return;
+            filterValue = value || (filePath ? extractDirectoryPath(filePath) : '');
+            if (!filterValue && sourceId == null) return;
         }
 
-        setActiveFilter({ field, value: filterValue });
+        setActiveFilter({ field, value: filterValue, sourceId: field === 'path' ? sourceId : undefined });
         setPage(1);
     };
 
     const clearFilter = () => {
         setActiveFilter(null);
         setPage(1);
+        if (searchParams.has('path') || searchParams.has('sourceId')) {
+            setSearchParams({}, { replace: true });
+        }
     };
 
     const formatTime = (seconds: number) =>
@@ -935,10 +1031,13 @@ export default function Library() {
                                             {columnVisibility.filePath && (
                                                 <td
                                                     className="px-4 py-3 hover:text-blue-400 cursor-pointer transition max-w-[200px]"
-                                                    onClick={(e) => { e.stopPropagation(); handleCellClick('path', directoryPath, song.filePath); }}
-                                                    title={`Filter by path: ${directoryPath}`}
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        handleCellClick('path', song.parentPath || directoryPath, song.filePath, song.scanSourceId);
+                                                    }}
+                                                    title={`Filter by path: ${song.parentPath || directoryPath}`}
                                                 >
-                                                    <div className="truncate text-xs font-mono text-gray-500 hover:text-blue-400">{directoryPath}</div>
+                                                    <div className="truncate text-xs font-mono text-gray-500 hover:text-blue-400">{song.parentPath || directoryPath}</div>
                                                 </td>
                                             )}
                                             {columnVisibility.fileExt && (
@@ -1038,10 +1137,8 @@ export default function Library() {
                 {viewMode === 'group' && groupBy === 'directory' && (
                     <div className="bg-gray-900/30 rounded-lg p-4 min-h-[500px] border border-gray-800">
                         <DirectoryTree
-                            onPlayFile={(id, title, artist, album, path, duration) => {
-                                handlePlay({ id, title, artist, album, genre: '', year: 0, duration: duration || 0, filePath: path });
-                            }}
-                            onPlayFolder={(path) => handlePlayFolder(path)}
+                            onPlayFile={handlePlayDirectoryFile}
+                            onPlayFolder={handlePlayFolder}
                             selectedPaths={selectedPaths}
                             selectedFileIds={selectedIds}
                             onTogglePath={toggleSelectPath}
@@ -1107,10 +1204,8 @@ export default function Library() {
                 {viewMode === 'directory' && (
                     <div className="bg-gray-900/30 rounded-lg p-4 min-h-[500px] border border-gray-800">
                         <DirectoryTree
-                            onPlayFile={(id, title, artist, album, path, duration) => {
-                                handlePlay({ id, title, artist, album, genre: '', year: 0, duration: duration || 0, filePath: path });
-                            }}
-                            onPlayFolder={(path) => handlePlayFolder(path)}
+                            onPlayFile={handlePlayDirectoryFile}
+                            onPlayFolder={handlePlayFolder}
                             selectedPaths={selectedPaths}
                             selectedFileIds={selectedIds}
                             onTogglePath={toggleSelectPath}

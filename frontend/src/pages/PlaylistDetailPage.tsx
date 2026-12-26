@@ -2,8 +2,9 @@ import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getPlaylist, removeSongsFromPlaylist, sharePlaylist } from '../services/api';
 import { usePlayer } from '../context/PlayerContext';
-import { Play, ArrowLeft, Trash2, CheckSquare, Square, Edit2, Share2, Copy, ExternalLink, Lock, Clock, Music } from 'lucide-react';
+import { Play, ArrowLeft, Trash2, CheckSquare, Square, Edit2, Share2, Copy, ExternalLink, Lock, Clock, Music, FolderOpen } from 'lucide-react';
 import { formatRelativeTime } from '../utils/time';
+import { resolveSongDirectoryTarget } from '../utils/batchIds';
 import SmbImage from '../components/SmbImage';
 import EditSongModal from '../components/EditSongModal';
 import EditPlaylistModal from '../components/EditPlaylistModal';
@@ -17,6 +18,8 @@ interface PlaylistDetail {
         id: number; // PlaylistSong ID
         song: {
             id: number; // MediaFile ID
+            scanSourceId?: number;
+            parentPath?: string;
             title: string;
             artist: string;
             album: string;
@@ -252,7 +255,7 @@ export default function PlaylistDetailPage() {
 
             {/* List */}
             <div className="bg-gray-900/50 border border-gray-800/50 rounded-2xl overflow-hidden">
-                <div className="grid grid-cols-[auto_40px_1fr_1fr_80px_100px_50px] gap-4 p-4 border-b border-gray-800 text-sm font-medium text-gray-400 select-none">
+                <div className="grid grid-cols-[auto_40px_1fr_1fr_80px_100px_84px] gap-4 p-4 border-b border-gray-800 text-sm font-medium text-gray-400 select-none">
                     {/* Select All / None Checkbox */}
                     <div
                         className="w-6 cursor-pointer hover:text-blue-400 transition"
@@ -294,11 +297,12 @@ export default function PlaylistDetailPage() {
 
                 {playlist.songs.map((item, i) => {
                     const isSelected = selectedItems.includes(item.song.id);
+                    const dirTarget = resolveSongDirectoryTarget(item.song);
                     return (
                         <div
                             key={item.id}
                             onClick={() => toggleSelect(item.song.id)}
-                            className={`grid grid-cols-[auto_40px_1fr_1fr_80px_100px_50px] gap-4 p-4 items-center hover:bg-white/5 transition cursor-pointer group ${isSelected ? 'bg-blue-500/10' : ''}`}
+                            className={`grid grid-cols-[auto_40px_1fr_1fr_80px_100px_84px] gap-4 p-4 items-center hover:bg-white/5 transition cursor-pointer group ${isSelected ? 'bg-blue-500/10' : ''}`}
                         >
                             <div className="w-6 text-gray-500 group-hover:text-blue-500">
                                 {isSelected ? <CheckSquare size={18} /> : <Square size={18} />}
@@ -308,7 +312,22 @@ export default function PlaylistDetailPage() {
                             <div className="text-gray-400 truncate">{item.song.artist}</div>
                             <div className="text-right text-gray-500 font-mono text-sm">{formatTime(item.song.duration)}</div>
                             <div className="text-right text-gray-500 text-sm">{formatRelativeTime(item.addedAt)}</div>
-                            <div className="flex justify-end opacity-0 group-hover:opacity-100 transition">
+                            <div className="flex justify-end gap-1 opacity-0 group-hover:opacity-100 transition">
+                                {dirTarget && (
+                                    <button
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            const qs = new URLSearchParams();
+                                            if (dirTarget.sourceId != null) qs.set('sourceId', String(dirTarget.sourceId));
+                                            qs.set('path', dirTarget.path);
+                                            navigate(`/library?${qs.toString()}`);
+                                        }}
+                                        className="p-2 text-gray-500 hover:text-amber-400 hover:bg-amber-500/10 rounded-full transition"
+                                        title={`查看所在目录：${dirTarget.path || '/'}`}
+                                    >
+                                        <FolderOpen size={14} />
+                                    </button>
+                                )}
                                 <button
                                     onClick={(e) => handleEditSong(e, item.song)}
                                     className="p-2 text-gray-500 hover:text-blue-400 hover:bg-blue-500/10 rounded-full transition"

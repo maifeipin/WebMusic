@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { fetchSongsByIdsBatched, IDS_BATCH_SIZE } from '../utils/batchIds';
 
 let currentCsrfToken: string | null = null;
 let csrfHydrationPromise: Promise<string | null> | null = null;
@@ -115,7 +116,32 @@ export const createStreamTicket = (mediaId: number) => api.post<{ ticket: string
 export const changePassword = (data: any) => api.post('/auth/change-password', data);
 export const getStats = () => api.get('/media/stats');
 export const getFiles = (params: any, signal?: AbortSignal) => api.get('/media', { params, signal });
-export const getSongsByIds = (ids: number[]) => api.post('/media/list/ids', ids);
+export const getSongsByIds = async (ids: number[]) => {
+    if (!ids || ids.length === 0) {
+        return { data: [] as any[] };
+    }
+    if (ids.length <= IDS_BATCH_SIZE) {
+        return api.post('/media/list/ids', ids);
+    }
+    const merged = await fetchSongsByIdsBatched<any>(
+        ids,
+        async (batch) => {
+            const res = await api.post('/media/list/ids', batch);
+            return Array.isArray(res.data) ? res.data : [];
+        },
+        IDS_BATCH_SIZE
+    );
+    return { data: merged };
+};
+export const getDirectoryIds = (params: {
+    path?: string;
+    sourceId?: number;
+    recursive?: boolean;
+    mediaType?: string;
+    search?: string;
+    sortBy?: string;
+    sortDirection?: string;
+}) => api.get<number[]>('/media/directory/ids', { params });
 export const updateMedia = (id: number, data: { title?: string; artist?: string; album?: string; genre?: string; coverArt?: string }) => api.put(`/media/${id}`, data);
 export const deleteMedia = (id: number, force = false, permanent = false) => api.delete(`/media/${id}?force=${force}&permanent=${permanent}`);
 export const getDeletedFiles = (params: any = {}) => api.get('/media', { params: { ...params, onlyDeleted: true } });
@@ -156,15 +182,28 @@ export const addCredential = (data: any) => api.post('/credentials', data);
 export const deleteCredential = (id: number) => api.delete(`/credentials/${id}`);
 export const testCredential = (data: any) => api.post('/credentials/test', data);
 export const getGroups = (groupBy: string) => api.get(`/media/groups?groupBy=${groupBy}`);
-export const getDirectory = (path: string) => api.get(`/media/directory?path=${encodeURIComponent(path)}`);
+export const getDirectory = (
+    path: string,
+    options?: { sourceId?: number; mediaType?: string; foldersOnly?: boolean }
+) => api.get('/media/directory', {
+    params: {
+        path,
+        ...(options?.sourceId != null ? { sourceId: options.sourceId } : {}),
+        ...(options?.mediaType ? { mediaType: options.mediaType } : {}),
+        ...(options?.foldersOnly ? { foldersOnly: true } : {})
+    }
+});
 export const browse = (data: { credentialId: number; path?: string }) => api.post('/scan/browse', data);
 
 // User / History / Favorites
 export const addToHistory = (id: number) => api.post(`/user/history/${id}`);
 export const getHistory = (page = 1, pageSize = 50) => api.get(`/user/history?page=${page}&pageSize=${pageSize}`);
+export const getHistoryIds = (mediaType?: string) =>
+    api.get<number[]>('/user/history/ids', { params: mediaType ? { mediaType } : undefined });
 export const toggleFavorite = (id: number) => api.post(`/user/favorite/${id}`);
 export const getFavorites = (page = 1, pageSize = 50) => api.get(`/user/favorites?page=${page}&pageSize=${pageSize}`);
-export const getFavoriteIds = () => api.get('/user/favorites/ids');
+export const getFavoriteIds = (mediaType?: string) =>
+    api.get<number[]>('/user/favorites/ids', { params: mediaType ? { mediaType } : undefined });
 export const getUserStats = () => api.get('/user/stats');
 export const exportFavorites = () => api.get('/user/favorites/export', { responseType: 'blob' });
 export const importFavorites = (formData: FormData) => api.post('/user/favorites/import', formData, { headers: { 'Content-Type': 'multipart/form-data' } });

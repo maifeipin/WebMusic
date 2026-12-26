@@ -5,22 +5,46 @@ import { ChevronRight, ChevronDown, Folder, Music, Play, Square, CheckSquare } f
 export interface DirectoryItem {
     type: 'Folder' | 'File';
     id: number;
+    sourceId?: number;
     name: string;
     path?: string; // Full Path for navigation
+    dbPath?: string; // Source-relative DB path
+    parentPath?: string;
     artist?: string;
     album?: string;
     count?: number; // Number of songs in folder
     duration?: number;
+    mediaType?: string;
 }
 
+export interface SelectedFolderRef {
+    key: string;
+    path: string;
+    sourceId?: number;
+    count?: number;
+}
+
+export const makeFolderKey = (path: string, sourceId?: number) =>
+    `${sourceId ?? 'any'}::${path}`;
+
 interface DirectoryTreeProps {
-    onPlayFile: (id: number, title: string, artist: string, album: string, path?: string, duration?: number) => void;
-    onPlayFolder: (path: string) => void;
+    onPlayFile: (
+        id: number,
+        title: string,
+        artist: string,
+        album: string,
+        path?: string,
+        duration?: number,
+        sourceId?: number,
+        parentPath?: string
+    ) => void;
+    onPlayFolder: (path: string, sourceId?: number) => void;
     // Selection Props
     selectedPaths: string[];
     selectedFileIds: number[];
-    onTogglePath: (path: string, count?: number) => void;
+    onTogglePath: (path: string, count?: number, sourceId?: number) => void;
     onToggleFile: (id: number) => void;
+    mediaType?: string;
 }
 
 export default function DirectoryTree({
@@ -29,19 +53,20 @@ export default function DirectoryTree({
     selectedPaths,
     selectedFileIds,
     onTogglePath,
-    onToggleFile
+    onToggleFile,
+    mediaType = 'audio'
 }: DirectoryTreeProps) {
     const [rootItems, setRootItems] = useState<DirectoryItem[]>([]);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
         loadRoot();
-    }, []);
+    }, [mediaType]);
 
     const loadRoot = async () => {
         try {
             setLoading(true);
-            const res = await getDirectory("");
+            const res = await getDirectory("", { mediaType });
             setRootItems(res.data);
         } catch (e) {
             console.error(e);
@@ -55,8 +80,10 @@ export default function DirectoryTree({
             {loading && <div className="p-2 text-gray-500">Loading...</div>}
             {!loading && rootItems.map((item, i) => (
                 <TreeNode
-                    key={item.name + i}
+                    key={`${item.sourceId ?? 'root'}_${item.name}_${i}`}
                     item={item}
+                    isSourceRoot={true}
+                    mediaType={mediaType}
                     onPlayFile={onPlayFile}
                     onPlayFolder={onPlayFolder}
                     selectedPaths={selectedPaths}
@@ -72,16 +99,29 @@ export default function DirectoryTree({
 
 interface TreeNodeProps {
     item: DirectoryItem;
-    onPlayFile: (id: number, title: string, artist: string, album: string, path?: string, duration?: number) => void;
-    onPlayFolder: (path: string) => void;
+    isSourceRoot?: boolean;
+    mediaType?: string;
+    onPlayFile: (
+        id: number,
+        title: string,
+        artist: string,
+        album: string,
+        path?: string,
+        duration?: number,
+        sourceId?: number,
+        parentPath?: string
+    ) => void;
+    onPlayFolder: (path: string, sourceId?: number) => void;
     selectedPaths: string[];
     selectedFileIds: number[];
-    onTogglePath: (path: string, count?: number) => void;
+    onTogglePath: (path: string, count?: number, sourceId?: number) => void;
     onToggleFile: (id: number) => void;
 }
 
 function TreeNode({
     item,
+    isSourceRoot = false,
+    mediaType = 'audio',
     onPlayFile,
     onPlayFolder,
     selectedPaths,
@@ -93,11 +133,15 @@ function TreeNode({
     const [children, setChildren] = useState<DirectoryItem[]>([]);
     const [loading, setLoading] = useState(false);
 
-    // Use Backend provided Path, or fallback to name
-    const currentPath = item.path || item.name;
+    // When sourceId is present, query by source-relative dbPath (empty string for scan source root)
+    // to isolate same-named directories across multiple NAS sources.
+    const queryPath = item.sourceId != null
+        ? (isSourceRoot ? '' : (item.dbPath ?? item.path ?? ''))
+        : (item.path || item.name);
+    const folderKey = makeFolderKey(queryPath, item.sourceId);
 
     // Selection State
-    const isFolderSelected = item.type === 'Folder' && selectedPaths.includes(currentPath);
+    const isFolderSelected = item.type === 'Folder' && selectedPaths.includes(folderKey);
     const isFileSelected = item.type === 'File' && selectedFileIds.includes(item.id);
 
     const handleExpand = async (e: React.MouseEvent) => {
@@ -110,7 +154,10 @@ function TreeNode({
         if (nextState && children.length === 0) {
             try {
                 setLoading(true);
-                const res = await getDirectory(currentPath);
+                const res = await getDirectory(queryPath, {
+                    sourceId: item.sourceId,
+                    mediaType
+                });
                 setChildren(res.data);
             } catch (e) {
                 console.error(e);
@@ -123,16 +170,25 @@ function TreeNode({
     const handlePlayClick = (e: React.MouseEvent) => {
         e.stopPropagation();
         if (item.type === 'File') {
-            onPlayFile(item.id, item.name, item.artist || '', item.album || '', item.path, item.duration);
+            onPlayFile(
+                item.id,
+                item.name,
+                item.artist || '',
+                item.album || '',
+                item.path,
+                item.duration,
+                item.sourceId,
+                item.parentPath ?? item.dbPath
+            );
         } else {
-            onPlayFolder(currentPath);
+            onPlayFolder(queryPath, item.sourceId);
         }
     };
 
     const handleToggle = (e: React.MouseEvent) => {
         e.stopPropagation();
         if (item.type === 'Folder') {
-            onTogglePath(currentPath, item.count);
+            onTogglePath(queryPath, item.count, item.sourceId);
         } else {
             onToggleFile(item.id);
         }
@@ -200,8 +256,10 @@ function TreeNode({
                     {loading && <div className="pl-6 py-1 text-xs text-gray-600">Loading...</div>}
                     {!loading && children.map((child, i) => (
                         <TreeNode
-                            key={child.name + i}
+                            key={`${child.sourceId ?? 'sub'}_${child.id || child.name}_${i}`}
                             item={child}
+                            isSourceRoot={false}
+                            mediaType={mediaType}
                             onPlayFile={onPlayFile}
                             onPlayFolder={onPlayFolder}
                             selectedPaths={selectedPaths}

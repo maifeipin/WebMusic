@@ -5,6 +5,8 @@ import { useAuth } from './AuthContext';
 // Song Interface
 export interface Song {
     id: number;
+    scanSourceId?: number;
+    parentPath?: string;
     title: string;
     artist: string;
     album: string;
@@ -12,6 +14,7 @@ export interface Song {
     duration: number;
     filePath?: string;
     coverArt?: string; // SMB Path
+    mediaType?: string;
 }
 
 interface PlayerContextType {
@@ -29,13 +32,14 @@ interface PlayerContextType {
     currentIndex: number;
     addToQueue: (song: Song) => void;
     playQueue: (songs: Song[], startIndex?: number) => void;
+    playQueueByIds: (ids: number[], startSongId?: number) => Promise<boolean>;
     // Transcoding
     showTranscodePrompt: boolean;
     confirmTranscode: (transcode: boolean) => void;
     transcodeMode: boolean;
     // User
     isFavorite: (id: number) => boolean;
-    toggleLike: (id: number) => Promise<void>;
+    toggleLike: (id: number) => Promise<boolean>;
     // Song Update
     updateCurrentSong: (updates: Partial<Song>) => void;
 
@@ -178,19 +182,28 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
 
     const isFavorite = (id: number) => favorites.has(id);
 
-    const toggleLike = async (id: number) => {
-        try {
-            const wasFav = favorites.has(id);
-            // Optimistic update
-            const nextFavs = new Set(favorites);
-            if (wasFav) nextFavs.delete(id);
-            else nextFavs.add(id);
-            setFavorites(nextFavs);
+    const toggleLike = async (id: number): Promise<boolean> => {
+        const wasFav = favorites.has(id);
+        setFavorites(prev => {
+            const next = new Set(prev);
+            if (wasFav) next.delete(id);
+            else next.add(id);
+            return next;
+        });
 
+        try {
             await api.toggleFavorite(id);
+            return !wasFav;
         } catch (e) {
+            // Roll back optimistic state on failure and rethrow so callers can revert list UI too
+            setFavorites(prev => {
+                const reverted = new Set(prev);
+                if (wasFav) reverted.add(id);
+                else reverted.delete(id);
+                return reverted;
+            });
             console.error("Failed to toggle favorite", e);
-            // Revert? simpler to just reload or ignore for MVP
+            throw e;
         }
     };
 
@@ -200,10 +213,40 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     };
 
     const playQueue = (songs: Song[], startIndex: number = 0) => {
+        if (!songs.length) return;
+        const safeIndex = Math.max(0, Math.min(startIndex, songs.length - 1));
         setRestoredTime(0);
         setQueue(songs);
-        setCurrentIndex(startIndex);
-        loadSong(songs[startIndex]);
+        setCurrentIndex(safeIndex);
+        loadSong(songs[safeIndex]);
+    };
+
+    const playQueueByIds = async (ids: number[], startSongId?: number): Promise<boolean> => {
+        if (!ids.length) return false;
+        // Guard extremely large root folders (e.g. 130,000 tracks) while supporting full 1,000+ queues smoothly.
+        const MAX_WEB_HYDRATED_QUEUE = 2000;
+        let effectiveIds = ids;
+        if (ids.length > MAX_WEB_HYDRATED_QUEUE) {
+            const startIdx = startSongId != null ? Math.max(0, ids.indexOf(startSongId)) : 0;
+            const sliceStart = Math.max(0, startIdx - 100);
+            effectiveIds = ids.slice(sliceStart, sliceStart + MAX_WEB_HYDRATED_QUEUE);
+        }
+
+        const res = await api.getSongsByIds(effectiveIds);
+        const rawSongs: any[] = Array.isArray(res.data) ? res.data : [];
+        const audioSongs: Song[] = rawSongs
+            .filter(s => (s.mediaType || 'audio') !== 'video')
+            .map(s => ({
+                ...s,
+                duration: s.totalSeconds || s.duration || 0
+            }));
+        if (audioSongs.length === 0) return false;
+
+        const targetIdx = startSongId != null
+            ? Math.max(0, audioSongs.findIndex(s => s.id === startSongId))
+            : 0;
+        playQueue(audioSongs, targetIdx);
+        return true;
     };
 
     const addToQueue = (song: Song) => {
@@ -284,6 +327,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
             confirmTranscode,
             transcodeMode,
             playQueue,
+            playQueueByIds,
             queue,
             currentIndex,
             addToQueue,

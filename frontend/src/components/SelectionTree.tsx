@@ -5,8 +5,10 @@ import { ChevronRight, ChevronDown, Folder, CheckSquare, Square } from 'lucide-r
 export interface DirectoryItem {
     type: 'Folder' | 'File';
     id: number;
+    sourceId?: number;
     name: string;
     path?: string;
+    dbPath?: string;
     artist?: string;
     album?: string;
     count?: number;
@@ -29,7 +31,7 @@ export default function SelectionTree({ onNameSuggest, selectedIds, onToggleSele
 
     const loadRoot = async () => {
         try {
-            const res = await getDirectory("");
+            const res = await getDirectory("", { mediaType: 'audio' });
             setRootItems(res.data);
         } catch (e) {
             console.error(e);
@@ -44,8 +46,9 @@ export default function SelectionTree({ onNameSuggest, selectedIds, onToggleSele
         <div className="select-none text-sm h-full overflow-y-auto">
             {rootItems.map((item, i) => (
                 <TreeNode
-                    key={item.name + i}
+                    key={`${item.sourceId ?? 'root'}_${item.name}_${i}`}
                     item={item}
+                    isSourceRoot={true}
                     onNameSuggest={onNameSuggest}
                     selectedIds={selectedIds}
                     onToggleSelect={onToggleSelect}
@@ -58,19 +61,22 @@ export default function SelectionTree({ onNameSuggest, selectedIds, onToggleSele
 
 interface TreeNodeProps {
     item: DirectoryItem;
+    isSourceRoot?: boolean;
     onNameSuggest: (name: string) => void;
     selectedIds: number[];
     onToggleSelect: (id: number) => void;
     onBatchSelect?: (ids: number[], select: boolean) => void;
 }
 
-function TreeNode({ item, onNameSuggest, selectedIds, onToggleSelect, onBatchSelect }: TreeNodeProps) {
+function TreeNode({ item, isSourceRoot = false, onNameSuggest, selectedIds, onToggleSelect, onBatchSelect }: TreeNodeProps) {
     const [expanded, setExpanded] = useState(false);
     const [children, setChildren] = useState<DirectoryItem[]>([]);
     const [loading, setLoading] = useState(false);
     const [hasLoaded, setHasLoaded] = useState(false);
 
-    const currentPath = item.path || item.name;
+    const queryPath = item.sourceId != null
+        ? (isSourceRoot ? '' : (item.dbPath ?? item.path ?? ''))
+        : (item.path || item.name);
 
     // Recursively collect all file IDs from loaded children
     const collectFileIds = (items: DirectoryItem[]): number[] => {
@@ -94,7 +100,10 @@ function TreeNode({ item, onNameSuggest, selectedIds, onToggleSelect, onBatchSel
         if (!expanded && !hasLoaded) {
             setLoading(true);
             try {
-                const res = await getDirectory(currentPath);
+                const res = await getDirectory(queryPath, {
+                    sourceId: item.sourceId,
+                    mediaType: 'audio'
+                });
                 setChildren(res.data);
                 setHasLoaded(true);
             } catch (error) {
@@ -192,8 +201,9 @@ function TreeNode({ item, onNameSuggest, selectedIds, onToggleSelect, onBatchSel
                     {loading && <div className="pl-6 py-1 text-xs text-gray-600">Loading...</div>}
                     {!loading && children.map((child, i) => (
                         <TreeNode
-                            key={child.name + i}
+                            key={`${child.sourceId ?? 'sub'}_${child.id || child.name}_${i}`}
                             item={child}
+                            isSourceRoot={false}
                             onNameSuggest={onNameSuggest}
                             selectedIds={selectedIds}
                             onToggleSelect={onToggleSelect}
