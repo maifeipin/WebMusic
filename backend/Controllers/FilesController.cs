@@ -33,6 +33,7 @@ public class FilesController : ControllerBase
     private readonly IDataProtector _shareProtector;
     private readonly IStorageReadRouter? _readRouter;
     private readonly IHostEnvironment? _env;
+    private readonly DiscoveryBackfillHostedService? _discoveryBackfill;
 
     public FilesController(
         AppDbContext context,
@@ -41,7 +42,8 @@ public class FilesController : ControllerBase
         ILogger<FilesController> logger,
         IDataProtectionProvider dataProtectionProvider,
         IStorageReadRouter? readRouter = null,
-        IHostEnvironment? env = null)
+        IHostEnvironment? env = null,
+        DiscoveryBackfillHostedService? discoveryBackfill = null)
     {
         _context = context;
         _smbService = smbService;
@@ -50,6 +52,7 @@ public class FilesController : ControllerBase
         _shareProtector = dataProtectionProvider.CreateProtector("WebMusic.FileShare.v1");
         _readRouter = readRouter;
         _env = env;
+        _discoveryBackfill = discoveryBackfill;
     }
 
     private string SafeErrorMessage(Exception ex, string fallback) =>
@@ -217,6 +220,208 @@ public class FilesController : ControllerBase
             _logger.LogError(ex, "Browse Failed for source {SourceId}", sourceId);
             return StatusCode(500, SafeErrorMessage(ex, "Failed to browse directory."));
         }
+    }
+
+    public record PreparePlayRequest(int SourceId, string Path, long? SizeBytes = null);
+    public record SyncDirectoryRequest(int SourceId, string? Path = "", int? MaxFiles = 500);
+    public record BackfillPriorityRequest(int MediaFileId, double PlayedSeconds = 0);
+
+    /// <summary>
+    /// On-demand idempotent fast-registration for live-discovered media files.
+    /// Returns a standard MediaFile DTO with a stable <c>id</c> so TV/mobile clients reuse the exact
+    /// existing <c>/api/media/stream/{id}</c> pipeline (Media3/LibVLC fallback, stream tickets, resume,
+    /// MediaSession, and watch history) without maintaining a separate raw-stream player path.
+    /// </summary>
+    [HttpPost("prepare-play")]
+    public async Task<IActionResult> PreparePlay([FromBody] PreparePlayRequest request, CancellationToken ct)
+    {
+        if (request == null || request.SourceId <= 0 || string.IsNullOrWhiteSpace(request.Path) || !IsSafeRelativePath(request.Path))
+        {
+            return BadRequest(new { error = "invalid_path", message = "无效的文件路径或扫描源" });
+        }
+
+        var source = await _context.ScanSources
+            .Include(s => s.StorageCredential)
+            .FirstOrDefaultAsync(s => s.Id == request.SourceId, ct);
+        if (source == null) return NotFound(new { error = "source_not_found", message = "扫描源不存在" });
+        if (!CanAccess(source)) return Forbid();
+
+        var shareRelPath = GetRelativePathToShare(source, request.Path);
+        var result = await _scannerService.EnsureDiscoveredFileRegisteredAsync(
+            source,
+            shareRelPath,
+            request.SizeBytes,
+            GetUserId(),
+            User.IsInRole("Admin"),
+            ct);
+
+        if (result.Media == null)
+        {
+            return result.ErrorCode switch
+            {
+                "path_conflict_unauthorized" => Forbid(),
+                "zero_byte_file" or "temporary_file" or "path_conflict_cross_nas" or "registration_conflict"
+                    => Conflict(new { error = result.ErrorCode, message = result.ErrorMessage }),
+                _ => BadRequest(new { error = result.ErrorCode ?? "prepare_failed", message = result.ErrorMessage ?? "登记失败" })
+            };
+        }
+
+        if (result.NeedsBackfill)
+        {
+            // Schedule low-priority background backfill with short initial delay so immediate playback gets full NAS bandwidth.
+            _discoveryBackfill?.Enqueue(result.Media.Id, highPriority: false, initialDelay: TimeSpan.FromSeconds(120));
+        }
+
+        var m = result.Media;
+        return Ok(new
+        {
+            media = new
+            {
+                m.Id,
+                m.MediaItemId,
+                m.ScanSourceId,
+                m.ParentPath,
+                m.Title,
+                m.Artist,
+                m.Album,
+                m.Genre,
+                TotalSeconds = m.Duration.TotalSeconds,
+                m.Year,
+                m.FilePath,
+                m.CoverArt,
+                m.SizeBytes,
+                m.FileHash,
+                m.Container,
+                m.AudioCodec,
+                m.BitrateKbps,
+                m.SampleRateHz,
+                m.BitDepth,
+                m.Channels,
+                m.VideoCodec,
+                m.Width,
+                m.Height,
+                m.IsDeleted,
+                isFavorite = false
+            },
+            wasNewlyRegistered = result.WasNewlyRegistered,
+            isPendingMetadata = result.NeedsBackfill
+        });
+    }
+
+    /// <summary>
+    /// User-initiated single-directory fast sync: registers supported non-zero media files inside
+    /// the current live directory (bounded batch) and queues low-priority background metadata backfill.
+    /// </summary>
+    [HttpPost("sync-directory")]
+    public async Task<IActionResult> SyncDirectory([FromBody] SyncDirectoryRequest request, CancellationToken ct)
+    {
+        if (request == null || request.SourceId <= 0 || !IsSafeRelativePath(request.Path))
+        {
+            return BadRequest(new { error = "invalid_path", message = "无效的目录路径" });
+        }
+
+        var source = await _context.ScanSources
+            .Include(s => s.StorageCredential)
+            .FirstOrDefaultAsync(s => s.Id == request.SourceId, ct);
+        if (source == null) return NotFound(new { error = "source_not_found", message = "扫描源不存在" });
+        if (!CanAccess(source)) return Forbid();
+
+        var normPath = (request.Path ?? string.Empty).Replace('\\', '/').Trim('/');
+        List<BrowsableItem> entries;
+        if (_readRouter != null)
+        {
+            entries = _readRouter.ListContents(source, normPath, _smbService, out _);
+        }
+        else
+        {
+            entries = _smbService.ListContents(source.StorageCredential!, GetFullPath(source, normPath));
+        }
+
+        var limit = Math.Clamp(request.MaxFiles ?? 500, 1, 500);
+        var callerId = GetUserId();
+        var isAdmin = User.IsInRole("Admin");
+
+        var registered = 0;
+        var alreadyIndexed = 0;
+        var skipped = 0;
+        var totalMedia = 0;
+        var queuedIds = new List<int>();
+
+        foreach (var entry in entries)
+        {
+            if (!string.Equals(entry.Type, "File", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!MediaFileFilter.IsSupportedMediaFile(entry.Name)) continue;
+            totalMedia++;
+            if (totalMedia > limit)
+            {
+                skipped++;
+                continue;
+            }
+            if (entry.SizeBytes.HasValue && entry.SizeBytes.Value <= 0)
+            {
+                skipped++;
+                continue;
+            }
+
+            var itemBrowseRel = string.IsNullOrEmpty(normPath) ? entry.Name : $"{normPath}/{entry.Name}";
+            var shareRel = GetRelativePathToShare(source, itemBrowseRel);
+            var reg = await _scannerService.EnsureDiscoveredFileRegisteredAsync(
+                source, shareRel, entry.SizeBytes, callerId, isAdmin, ct);
+
+            if (reg.Media == null)
+            {
+                skipped++;
+                continue;
+            }
+            if (reg.WasNewlyRegistered) registered++;
+            else alreadyIndexed++;
+
+            if (reg.NeedsBackfill)
+            {
+                queuedIds.Add(reg.Media.Id);
+            }
+        }
+
+        foreach (var id in queuedIds)
+        {
+            _discoveryBackfill?.Enqueue(id, highPriority: false);
+        }
+
+        return Ok(new
+        {
+            registeredCount = registered,
+            alreadyIndexedCount = alreadyIndexed,
+            skippedCount = skipped,
+            totalMediaCount = totalMedia,
+            backfillQueuedCount = queuedIds.Count
+        });
+    }
+
+    /// <summary>
+    /// Optional client hint on playback exit: upgrades a pending discovery record to high-priority
+    /// backfill when meaningfully played (>= 30s). Even if never called, server-side recovery sweeps
+    /// guarantee eventual metadata completion.
+    /// </summary>
+    [HttpPost("backfill-priority")]
+    public async Task<IActionResult> BoostBackfillPriority([FromBody] BackfillPriorityRequest request, CancellationToken ct)
+    {
+        if (request == null || request.MediaFileId <= 0) return BadRequest();
+
+        var media = await _context.MediaFiles
+            .AsNoTracking()
+            .Include(m => m.ScanSource)
+            .FirstOrDefaultAsync(m => m.Id == request.MediaFileId && !m.IsDeleted, ct);
+        if (media == null || media.ScanSource == null) return NotFound();
+        if (!CanAccess(media.ScanSource)) return Forbid();
+
+        if (!MediaFileFilter.IsDiscoveryPendingHash(media.FileHash))
+        {
+            return Ok(new { queued = false, alreadyCompleted = true });
+        }
+
+        var high = request.PlayedSeconds >= 30.0;
+        var queued = _discoveryBackfill?.Enqueue(media.Id, highPriority: high) ?? false;
+        return Ok(new { queued, highPriority = high, alreadyCompleted = false });
     }
 
     public record CreateFileShareRequest(int SourceId, string Path, int? ExpiresInHours = 24);

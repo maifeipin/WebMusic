@@ -96,11 +96,13 @@ public static class MediaDuplicateCleaner
                 await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY;", cancellationToken);
             }
 
-            // Soft-deleted or status-Deleted files are invisible in the library and must
-            // never win a cluster (winning would remove the visible copy and hide the song).
+            // Soft-deleted, status-Deleted, and pending discovery fast-registered files (nohash_discovery_*)
+            // must NEVER participate in automatic hash/metadata/fuzzy deduplication or cleanup.
             var files = await db.MediaFiles
                 .AsNoTracking()
-                .Where(m => !m.IsDeleted && m.FileStatus != "Deleted")
+                .Where(m => !m.IsDeleted &&
+                            m.FileStatus != "Deleted" &&
+                            (m.FileHash == null || !m.FileHash.StartsWith("nohash_discovery_")))
                 .Select(m => new
                 {
                     m.Id,

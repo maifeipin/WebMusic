@@ -281,6 +281,10 @@ builder.Services.AddSingleton<WebMusic.Backend.Services.ScanStateService>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.AudioBackfillStateService>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.AudioBackfillHostedService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<WebMusic.Backend.Services.AudioBackfillHostedService>());
+// Discovery fast-registration low-priority backfill & active-playback deferral tracker.
+builder.Services.AddSingleton<WebMusic.Backend.Services.ActivePlaybackTracker>();
+builder.Services.AddSingleton<WebMusic.Backend.Services.DiscoveryBackfillHostedService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<WebMusic.Backend.Services.DiscoveryBackfillHostedService>());
 builder.Services.AddScoped<WebMusic.Backend.Services.TagService>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.PathResolver>(); // Centralized path resolution
 builder.Services.AddSingleton<WebMusic.Backend.Services.DirectoryEpisodeOrderCache>(); // Bounded cache for naturally sorted directory IDs

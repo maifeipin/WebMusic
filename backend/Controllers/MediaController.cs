@@ -27,6 +27,7 @@ public class MediaController : ControllerBase
     private readonly DirectoryEpisodeOrderCache _episodeOrderCache;
     private readonly DirectoryTreeIndexCache _directoryTreeCache;
     private readonly IServiceScopeFactory? _scopeFactory;
+    private readonly ActivePlaybackTracker? _activePlaybackTracker;
 
     public MediaController(
         AppDbContext context,
@@ -39,7 +40,8 @@ public class MediaController : ControllerBase
         IStreamTicketService? streamTicketService = null,
         DirectoryEpisodeOrderCache? episodeOrderCache = null,
         DirectoryTreeIndexCache? directoryTreeCache = null,
-        IServiceScopeFactory? scopeFactory = null)
+        IServiceScopeFactory? scopeFactory = null,
+        ActivePlaybackTracker? activePlaybackTracker = null)
     {
         _context = context;
         _smbService = smbService;
@@ -52,6 +54,7 @@ public class MediaController : ControllerBase
         _episodeOrderCache = episodeOrderCache ?? new DirectoryEpisodeOrderCache(new MemoryCache(new MemoryCacheOptions()));
         _directoryTreeCache = directoryTreeCache ?? new DirectoryTreeIndexCache(pathResolver);
         _scopeFactory = scopeFactory;
+        _activePlaybackTracker = activePlaybackTracker;
     }
 
     private (Stream? Stream, string Backend) OpenMediaStream(ScanSource source, MediaFile media)
@@ -1525,6 +1528,7 @@ public class MediaController : ControllerBase
         }
 
         if (stream == null || resolvedMedia == null) return NotFound("File not found on storage");
+        _activePlaybackTracker?.MarkStreaming(resolvedMedia.Id);
 
         var resolvedHost = resolvedMedia.StorageEndpoint?.Host
             ?? resolvedMedia.ScanSource?.StorageCredential?.Host
