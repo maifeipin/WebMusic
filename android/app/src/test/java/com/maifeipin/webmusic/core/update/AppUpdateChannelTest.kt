@@ -1,13 +1,31 @@
 package com.maifeipin.webmusic.core.update
 
 import com.maifeipin.webmusic.BuildConfig
+import com.maifeipin.webmusic.core.runtime.AppBuildInfo
+import com.maifeipin.webmusic.core.runtime.AppRuntime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class AppUpdateChannelTest {
+
+    @Before
+    fun setUp() {
+        AppRuntime.setBuildInfoForTest(
+            AppBuildInfo(
+                applicationId = BuildConfig.APPLICATION_ID,
+                isDebug = BuildConfig.DEBUG,
+                isTv = BuildConfig.IS_TV,
+                playerFlavor = BuildConfig.PLAYER_FLAVOR,
+                hasLibVlc = BuildConfig.HAS_LIBVLC,
+                versionCode = BuildConfig.VERSION_CODE,
+                versionName = BuildConfig.VERSION_NAME
+            )
+        )
+    }
 
     @Test
     fun resolvesEightDistinctUpdateChannelsForMobileAndTvFullAndLite() {

@@ -5,9 +5,15 @@ import com.maifeipin.webmusic.BuildConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 class VideoErrorClassificationTest {
+
+    @Before
+    fun setUp() {
+        VideoEngineBootstrap.register()
+    }
 
     @Test
     fun classifiesVideoAudioContainerAndNetworkErrorsDistinctly() {

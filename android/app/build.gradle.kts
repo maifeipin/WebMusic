@@ -141,23 +141,18 @@ dependencies {
     implementation(libs.androidx.material3)
     implementation(libs.androidx.material.icons.extended)
 
-    // Media3 播放内核与 Session 后台服务（Lite / Full 共享 FFmpeg 音频软解扩展）
-    implementation(libs.androidx.media3.exoplayer)
-    implementation(libs.androidx.media3.session)
-    implementation(libs.androidx.media3.ui)
-    implementation(libs.androidx.media3.datasource.okhttp)
-    implementation(libs.jellyfin.media3.ffmpeg.decoder)
-    // LibVLC 仅编入 Full 变体，Lite 变体彻底零依赖、零原生库、零 DEX 引用
-    "fullImplementation"(libs.libvlc.all)
+    // 共享核心模块（分层无环，零 flavor 扩散）
+    implementation(project(":core:model"))
+    implementation(project(":core:network"))
+    implementation(project(":core:database"))
+    implementation(project(":core:playback"))
+    implementation(project(":core:video"))
+    implementation(project(":core:media"))
+    // LibVLC 仅经独立 :core:video-vlc 编入 Full 变体，Lite 变体彻底零依赖、零原生库、零 DEX 引用
+    "fullImplementation"(project(":core:video-vlc"))
 
-    // 网络与 API
-    implementation(libs.okhttp)
-    implementation(libs.okhttp.logging)
-    implementation(libs.retrofit)
-    implementation(libs.retrofit.converter.gson)
-    implementation(libs.kotlinx.coroutines.android)
+    // UI 与网络辅助
     implementation(libs.coil.compose)
-    implementation(libs.zxing.core)
 
     debugImplementation(libs.androidx.ui.tooling)
 }

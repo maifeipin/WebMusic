@@ -65,7 +65,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import com.maifeipin.webmusic.BuildConfig
+import com.maifeipin.webmusic.core.runtime.AppRuntime
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
@@ -102,32 +102,6 @@ private data class CommittedEngineLaunch(
     val launchOptions: VideoSwitchLaunchOptions,
     val rememberedRoute: SuccessfulPlaybackRoute?
 )
-
-/**
- * 格式化视频播放器顶部副标题：
- * - 自动去除首尾空格并过滤空白字段；
- * - artist 与 album 忽略大小写判重（相同时仅展示一次）；
- * - 两者均为空时不再拼接“未知艺术家”，全空返回空串以隐藏副标题。
- */
-internal fun formatVideoPlayerSubtitle(
-    currentIndex: Int,
-    playlistSize: Int,
-    artist: String?,
-    album: String?
-): String {
-    val parts = ArrayList<String>(3)
-    if (playlistSize > 1 && currentIndex in 0 until playlistSize) {
-        parts.add("第 ${currentIndex + 1}/$playlistSize 集")
-    }
-    val seenLower = HashSet<String>()
-    for (raw in listOf(artist, album)) {
-        val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isNotEmpty() && seenLower.add(trimmed.lowercase())) {
-            parts.add(trimmed)
-        }
-    }
-    return parts.joinToString(" • ")
-}
 
 /**
  * 沉浸式 MV 视频播放器。
@@ -374,7 +348,7 @@ fun VideoPlayerDialog(
         if (fallbackDecision != null) {
             Log.w(
                 VIDEO_PERF_TAG,
-                "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=auto-fallback song=${song.id} kind=$failureKind target=${fallbackDecision.engine} reason=${fallbackDecision.reason}"
+                "flavor=${AppRuntime.buildInfo.playerFlavor} engine=EXO event=auto-fallback song=${song.id} kind=$failureKind target=${fallbackDecision.engine} reason=${fallbackDecision.reason}"
             )
             triggerEngineSwitchRef[0]?.invoke(fallbackDecision.engine, fallbackDecision, false)
         } else {
@@ -550,7 +524,7 @@ fun VideoPlayerDialog(
         val currentLaunch = activeLaunch.launchOptions
         Log.i(
             VIDEO_PERF_TAG,
-            "flavor=${BuildConfig.PLAYER_FLAVOR} event=open song=${song.id} ext=${mediaHints.extension} " +
+            "flavor=${AppRuntime.buildInfo.playerFlavor} event=open song=${song.id} ext=${mediaHints.extension} " +
                 "selected=${decision.engine} route=${decision.route} preferSw=${currentLaunch.preferSoftwareVideoDecode} " +
                 "reason=${decision.reason} mode=$engineMode remembered=${activeLaunch.rememberedRoute} " +
                 "startMs=${currentLaunch.startPositionMs ?: 0L} switch=${currentLaunch.isEngineSwitch}"
@@ -639,7 +613,7 @@ fun VideoPlayerDialog(
                 if (decision != null) {
                     Log.w(
                         VIDEO_PERF_TAG,
-                        "flavor=${BuildConfig.PLAYER_FLAVOR} engine=EXO event=stall-fallback song=${song.id} ext=${mediaHints.extension} elapsed=${elapsed}ms pos=${curPos}ms ahead=${curAhead}ms"
+                        "flavor=${AppRuntime.buildInfo.playerFlavor} engine=EXO event=stall-fallback song=${song.id} ext=${mediaHints.extension} elapsed=${elapsed}ms pos=${curPos}ms ahead=${curAhead}ms"
                     )
                     triggerEngineSwitchRef[0]?.invoke(decision.engine, decision, false)
                 }
@@ -881,7 +855,7 @@ fun VideoPlayerDialog(
                     if (reverseDecision != null) {
                         Log.w(
                             VIDEO_PERF_TAG,
-                            "flavor=${BuildConfig.PLAYER_FLAVOR} engine=LIBVLC event=reverse-fallback song=${latestSong.id} target=${reverseDecision.engine} reason=${reverseDecision.reason}"
+                            "flavor=${AppRuntime.buildInfo.playerFlavor} engine=LIBVLC event=reverse-fallback song=${latestSong.id} target=${reverseDecision.engine} reason=${reverseDecision.reason}"
                         )
                         triggerEngineSwitchRef[0]?.invoke(reverseDecision.engine, reverseDecision, false)
                     } else {
@@ -898,6 +872,7 @@ fun VideoPlayerDialog(
                         )
                     }
                 },
+                accentColor = GreenPrimary,
                 modifier = Modifier.fillMaxSize()
             )
         } else {

@@ -56,25 +56,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Media3 媒体播放与控制核心服务 -->
-        <service
-            android:name=".service.PlaybackService"
-            android:exported="true"
-            android:foregroundServiceType="mediaPlayback">
-            <intent-filter>
-                <action android:name="androidx.media3.session.MediaSessionService" />
-                <action android:name="android.media.browse.MediaBrowserService" />
-            </intent-filter>
-        </service>
-
-        <!-- 耳机物理拔出防外放广播监听 -->
-        <receiver
-            android:name=".service.AudioNoisyReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.media.AUDIO_BECOMING_NOISY" />
-            </intent-filter>
-        </receiver>
+        <!-- PlaybackService 与 AudioNoisyReceiver 由 :core:playback 的 Manifest 自动合并 -->
 
         <!-- 应用内更新：向外部分发应用授权读取更新目录下的 APK（不暴露其他目录） -->
         <provider

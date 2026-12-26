@@ -347,7 +347,7 @@ fun MusicDirectoryScreen(
             }
             dirState.error != null && dirState.subfolders.isEmpty() && dirState.songs.isEmpty() -> {
                 ErrorRetryView(
-                    message = dirState.error,
+                    message = dirState.error.orEmpty(),
                     onRetry = { viewModel.reloadCurrentDirectory() }
                 )
             }

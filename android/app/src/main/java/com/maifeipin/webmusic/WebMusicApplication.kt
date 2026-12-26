@@ -3,13 +3,37 @@ package com.maifeipin.webmusic
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.Intent
 import android.os.Build
 import com.maifeipin.webmusic.core.network.TailscaleVpnGuard
+import com.maifeipin.webmusic.core.runtime.AppBuildInfo
+import com.maifeipin.webmusic.core.runtime.AppNavigationProvider
+import com.maifeipin.webmusic.core.runtime.AppRuntime
+import com.maifeipin.webmusic.ui.MainActivity
+import com.maifeipin.webmusic.ui.video.player.VideoEngineBootstrap
 
 class WebMusicApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppRuntime.init(
+            info = AppBuildInfo(
+                applicationId = BuildConfig.APPLICATION_ID,
+                isDebug = BuildConfig.DEBUG,
+                isTv = BuildConfig.IS_TV,
+                playerFlavor = BuildConfig.PLAYER_FLAVOR,
+                hasLibVlc = BuildConfig.HAS_LIBVLC,
+                versionCode = BuildConfig.VERSION_CODE,
+                versionName = BuildConfig.VERSION_NAME,
+                notificationSmallIconRes = R.mipmap.ic_launcher
+            ),
+            navigationProvider = AppNavigationProvider { ctx ->
+                Intent(ctx, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+            }
+        )
+        VideoEngineBootstrap.register()
         TailscaleVpnGuard.init(this)
         createNotificationChannel()
     }
@@ -30,6 +54,6 @@ class WebMusicApplication : Application() {
     }
 
     companion object {
-        const val CHANNEL_ID = "webmusic_playback_channel"
+        const val CHANNEL_ID = AppRuntime.PLAYBACK_CHANNEL_ID
     }
 }

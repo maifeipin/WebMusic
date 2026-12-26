@@ -236,7 +236,7 @@ fun MineScreen(
                 when {
                     historyState.isInitialLoading && historyDtos.isEmpty() -> LoadingStateView()
                     historyState.error != null && historyDtos.isEmpty() -> ErrorRetryView(
-                        message = historyState.error,
+                        message = historyState.error.orEmpty(),
                         onRetry = onRefreshHistory
                     )
                     historyDtos.isEmpty() -> EmptyStateView(message = "暂无播放历史\n播放音乐满 3 秒将自动记录")
@@ -426,7 +426,7 @@ fun MineScreen(
                 when {
                     favoritesState.isInitialLoading && favDtos.isEmpty() -> LoadingStateView()
                     favoritesState.error != null && favDtos.isEmpty() -> ErrorRetryView(
-                        message = favoritesState.error,
+                        message = favoritesState.error.orEmpty(),
                         onRetry = onRefreshFavorites
                     )
                     favDtos.isEmpty() -> EmptyStateView(message = "暂无收藏歌曲\n在曲库或播放器中点击心形即可收藏")

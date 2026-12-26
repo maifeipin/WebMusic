@@ -28,7 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.maifeipin.webmusic.BuildConfig
+import com.maifeipin.webmusic.core.runtime.AppRuntime
 import com.maifeipin.webmusic.core.auth.QrCodeBitmapGenerator
 import com.maifeipin.webmusic.core.network.DeviceAuthPollRequest
 import com.maifeipin.webmusic.core.network.DeviceAuthStartRequest
@@ -43,7 +43,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 fun isTelevisionEnvironment(context: Context): Boolean {
-    if (BuildConfig.IS_TV) return true
+    if (AppRuntime.buildInfo.isTv) return true
     val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
     return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
 }

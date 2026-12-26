@@ -473,7 +473,7 @@ fun VideoDirectoryScreen(
             LoadingStateView()
         } else if (state.error != null && state.subfolders.isEmpty() && state.videos.isEmpty()) {
             ErrorRetryView(
-                message = state.error,
+                message = state.error.orEmpty(),
                 onRetry = { viewModel.reloadCurrentDirectory() }
             )
         } else if (state.subfolders.isEmpty() && state.videos.isEmpty()) {
