@@ -194,9 +194,10 @@ class VideoMetadataService:
             check.supplied_nodes.add("douban")
             check.douban_rows = await self._rt.mapping_repo.find_by_douban(douban_id)
 
-        # 1. imdb_id vs tmdb_id (work-level + season-level)
+        # 1. imdb_id vs tmdb_id (work-level + season-level, deduplicated when season_number is None)
         if imdb_id and tmdb_id is not None:
-            for row in [*check.imdb_rows, *check.imdb_whole_rows]:
+            imdb_check_rows = check.imdb_rows if season_number is None else [*check.imdb_rows, *check.imdb_whole_rows]
+            for row in imdb_check_rows:
                 if row.tmdb_id is not None:
                     mt_mismatch = bool(row.media_type and supplied_mt and row.media_type != supplied_mt)
                     if row.tmdb_id != tmdb_id or mt_mismatch:
@@ -214,7 +215,8 @@ class VideoMetadataService:
                     else:
                         check.confirmed_edges.add(("imdb", "tmdb"))
 
-            for row in [*check.tmdb_rows, *check.tmdb_whole_rows]:
+            tmdb_check_rows = check.tmdb_rows if season_number is None else [*check.tmdb_rows, *check.tmdb_whole_rows]
+            for row in tmdb_check_rows:
                 if row.imdb_id:
                     if row.imdb_id != imdb_id:
                         check.conflicts.append(
@@ -765,9 +767,10 @@ class VideoMetadataService:
                         if res_tvdb is None and row.tvdb_id:
                             res_tvdb = row.tvdb_id
 
-                # Step 2: Upstream verification & missing-ID resolution via Douban (when doubanId supplied)
+                # Step 2: Upstream verification & missing-ID resolution via Douban (only when caller supplied doubanId)
                 need_douban_verify = bool(
                     res_douban
+                    and "douban" in supplied_nodes
                     and (
                         res_imdb is None
                         or ("imdb" in supplied_nodes and ("imdb", "douban") not in confirmed_edges)
@@ -843,8 +846,7 @@ class VideoMetadataService:
                     res_tmdb is None
                     or res_imdb is None
                     or (
-                        res_imdb is not None
-                        and res_tmdb is not None
+                        {"imdb", "tmdb"}.issubset(supplied_nodes)
                         and not _are_supplied_ids_connected({"imdb", "tmdb"}, confirmed_edges)
                     )
                 )

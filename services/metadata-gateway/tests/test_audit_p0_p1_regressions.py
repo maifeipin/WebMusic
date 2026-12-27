@@ -176,6 +176,15 @@ def test_p0_conflicting_external_ids_return_409_without_polluting_db(tmp_path: P
         assert r_ok.status_code == 200
         assert r_ok.json()["found"] is True
         assert r_ok.json()["externalIds"]["doubanId"] == "3000001"
+        assert "douban" not in r_ok.json()["meta"]["failedProviders"]
+
+        # 8. Single-ID resolve backed by local Wikidata MUST NOT needlessly hit Douban!
+        r_single = client.get("/v1/videos/resolve", params={"imdbId": "tt1000001"})
+        assert r_single.status_code == 200
+        assert r_single.json()["found"] is True
+        assert r_single.json()["externalIds"]["doubanId"] == "3000001"
+        assert r_single.json()["meta"]["degraded"] is False
+        assert r_single.json()["meta"]["failedProviders"] == []
 
 
 def test_p0_unverified_multi_id_emits_warning_without_mapping_or_caching(tmp_path: Path) -> None:
