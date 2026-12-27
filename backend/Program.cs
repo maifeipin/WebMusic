@@ -907,6 +907,75 @@ if (args.Contains("reconcile-media-items", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+// Official VideoWorks Seed Batch Importer CLI (calls VideoWorkMetadataService via MetadataGateway; zero raw SQL inserts)
+if (args.Contains("import-video-works", StringComparer.OrdinalIgnoreCase))
+{
+    string? filePath = null;
+    var dryRun = args.Contains("--dry-run", StringComparer.OrdinalIgnoreCase);
+    var delayMs = 350;
+
+    for (var i = 0; i < args.Length; i++)
+    {
+        if (args[i].Equals("--file", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+        {
+            filePath = args[++i];
+        }
+        else if (args[i].StartsWith("--file=", StringComparison.OrdinalIgnoreCase))
+        {
+            filePath = args[i]["--file=".Length..];
+        }
+        else if (args[i].Equals("--delay-ms", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length && int.TryParse(args[++i], out var d1))
+        {
+            delayMs = d1;
+        }
+        else if (args[i].StartsWith("--delay-ms=", StringComparison.OrdinalIgnoreCase) && int.TryParse(args[i]["--delay-ms=".Length..], out var d2))
+        {
+            delayMs = d2;
+        }
+    }
+
+    if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+    {
+        Console.WriteLine($"❌ Error: --file must point to an existing JSON file (received: '{filePath}')");
+        Environment.Exit(1);
+    }
+
+    var rawJson = await File.ReadAllTextAsync(filePath);
+    var jsonOpts = new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+    List<WebMusic.Backend.Services.VideoWorkImportItem> items;
+    using (var doc = System.Text.Json.JsonDocument.Parse(rawJson))
+    {
+        if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array)
+        {
+            items = System.Text.Json.JsonSerializer.Deserialize<List<WebMusic.Backend.Services.VideoWorkImportItem>>(rawJson, jsonOpts) ?? new();
+        }
+        else if (doc.RootElement.TryGetProperty("works", out var worksEl) && worksEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+        {
+            items = System.Text.Json.JsonSerializer.Deserialize<List<WebMusic.Backend.Services.VideoWorkImportItem>>(worksEl.GetRawText(), jsonOpts) ?? new();
+        }
+        else
+        {
+            throw new InvalidOperationException("Unsupported JSON format: expected array or object containing 'works' array.");
+        }
+    }
+
+    using var importScope = app.Services.CreateScope();
+    var db = importScope.ServiceProvider.GetRequiredService<AppDbContext>();
+    if (db.Database.IsSqlite()) db.Database.EnsureCreated();
+    else db.Database.Migrate();
+
+    var importer = importScope.ServiceProvider.GetRequiredService<WebMusic.Backend.Services.VideoWorkMetadataService>();
+    Console.WriteLine($"=== VideoWorks Official Import (dryRun={dryRun}, count={items.Count}, delayMs={delayMs}) ===");
+    var result = await importer.ImportBatchAsync(items, dryRun: dryRun, delayMs: delayMs);
+    Console.WriteLine($"Done: Succeeded={result.Succeeded}, Failed={result.Failed}, Skipped={result.Skipped}, TotalLinkedFiles={result.TotalLinkedFiles}");
+    foreach (var r in result.Items)
+    {
+        Console.WriteLine($"  [{r.Status}] #{r.WorkId?.ToString() ?? "-"} {r.Title ?? r.InputTitle} (links={r.LinkedFiles}, degraded={r.Degraded}){(r.Error != null ? " ERROR=" + r.Error : "")}");
+    }
+    if (result.Failed > 0) Environment.ExitCode = 2;
+    return;
+}
+
 // Database Migration
 using (var scope = app.Services.CreateScope())
 {

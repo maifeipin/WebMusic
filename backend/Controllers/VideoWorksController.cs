@@ -55,10 +55,12 @@ public class VideoWorksController : ControllerBase
 
     /// <summary>
     /// Poster-wall paged query over VideoWorks accessible to the current user.
+    /// Supports workType, genre (with mature alias matching e.g. 玄幻->奇幻/Fantasy), year, minScore, sortBy.
     /// </summary>
     [HttpGet]
     public async Task<IActionResult> ListWorks(
         [FromQuery] string? workType = null,
+        [FromQuery] string? genre = null,
         [FromQuery] string? search = null,
         [FromQuery] int? year = null,
         [FromQuery] double? minScore = null,
@@ -73,14 +75,7 @@ public class VideoWorksController : ControllerBase
         var uid = GetUserId();
         var admin = IsAdmin();
 
-        var query = _db.VideoWorks
-            .AsNoTracking()
-            .Include(w => w.Ratings)
-            .Include(w => w.ExternalIds)
-            .Where(w => w.MatchStatus != "ignored")
-            .Where(w => admin || w.FileLinks.Any(l =>
-                l.MediaFile != null && !l.MediaFile.IsDeleted &&
-                (l.MediaFile.ScanSource == null || l.MediaFile.ScanSource.UserId == null || l.MediaFile.ScanSource.UserId == uid)));
+        var query = BuildAccessibleWorksQuery(uid, admin);
 
         if (!string.IsNullOrWhiteSpace(workType) && !string.Equals(workType, "all", StringComparison.OrdinalIgnoreCase))
         {
@@ -104,10 +99,230 @@ public class VideoWorksController : ControllerBase
                 (w.OriginalTitle != null && w.OriginalTitle.ToLower().Contains(s)));
         }
 
-        var total = await query.CountAsync(ct);
         var desc = !string.Equals(sortDirection, "asc", StringComparison.OrdinalIgnoreCase);
+        query = ApplySort(query, sortBy, desc);
 
-        query = (sortBy?.ToLowerInvariant()) switch
+        List<VideoWork> rows;
+        int total;
+        if (!string.IsNullOrWhiteSpace(genre) && !string.Equals(genre, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            // GenresJson stores clean arrays; evaluate alias matching accurately in memory across the accessible subset
+            // (video work count is typically hundreds to low thousands, so this stays sub-20ms and portable across PG & SQLite).
+            var aliases = ExpandGenreAliases(genre);
+            var candidates = await query
+                .Select(w => new { w.Id, w.GenresJson })
+                .ToListAsync(ct);
+            var matchedIds = candidates
+                .Where(c => MatchesAnyGenre(SafeDeserializeList(c.GenresJson), aliases))
+                .Select(c => c.Id)
+                .ToList();
+            total = matchedIds.Count;
+            var pageIds = matchedIds.Skip((page - 1) * pageSize).Take(pageSize).ToList();
+            if (pageIds.Count == 0)
+            {
+                return Ok(new { total, page, pageSize, items = Array.Empty<object>() });
+            }
+            var unordered = await _db.VideoWorks
+                .AsNoTracking()
+                .Include(w => w.Ratings)
+                .Include(w => w.ExternalIds)
+                .Where(w => pageIds.Contains(w.Id))
+                .ToListAsync(ct);
+            var orderMap = pageIds.Select((id, idx) => (id, idx)).ToDictionary(x => x.id, x => x.idx);
+            rows = unordered.OrderBy(w => orderMap[w.Id]).ToList();
+        }
+        else
+        {
+            total = await query.CountAsync(ct);
+            rows = await query.Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+        }
+
+        var items = await ProjectWorkSummariesAsync(rows, uid, admin, ct);
+        return Ok(new { total, page, pageSize, items });
+    }
+
+    /// <summary>
+    /// Returns real non-empty classification facets (work types, normalized genres, decades/years) for the given group.
+    /// </summary>
+    [HttpGet("facets")]
+    public async Task<IActionResult> GetFacets(
+        [FromQuery] string? workType = null,
+        [FromQuery] double? minScore = null,
+        CancellationToken ct = default)
+    {
+        var uid = GetUserId();
+        var admin = IsAdmin();
+        var baseQuery = BuildAccessibleWorksQuery(uid, admin);
+
+        var allRows = await baseQuery
+            .Select(w => new { w.WorkType, w.GenresJson, w.ReleaseYear, w.CompositeScore, w.ImdbScore, w.DoubanScore, w.TmdbScore })
+            .ToListAsync(ct);
+
+        var workTypeCounts = allRows
+            .GroupBy(r => r.WorkType)
+            .Select(g => new { key = g.Key, count = g.Count() })
+            .ToList();
+
+        var filtered = allRows.AsEnumerable();
+        if (!string.IsNullOrWhiteSpace(workType) && !string.Equals(workType, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            var wt = workType.Trim().ToLowerInvariant();
+            filtered = filtered.Where(r => r.WorkType == wt);
+        }
+        if (minScore.HasValue && minScore.Value > 0)
+        {
+            var min = minScore.Value;
+            filtered = filtered.Where(r => (r.CompositeScore ?? r.ImdbScore ?? r.DoubanScore ?? r.TmdbScore ?? 0) >= min);
+        }
+
+        var scoped = filtered.ToList();
+        var genreCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in scoped)
+        {
+            var canonicalForRow = SafeDeserializeList(row.GenresJson)
+                .Select(CanonicalizeGenreLabel)
+                .Where(g => !string.IsNullOrWhiteSpace(g))
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (var g in canonicalForRow)
+            {
+                genreCounts[g] = genreCounts.TryGetValue(g, out var prev) ? prev + 1 : 1;
+            }
+        }
+
+        var preferredOrder = new[] { "科幻", "悬疑", "奇幻", "玄幻", "动作", "犯罪", "剧情", "冒险", "惊悚", "喜剧", "爱情", "战争", "灾难", "历史", "恐怖", "家庭", "动画", "纪录" };
+        var genres = genreCounts
+            .OrderByDescending(kv => kv.Value)
+            .ThenBy(kv =>
+            {
+                var idx = Array.IndexOf(preferredOrder, kv.Key);
+                return idx >= 0 ? idx : 99;
+            })
+            .Take(16)
+            .Select(kv => new { key = kv.Key, label = kv.Key, count = kv.Value })
+            .ToList();
+
+        var years = scoped
+            .Where(r => r.ReleaseYear.HasValue && r.ReleaseYear.Value > 1880)
+            .GroupBy(r => r.ReleaseYear!.Value)
+            .OrderByDescending(g => g.Key)
+            .Take(20)
+            .Select(g => new { year = g.Key, count = g.Count() })
+            .ToList();
+
+        return Ok(new { total = scoped.Count, workTypes = workTypeCounts, genres, years });
+    }
+
+    /// <summary>
+    /// Emby / Jellyfin / Netflix style grouped home shelves for the Poster Wall entry.
+    /// Dynamically omits empty shelves so every row has real posters.
+    /// </summary>
+    [HttpGet("shelves")]
+    public async Task<IActionResult> GetShelves(
+        [FromQuery] string? workType = null,
+        [FromQuery] int limitPerShelf = 12,
+        CancellationToken ct = default)
+    {
+        limitPerShelf = Math.Clamp(limitPerShelf, 4, 24);
+        var uid = GetUserId();
+        var admin = IsAdmin();
+
+        var baseQuery = BuildAccessibleWorksQuery(uid, admin);
+        if (!string.IsNullOrWhiteSpace(workType) && !string.Equals(workType, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            var wt = workType.Trim().ToLowerInvariant();
+            baseQuery = baseQuery.Where(w => w.WorkType == wt);
+        }
+
+        var allWorks = await baseQuery
+            .Include(w => w.Ratings)
+            .Include(w => w.ExternalIds)
+            .ToListAsync(ct);
+
+        double EffectiveScore(VideoWork w) => w.CompositeScore ?? w.DoubanScore ?? w.ImdbScore ?? w.TmdbScore ?? 0;
+
+        var shelfDefs = new List<(string Id, string Title, string? FilterWorkType, string? FilterGenre, double? MinScore, string SortBy, Func<VideoWork, bool> Predicate, Func<IEnumerable<VideoWork>, IEnumerable<VideoWork>> Order)>
+        {
+            ("high_score", "高分必看", null, null, 8.2, "composite",
+                w => EffectiveScore(w) >= 8.2,
+                seq => seq.OrderByDescending(EffectiveScore).ThenByDescending(w => w.ReleaseYear ?? 0).ThenBy(w => w.Id)),
+            ("latest", "最新上映", null, null, null, "year",
+                w => (w.ReleaseYear ?? 0) >= 2015,
+                seq => seq.OrderByDescending(w => w.ReleaseYear ?? 0).ThenByDescending(EffectiveScore).ThenBy(w => w.Id)),
+            ("genre_scifi", "科幻佳作", null, "科幻", null, "composite",
+                w => MatchesAnyGenre(SafeDeserializeList(w.GenresJson), ExpandGenreAliases("科幻")),
+                seq => seq.OrderByDescending(EffectiveScore).ThenBy(w => w.Id)),
+            ("genre_mystery", "悬疑烧脑", null, "悬疑", null, "composite",
+                w => MatchesAnyGenre(SafeDeserializeList(w.GenresJson), ExpandGenreAliases("悬疑")),
+                seq => seq.OrderByDescending(EffectiveScore).ThenBy(w => w.Id)),
+            ("genre_fantasy", "奇幻玄幻", null, "奇幻", null, "composite",
+                w => MatchesAnyGenre(SafeDeserializeList(w.GenresJson), ExpandGenreAliases("玄幻")),
+                seq => seq.OrderByDescending(EffectiveScore).ThenBy(w => w.Id)),
+            ("genre_action", "动作冒险", null, "动作", null, "composite",
+                w => MatchesAnyGenre(SafeDeserializeList(w.GenresJson), ExpandGenreAliases("动作")),
+                seq => seq.OrderByDescending(EffectiveScore).ThenBy(w => w.Id)),
+            ("genre_crime", "犯罪剧情", null, "犯罪", null, "composite",
+                w => MatchesAnyGenre(SafeDeserializeList(w.GenresJson), ExpandGenreAliases("犯罪")),
+                seq => seq.OrderByDescending(EffectiveScore).ThenBy(w => w.Id)),
+            ("genre_thriller", "惊悚震撼", null, "惊悚", null, "composite",
+                w => MatchesAnyGenre(SafeDeserializeList(w.GenresJson), ExpandGenreAliases("惊悚")),
+                seq => seq.OrderByDescending(EffectiveScore).ThenBy(w => w.Id)),
+            ("type_tv", "热门剧集", "tv", null, null, "composite",
+                w => w.WorkType == "tv",
+                seq => seq.OrderByDescending(EffectiveScore).ThenByDescending(w => w.ReleaseYear ?? 0).ThenBy(w => w.Id)),
+            ("type_anime", "精选动画", "anime", null, null, "composite",
+                w => w.WorkType == "anime" || MatchesAnyGenre(SafeDeserializeList(w.GenresJson), ExpandGenreAliases("动画")),
+                seq => seq.OrderByDescending(EffectiveScore).ThenBy(w => w.Id)),
+            ("type_doc", "人文纪录", "documentary", null, null, "composite",
+                w => w.WorkType == "documentary" || MatchesAnyGenre(SafeDeserializeList(w.GenresJson), ExpandGenreAliases("纪录")),
+                seq => seq.OrderByDescending(EffectiveScore).ThenBy(w => w.Id)),
+        };
+
+        var selectedRaw = new List<(string Id, string Title, string? FilterWorkType, string? FilterGenre, double? MinScore, string SortBy, int Total, List<VideoWork> Rows)>();
+        foreach (var def in shelfDefs)
+        {
+            if (!string.IsNullOrWhiteSpace(workType) && !string.Equals(workType, "all", StringComparison.OrdinalIgnoreCase) &&
+                def.Id.StartsWith("type_", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            var matched = allWorks.Where(def.Predicate).ToList();
+            if (matched.Count == 0) continue;
+            var picked = def.Order(matched).Take(limitPerShelf).ToList();
+            selectedRaw.Add((def.Id, def.Title, def.FilterWorkType, def.FilterGenre, def.MinScore, def.SortBy, matched.Count, picked));
+        }
+
+        // Batch-project unique works once (zero N+1 queries)
+        var uniqueWorks = selectedRaw.SelectMany(s => s.Rows).DistinctBy(w => w.Id).ToList();
+        var projectedList = await ProjectWorkSummariesAsync(uniqueWorks, uid, admin, ct);
+        var projectedById = uniqueWorks.Zip(projectedList).ToDictionary(p => p.First.Id, p => p.Second);
+
+        var shelves = selectedRaw.Select(s => new
+        {
+            id = s.Id,
+            title = s.Title,
+            workType = s.FilterWorkType,
+            genre = s.FilterGenre,
+            minScore = s.MinScore,
+            sortBy = s.SortBy,
+            totalCount = s.Total,
+            items = s.Rows.Select(r => projectedById[r.Id]).ToList()
+        }).ToList();
+
+        return Ok(new { shelves });
+    }
+
+    private IQueryable<VideoWork> BuildAccessibleWorksQuery(int uid, bool admin) =>
+        _db.VideoWorks
+            .AsNoTracking()
+            .Include(w => w.Ratings)
+            .Include(w => w.ExternalIds)
+            .Where(w => w.MatchStatus != "ignored")
+            .Where(w => admin || w.FileLinks.Any(l =>
+                l.MediaFile != null && !l.MediaFile.IsDeleted &&
+                (l.MediaFile.ScanSource == null || l.MediaFile.ScanSource.UserId == null || l.MediaFile.ScanSource.UserId == uid)));
+
+    private static IQueryable<VideoWork> ApplySort(IQueryable<VideoWork> query, string? sortBy, bool desc) =>
+        (sortBy?.ToLowerInvariant()) switch
         {
             "douban" => desc ? query.OrderByDescending(w => w.DoubanScore ?? -1).ThenBy(w => w.Id) : query.OrderBy(w => w.DoubanScore ?? 99).ThenBy(w => w.Id),
             "imdb" => desc ? query.OrderByDescending(w => w.ImdbScore ?? -1).ThenBy(w => w.Id) : query.OrderBy(w => w.ImdbScore ?? 99).ThenBy(w => w.Id),
@@ -118,7 +333,10 @@ public class VideoWorksController : ControllerBase
                       : query.OrderBy(w => w.CompositeScore ?? 99).ThenBy(w => w.Id)
         };
 
-        var rows = await query.Skip((page - 1) * pageSize).Take(pageSize).ToListAsync(ct);
+    private async Task<List<object>> ProjectWorkSummariesAsync(List<VideoWork> rows, int uid, bool admin, CancellationToken ct)
+    {
+        if (rows.Count == 0) return new List<object>();
+        var workIds = rows.Select(w => w.Id).ToList();
         var ownerKeys = rows.Select(w => $"work:{w.Id}").ToList();
         var artworks = await _db.MediaArtworkAssets
             .AsNoTracking()
@@ -126,12 +344,42 @@ public class VideoWorksController : ControllerBase
             .ToListAsync(ct);
         var artByKey = artworks.GroupBy(a => a.OwnerKey).ToDictionary(g => g.Key, g => g.ToList());
 
-        var items = rows.Select(w =>
+        var linkSummaries = await _db.VideoWorkFileLinks
+            .AsNoTracking()
+            .Where(l => workIds.Contains(l.VideoWorkId) &&
+                l.MediaFile != null && !l.MediaFile.IsDeleted &&
+                (admin || l.MediaFile.ScanSource == null || l.MediaFile.ScanSource.UserId == null || l.MediaFile.ScanSource.UserId == uid))
+            .Select(l => new
+            {
+                l.VideoWorkId,
+                l.MediaFileId,
+                l.ResolutionTag,
+                l.HdrTag,
+                l.IsPrimaryVersion,
+                l.EpisodeStart
+            })
+            .ToListAsync(ct);
+        var linksByWork = linkSummaries.GroupBy(l => l.VideoWorkId).ToDictionary(g => g.Key, g => g.ToList());
+
+        return rows.Select(w =>
         {
             artByKey.TryGetValue($"work:{w.Id}", out var arts);
+            linksByWork.TryGetValue(w.Id, out var wLinks);
             var poster = arts?.FirstOrDefault(a => a.ImageType == "POSTER");
             var backdrop = arts?.FirstOrDefault(a => a.ImageType == "BACKDROP");
-            return new
+            var primaryLink = wLinks?
+                .OrderByDescending(l => l.IsPrimaryVersion)
+                .ThenBy(l => l.EpisodeStart ?? int.MaxValue)
+                .FirstOrDefault();
+            var bestRes = wLinks?
+                .Select(l => l.ResolutionTag)
+                .FirstOrDefault(r => string.Equals(r, "4K", StringComparison.OrdinalIgnoreCase))
+                ?? wLinks?.Select(l => l.ResolutionTag).FirstOrDefault(r => !string.IsNullOrWhiteSpace(r));
+            var bestHdr = wLinks?.Select(l => l.HdrTag).FirstOrDefault(h => !string.IsNullOrWhiteSpace(h));
+            var summarySnippet = string.IsNullOrWhiteSpace(w.Summary)
+                ? null
+                : (w.Summary.Length <= 220 ? w.Summary : w.Summary.Substring(0, 220) + "…");
+            return (object)new
             {
                 w.Id,
                 w.WorkType,
@@ -140,19 +388,91 @@ public class VideoWorksController : ControllerBase
                 w.ReleaseYear,
                 w.RuntimeMinutes,
                 w.EpisodeCount,
+                Genres = SafeDeserializeList(w.GenresJson).Take(4).ToList(),
+                Summary = summarySnippet,
                 w.MatchStatus,
                 w.IsManualLocked,
                 w.DoubanScore,
                 w.ImdbScore,
                 w.TmdbScore,
                 w.CompositeScore,
+                LinkedFileCount = wLinks?.Count ?? 0,
+                FirstMediaFileId = primaryLink?.MediaFileId,
+                PrimaryResolutionTag = bestRes,
+                PrimaryHdrTag = bestHdr,
                 PosterUrl = BuildProxiedArtworkUrl(poster?.SourceUrl),
                 BackdropUrl = BuildProxiedArtworkUrl(backdrop?.SourceUrl),
                 Ratings = w.Ratings.Select(r => new { r.Provider, r.Score, r.MaxScore, r.VoteCount, r.SeasonNumber, r.ObservedAt })
             };
-        });
+        }).ToList();
+    }
 
-        return Ok(new { total, page, pageSize, items });
+    private static string[] ExpandGenreAliases(string genre)
+    {
+        var key = genre.Trim().ToLowerInvariant();
+        return key switch
+        {
+            "科幻" or "science fiction" or "sci-fi" => new[] { "科幻", "science fiction", "sci-fi", "sci-fi & fantasy" },
+            "悬疑" or "mystery" => new[] { "悬疑", "mystery" },
+            "玄幻" or "奇幻" or "仙侠" or "fantasy" => new[] { "玄幻", "奇幻", "仙侠", "fantasy", "sci-fi & fantasy" },
+            "动作" or "action" => new[] { "动作", "action", "action & adventure" },
+            "冒险" or "adventure" => new[] { "冒险", "adventure", "action & adventure" },
+            "惊悚" or "thriller" => new[] { "惊悚", "thriller" },
+            "犯罪" or "crime" => new[] { "犯罪", "crime" },
+            "剧情" or "drama" => new[] { "剧情", "drama" },
+            "喜剧" or "comedy" => new[] { "喜剧", "comedy" },
+            "爱情" or "romance" => new[] { "爱情", "romance" },
+            "动画" or "animation" => new[] { "动画", "animation" },
+            "纪录" or "纪录片" or "documentary" => new[] { "纪录", "纪录片", "documentary" },
+            "战争" or "war" => new[] { "战争", "war", "war & politics" },
+            "恐怖" or "horror" => new[] { "恐怖", "horror" },
+            "历史" or "history" => new[] { "历史", "history" },
+            "家庭" or "family" => new[] { "家庭", "family" },
+            "灾难" or "disaster" => new[] { "灾难", "disaster" },
+            _ => new[] { key }
+        };
+    }
+
+    private static string CanonicalizeGenreLabel(string raw)
+    {
+        var t = raw.Trim();
+        var lower = t.ToLowerInvariant();
+        return lower switch
+        {
+            "science fiction" or "sci-fi" => "科幻",
+            "mystery" => "悬疑",
+            "fantasy" or "奇幻" => "奇幻",
+            "sci-fi & fantasy" => "科幻奇幻",
+            "action & adventure" => "动作冒险",
+            "action" => "动作",
+            "adventure" => "冒险",
+            "thriller" => "惊悚",
+            "crime" => "犯罪",
+            "drama" => "剧情",
+            "comedy" => "喜剧",
+            "romance" => "爱情",
+            "animation" => "动画",
+            "documentary" or "纪录片" => "纪录",
+            "war" or "war & politics" => "战争",
+            "horror" => "恐怖",
+            "history" => "历史",
+            "family" => "家庭",
+            _ => t
+        };
+    }
+
+    private static bool MatchesAnyGenre(List<string> workGenres, string[] aliases)
+    {
+        if (workGenres.Count == 0 || aliases.Length == 0) return false;
+        foreach (var g in workGenres)
+        {
+            var gl = g.Trim().ToLowerInvariant();
+            foreach (var a in aliases)
+            {
+                if (gl == a || gl.Contains(a, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+        }
+        return false;
     }
 
     [HttpGet("{id:int}")]
@@ -170,16 +490,20 @@ public class VideoWorksController : ControllerBase
             .FirstOrDefaultAsync(w => w.Id == id, ct);
         if (work == null) return NotFound();
 
+        var seasonNumberById = work.Seasons.ToDictionary(s => s.Id, s => s.SeasonNumber);
         var accessibleLinks = work.FileLinks
             .Where(l => l.MediaFile != null && !l.MediaFile.IsDeleted &&
                 (admin || l.MediaFile.ScanSource == null || l.MediaFile.ScanSource.UserId == null || l.MediaFile.ScanSource.UserId == uid))
-            .OrderBy(l => l.EpisodeStart ?? int.MaxValue)
+            .OrderBy(l => l.SeasonId.HasValue && seasonNumberById.TryGetValue(l.SeasonId.Value, out var sn) ? sn : int.MaxValue)
+            .ThenBy(l => l.EpisodeStart ?? int.MaxValue)
             .ThenByDescending(l => l.IsPrimaryVersion)
+            .ThenBy(l => l.MediaFile?.FilePath ?? string.Empty, StringComparer.OrdinalIgnoreCase)
             .Select(l => new
             {
                 l.Id,
                 l.MediaFileId,
                 l.SeasonId,
+                SeasonNumber = l.SeasonId.HasValue && seasonNumberById.TryGetValue(l.SeasonId.Value, out var sn) ? (int?)sn : null,
                 l.EpisodeStart,
                 l.EpisodeEnd,
                 l.VersionLabel,
@@ -187,7 +511,14 @@ public class VideoWorksController : ControllerBase
                 l.HdrTag,
                 l.IsPrimaryVersion,
                 Title = l.MediaFile?.Title,
+                FileName = l.MediaFile?.FilePath != null ? Path.GetFileName(l.MediaFile.FilePath) : null,
+                FilePath = l.MediaFile?.FilePath,
                 SizeBytes = l.MediaFile?.SizeBytes,
+                DurationSeconds = l.MediaFile != null && l.MediaFile.Duration > TimeSpan.Zero ? (double?)l.MediaFile.Duration.TotalSeconds : null,
+                VideoCodec = l.MediaFile?.VideoCodec,
+                AudioCodec = l.MediaFile?.AudioCodec,
+                Width = l.MediaFile?.Width,
+                Height = l.MediaFile?.Height,
                 ParentPath = l.MediaFile?.ParentPath,
                 ScanSourceId = l.MediaFile?.ScanSourceId
             })
@@ -225,6 +556,9 @@ public class VideoWorksController : ControllerBase
             work.IsManualLocked,
             work.IsDegradedMetadata,
             work.CompositeScore,
+            Seasons = work.Seasons
+                .OrderBy(s => s.SeasonNumber)
+                .Select(s => new { s.Id, s.SeasonNumber, s.Title, s.ReleaseYear, s.EpisodeCount }),
             ExternalIds = work.ExternalIds.Select(e => new { e.Provider, e.ExternalId, e.SeasonNumber, e.CanonicalUrl }),
             Ratings = work.Ratings.Select(r => new { r.Provider, r.Score, r.MaxScore, r.VoteCount, r.SeasonNumber, r.EpisodeNumber, r.ObservedAt }),
             Artworks = artworks.Select(a => new { a.ImageType, a.SourceKind, Url = BuildProxiedArtworkUrl(a.SourceUrl), a.VersionTag }),
@@ -359,6 +693,21 @@ public class VideoWorksController : ControllerBase
         {
             return StatusCode((int)ex.StatusCode, new { error = ex.ErrorCode, message = ex.Message });
         }
+    }
+
+    public record ImportBatchRequest(List<VideoWorkImportItem> Works, bool DryRun = false, int DelayMs = 350);
+
+    [Authorize(Roles = "Admin")]
+    [HttpPost("admin/import-batch")]
+    public async Task<IActionResult> AdminImportBatch([FromBody] ImportBatchRequest req, CancellationToken ct)
+    {
+        if (req == null || req.Works == null || req.Works.Count == 0)
+            return BadRequest(new { error = "works_required" });
+        if (req.Works.Count > 500)
+            return BadRequest(new { error = "batch_too_large", message = "Max 500 works per import request" });
+
+        var result = await _metadataService.ImportBatchAsync(req.Works, req.DryRun, req.DelayMs, ct);
+        return Ok(result);
     }
 
     private static string? BuildProxiedArtworkUrl(string? sourceUrl) =>

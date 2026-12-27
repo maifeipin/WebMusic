@@ -131,6 +131,214 @@ public class VideoWorkMetadataIntegrationTests
         Assert.Equal("INVALID_PARAMETER", ex.ErrorCode);
     }
 
+    [Fact]
+    public async Task ImportBatch_LinksMultiVersionMovieAndTvSeasonsWithDerivedTags()
+    {
+        var (conn, db) = await CreateDbAsync();
+        await using var _ = conn;
+        await using var __ = db;
+
+        var src = new ScanSource { Id = 22, Name = "DSM918-Media", Path = "/mnt/media", UserId = 1 };
+        db.ScanSources.Add(src);
+        db.MediaFiles.AddRange(
+            new MediaFile
+            {
+                Id = 101,
+                ScanSourceId = 22,
+                FilePath = "sharedata/MOVIE/Matrix/The.Matrix.1999.2160p.DV.HEVC.mkv",
+                FileHash = "hash101",
+                ParentPath = "sharedata/MOVIE/Matrix",
+                Title = "The Matrix",
+                Width = 3840,
+                Height = 2160,
+                VideoCodec = "hevc",
+                SizeBytes = 32L * 1024 * 1024 * 1024,
+                MediaType = "video"
+            },
+            new MediaFile
+            {
+                Id = 102,
+                ScanSourceId = 22,
+                FilePath = "sharedata/MOVIE/Matrix/The.Matrix.1999.1080p.x264.mkv",
+                FileHash = "hash102",
+                ParentPath = "sharedata/MOVIE/Matrix",
+                Title = "The Matrix",
+                Width = 1920,
+                Height = 1080,
+                VideoCodec = "h264",
+                SizeBytes = 10L * 1024 * 1024 * 1024,
+                MediaType = "video"
+            },
+            new MediaFile
+            {
+                Id = 201,
+                ScanSourceId = 22,
+                FilePath = "hdsky/Breaking.Bad/Season 2/Breaking.Bad.S02E03.1080p.mkv",
+                FileHash = "hash201",
+                ParentPath = "hdsky/Breaking.Bad/Season 2",
+                Title = "Bit by a Dead Bee",
+                Width = 1920,
+                Height = 1080,
+                VideoCodec = "h264",
+                SizeBytes = 2L * 1024 * 1024 * 1024,
+                MediaType = "video"
+            });
+        await db.SaveChangesAsync();
+
+        var fakeGateway = new FakeGatewayClient();
+        var svc = new VideoWorkMetadataService(db, fakeGateway, NullLogger<VideoWorkMetadataService>.Instance);
+
+        // Movie multi-version import
+        fakeGateway.NextMetadata = new GatewayMetadataResponse
+        {
+            WorkType = "movie",
+            MediaType = "movie",
+            Title = "黑客帝国",
+            ExternalIds = new GatewayExternalIdsDto { ImdbId = "tt0133093", TmdbId = 603 },
+            Ratings = new() { new() { Provider = "imdb", Score = 8.7, VoteCount = 2_000_000 } }
+        };
+        var movieRes = await svc.ImportBatchAsync(new[]
+        {
+            new VideoWorkImportItem(Title: "The Matrix", ImdbId: "tt0133093", TmdbId: 603, MediaType: "movie", MediaFileIds: new() { 101, 102 })
+        }, dryRun: false, delayMs: 0);
+
+        Assert.Equal(1, movieRes.Succeeded);
+        Assert.Equal(2, movieRes.TotalLinkedFiles);
+        var movieLinks = await db.VideoWorkFileLinks.Where(l => l.VideoWorkId == movieRes.Items[0].WorkId).OrderBy(l => l.MediaFileId).ToListAsync();
+        Assert.Equal("4K", movieLinks[0].ResolutionTag);
+        Assert.Equal("DV", movieLinks[0].HdrTag);
+        Assert.Contains("HEVC", movieLinks[0].VersionLabel);
+        Assert.Equal("1080P", movieLinks[1].ResolutionTag);
+        Assert.Null(movieLinks[1].HdrTag);
+
+        // TV season & episode parsing
+        fakeGateway.NextMetadata = new GatewayMetadataResponse
+        {
+            WorkType = "tv",
+            MediaType = "tv",
+            Title = "绝命毒师",
+            ExternalIds = new GatewayExternalIdsDto { ImdbId = "tt0903747", TmdbId = 1396 },
+            Ratings = new() { new() { Provider = "imdb", Score = 9.5, VoteCount = 2_300_000 } }
+        };
+        var tvRes = await svc.ImportBatchAsync(new[]
+        {
+            new VideoWorkImportItem(Title: "Breaking Bad", ImdbId: "tt0903747", TmdbId: 1396, MediaType: "tv", WorkType: "tv", MediaFileIds: new() { 201 }),
+            new VideoWorkImportItem(Title: "Skipped Item")
+        }, dryRun: false, delayMs: 0);
+
+        Assert.Equal(1, tvRes.Succeeded);
+        Assert.Equal(1, tvRes.Skipped);
+        var tvWorkId = tvRes.Items[0].WorkId!.Value;
+        var season = await db.VideoWorkSeasons.SingleAsync(s => s.VideoWorkId == tvWorkId);
+        Assert.Equal(2, season.SeasonNumber);
+        var tvLink = await db.VideoWorkFileLinks.SingleAsync(l => l.VideoWorkId == tvWorkId);
+        Assert.Equal(season.Id, tvLink.SeasonId);
+        Assert.Equal(3, tvLink.EpisodeStart);
+    }
+
+    [Fact]
+    public async Task VideoWorksController_SupportsGenreAliasFilter_Facets_AndNonEmptyShelves()
+    {
+        var (conn, db) = await CreateDbAsync();
+        await using var _ = conn;
+        await using var __ = db;
+
+        db.VideoWorks.AddRange(
+            new VideoWork
+            {
+                Id = 1,
+                WorkType = "movie",
+                Title = "星际穿越",
+                SortTitle = "星际穿越",
+                ReleaseYear = 2014,
+                GenresJson = "[\"科幻\",\"剧情\"]",
+                ImdbScore = 8.7,
+                CompositeScore = 8.7,
+                MatchStatus = "manual_locked"
+            },
+            new VideoWork
+            {
+                Id = 2,
+                WorkType = "movie",
+                Title = "记忆碎片",
+                SortTitle = "记忆碎片",
+                ReleaseYear = 2000,
+                GenresJson = "[\"悬疑\",\"惊悚\"]",
+                ImdbScore = 8.4,
+                CompositeScore = 8.4,
+                MatchStatus = "manual_locked"
+            },
+            new VideoWork
+            {
+                Id = 3,
+                WorkType = "anime",
+                Title = "剑来",
+                SortTitle = "剑来",
+                ReleaseYear = 2024,
+                GenresJson = "[\"奇幻\",\"动画\"]",
+                ImdbScore = 8.3,
+                CompositeScore = 8.3,
+                MatchStatus = "manual_locked"
+            });
+        await db.SaveChangesAsync();
+
+        var controller = new WebMusic.Backend.Controllers.VideoWorksController(
+            db,
+            new FakeGatewayClient(),
+            new VideoWorkMetadataService(db, new FakeGatewayClient(), NullLogger<VideoWorkMetadataService>.Instance),
+            new DummyHttpClientFactory(),
+            NullLogger<WebMusic.Backend.Controllers.VideoWorksController>.Instance)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(
+                        new System.Security.Claims.ClaimsIdentity(new[]
+                        {
+                            new System.Security.Claims.Claim("sub", "1"),
+                            new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Role, "Admin")
+                        }, "test"))
+                }
+            }
+        };
+
+        var unescapedOpts = new System.Text.Json.JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
+        // 玄幻 aliases to 奇幻/Fantasy
+        var fantasyRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            await controller.ListWorks(genre: "玄幻"));
+        var fantasyJson = System.Text.Json.JsonSerializer.Serialize(fantasyRes.Value, unescapedOpts);
+        Assert.Contains("剑来", fantasyJson);
+        Assert.DoesNotContain("星际穿越", fantasyJson);
+
+        // Facets only returns populated genres
+        var facetsRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            await controller.GetFacets(workType: "movie"));
+        var facetsJson = System.Text.Json.JsonSerializer.Serialize(facetsRes.Value, unescapedOpts);
+        Assert.Contains("科幻", facetsJson);
+        Assert.Contains("悬疑", facetsJson);
+        Assert.DoesNotContain("纪录", facetsJson);
+
+        // Shelves omits empty shelves (e.g. no documentary rows)
+        var shelvesRes = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            await controller.GetShelves(limitPerShelf: 8));
+        var shelvesJson = System.Text.Json.JsonSerializer.Serialize(shelvesRes.Value, unescapedOpts);
+        Assert.Contains("high_score", shelvesJson);
+        Assert.Contains("genre_scifi", shelvesJson);
+        Assert.Contains("genre_mystery", shelvesJson);
+        Assert.Contains("genre_fantasy", shelvesJson);
+        Assert.DoesNotContain("type_doc", shelvesJson);
+    }
+
+    private sealed class DummyHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new();
+    }
+
     private sealed class FakeGatewayClient : IMetadataGatewayClient
     {
         public string BaseUrl => "http://10.67.89.105:8095";
