@@ -9,44 +9,68 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.maifeipin.webmusic.core.network.MediaArtworkLookupItemDto
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.network.VideoWorkFormatter
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoProgressStore
 import com.maifeipin.webmusic.core.player.VideoWatchRecord
-import com.maifeipin.webmusic.ui.theme.DarkSurface
+import com.maifeipin.webmusic.ui.components.CinemaDefaultLandscapeCover
+import com.maifeipin.webmusic.ui.components.applyTrustedBearerAuth
 import com.maifeipin.webmusic.ui.theme.GreenPrimary
 
 /**
- * 视频首页「继续观看」横向 16:9 卡片带（同剧集已聚合，支持动态 NEXT_UP 展示）。
+ * 手机「继续观看」横向 16:9 卡片带（已接入真实影视剧照/海报 + 受信任同源 Bearer 鉴权 + 影院默认封面）。
  */
 @Composable
 fun ContinueWatchingRow(
     records: List<VideoWatchRecord>,
     nextUpByMediaId: Map<Int, MediaFileDto>,
     activeServerUrl: String,
+    workArtworkByMediaId: Map<Int, MediaArtworkLookupItemDto> = emptyMap(),
+    authToken: String? = null,
+    onRequestArtworkForMediaIds: (Collection<Int>) -> Unit = {},
     onResumeRecord: (VideoWatchRecord, MediaFileDto?) -> Unit,
     onViewAllClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (records.isEmpty()) return
+
+    val context = LocalContext.current
+    val mediaIdsKey = remember(records, nextUpByMediaId) {
+        buildList {
+            for (rec in records) {
+                add(rec.mediaId)
+                nextUpByMediaId[rec.mediaId]?.id?.let { add(it) }
+            }
+        }.distinct()
+    }
+    LaunchedEffect(mediaIdsKey, activeServerUrl, authToken) {
+        if (mediaIdsKey.isNotEmpty() && !authToken.isNullOrBlank()) {
+            onRequestArtworkForMediaIds(mediaIdsKey)
+        }
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
@@ -59,7 +83,7 @@ fun ContinueWatchingRow(
             Text(
                 text = "继续观看",
                 color = Color.White,
-                fontSize = 15.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold
             )
             Row(
@@ -69,11 +93,11 @@ fun ContinueWatchingRow(
                     .clickable { onViewAllClick() }
                     .padding(horizontal = 4.dp, vertical = 2.dp)
             ) {
-                Text("全部", color = Color.Gray, fontSize = 12.sp)
+                Text("全部", color = Color(0xFF9EA6B2), fontSize = 12.sp)
                 Icon(
                     imageVector = Icons.Default.ChevronRight,
                     contentDescription = null,
-                    tint = Color.Gray,
+                    tint = Color(0xFF9EA6B2),
                     modifier = Modifier.size(16.dp)
                 )
             }
@@ -85,14 +109,21 @@ fun ContinueWatchingRow(
         ) {
             items(records, key = { "cw_${it.mediaId}" }) { rec ->
                 val dynamicNext = if (rec.status == PersistedWatchStatus.COMPLETED) nextUpByMediaId[rec.mediaId] else null
+                val targetId = dynamicNext?.id ?: rec.mediaId
                 val displayTitle = dynamicNext?.title ?: rec.title
                 val badge = VideoEpisodeSorter.extractEpisodeKey(
                     dynamicNext?.filePath ?: rec.filePath,
                     displayTitle
                 ).badge
-                val coverUrl = WebMusicNetwork.buildCoverUrl(activeServerUrl, dynamicNext?.coverArt ?: rec.coverArt)
+                val workArtwork = workArtworkByMediaId[targetId] ?: workArtworkByMediaId[rec.mediaId]
+                val coverUrl = remember(activeServerUrl, workArtwork, dynamicNext?.coverArt, rec.coverArt) {
+                    VideoWorkFormatter.resolveFullArtworkUrl(
+                        activeServerUrl,
+                        workArtwork?.preferredLandscapeArtwork()
+                    ) ?: WebMusicNetwork.buildCoverUrl(activeServerUrl, dynamicNext?.coverArt ?: rec.coverArt)
+                }
                 val statusLabel = when {
-                    dynamicNext != null -> "▶ 继续下一集"
+                    dynamicNext != null -> "继续下一集"
                     rec.status == PersistedWatchStatus.COMPLETED -> "✓ 已看完 · 重看"
                     rec.positionMs > 0L -> "已看 ${VideoProgressStore.formatPosition(rec.positionMs)}"
                     else -> "继续播放"
@@ -100,7 +131,7 @@ fun ContinueWatchingRow(
 
                 Column(
                     modifier = Modifier
-                        .width(164.dp)
+                        .width(172.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .clickable { onResumeRecord(rec, dynamicNext) }
                 ) {
@@ -109,15 +140,14 @@ fun ContinueWatchingRow(
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                Brush.linearGradient(
-                                    listOf(Color(0xFF232925), Color(0xFF151817))
-                                )
-                            )
                     ) {
                         if (!coverUrl.isNullOrBlank()) {
                             AsyncImage(
-                                model = coverUrl,
+                                model = ImageRequest.Builder(context)
+                                    .data(coverUrl)
+                                    .applyTrustedBearerAuth(coverUrl, activeServerUrl, authToken)
+                                    .crossfade(true)
+                                    .build(),
                                 contentDescription = displayTitle,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
@@ -125,16 +155,16 @@ fun ContinueWatchingRow(
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.25f))
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f))
+                                        )
+                                    )
                             )
                         } else {
-                            Icon(
-                                imageVector = Icons.Default.PlayCircleOutline,
-                                contentDescription = null,
-                                tint = GreenPrimary.copy(alpha = 0.8f),
-                                modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .size(34.dp)
+                            CinemaDefaultLandscapeCover(
+                                title = displayTitle,
+                                seed = targetId
                             )
                         }
 
@@ -158,7 +188,7 @@ fun ContinueWatchingRow(
 
                         if (rec.contextRecursive) {
                             Surface(
-                                color = GreenPrimary.copy(alpha = 0.85f),
+                                color = GreenPrimary.copy(alpha = 0.90f),
                                 shape = RoundedCornerShape(6.dp),
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
@@ -182,7 +212,7 @@ fun ContinueWatchingRow(
                                     .fillMaxWidth()
                                     .height(3.dp)
                                     .align(Alignment.BottomCenter)
-                                    .background(Color.White.copy(alpha = 0.2f))
+                                    .background(Color.White.copy(alpha = 0.24f))
                             ) {
                                 Box(
                                     modifier = Modifier
@@ -207,7 +237,7 @@ fun ContinueWatchingRow(
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         if (dynamicNext != null) {
                             Icon(

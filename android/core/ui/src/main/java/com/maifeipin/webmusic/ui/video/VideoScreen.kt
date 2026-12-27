@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.sp
 import com.maifeipin.webmusic.core.directory.DirectoryBrowserStateStore
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.TokenManager
+import com.maifeipin.webmusic.core.network.VideoWorkFormatter
 import com.maifeipin.webmusic.core.player.DisplayWatchStatus
 import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.core.player.PinnedVideoDirectory
@@ -62,6 +63,7 @@ import com.maifeipin.webmusic.ui.theme.GreenPrimary
 @Composable
 fun VideoTabContainer(
     viewModel: VideoViewModel,
+    videoWorkViewModel: VideoWorkViewModel? = null,
     directoryBrowserViewModel: DirectoryBrowserViewModel? = null,
     discoverViewModel: DiscoverViewModel? = null,
     tokenManager: TokenManager,
@@ -293,6 +295,11 @@ fun VideoTabContainer(
                                             records = viewModel.continueWatchingCards,
                                             nextUpByMediaId = viewModel.continueWatchingNextUp,
                                             activeServerUrl = tokenManager.activeServerUrl,
+                                            workArtworkByMediaId = videoWorkViewModel?.workArtworkByMediaId ?: emptyMap(),
+                                            authToken = tokenManager.token,
+                                            onRequestArtworkForMediaIds = { ids ->
+                                                videoWorkViewModel?.loadArtworkForMediaIds(ids)
+                                            },
                                             onResumeRecord = { rec, dynamicNext ->
                                                 val ctx = rec.toPlaybackContext()
                                                 val targetSong = dynamicNext ?: rec.toMediaFileDto()
@@ -416,6 +423,7 @@ fun VideoTabContainer(
                     VideoHomeTab.RECENT -> {
                         VideoRecentTab(
                             viewModel = viewModel,
+                            videoWorkViewModel = videoWorkViewModel,
                             tokenManager = tokenManager,
                             listState = homeRecentListState,
                             favoriteSongIds = favoriteSongIds,
@@ -1094,6 +1102,7 @@ private fun VideoAllListTab(
 @Composable
 private fun VideoRecentTab(
     viewModel: VideoViewModel,
+    videoWorkViewModel: VideoWorkViewModel? = null,
     tokenManager: TokenManager,
     listState: androidx.compose.foundation.lazy.LazyListState,
     favoriteSongIds: Set<Int>,
@@ -1104,6 +1113,16 @@ private fun VideoRecentTab(
     onMoreClick: (VideoWatchRecord) -> Unit
 ) {
     val context = LocalContext.current
+    val recentIds = remember(viewModel.watchRecords) {
+        viewModel.watchRecords.map { it.mediaId }.distinct()
+    }
+    LaunchedEffect(recentIds, tokenManager.activeServerUrl, tokenManager.token) {
+        if (recentIds.isNotEmpty() && !tokenManager.token.isNullOrBlank()) {
+            videoWorkViewModel?.loadArtworkForMediaIds(recentIds)
+        }
+    }
+    val artworkMap = videoWorkViewModel?.workArtworkByMediaId ?: emptyMap()
+
     if (viewModel.watchRecords.isEmpty()) {
         EmptyStateView(message = "暂无视频观看记录\n播放视频后将自动记录进度与所在目录")
         return
@@ -1129,6 +1148,12 @@ private fun VideoRecentTab(
             } else {
                 DisplayWatchStatus.IN_PROGRESS
             }
+            val artworkOverride = remember(tokenManager.activeServerUrl, artworkMap[rec.mediaId]) {
+                VideoWorkFormatter.resolveFullArtworkUrl(
+                    tokenManager.activeServerUrl,
+                    artworkMap[rec.mediaId]?.preferredLandscapeArtwork()
+                )
+            }
 
             VideoListItem(
                 video = dto,
@@ -1139,6 +1164,8 @@ private fun VideoRecentTab(
                 isDownloaded = isDownloaded,
                 downloadProgress = downloadProgress,
                 showDirectoryChip = true,
+                artworkOverrideUrl = artworkOverride,
+                authToken = tokenManager.token,
                 onClick = { onResumeRecord(rec) },
                 onDirectoryClick = { onOpenDirectory(rec) },
                 onMoreClick = { onMoreClick(rec) }

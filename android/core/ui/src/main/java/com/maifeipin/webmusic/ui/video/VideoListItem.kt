@@ -18,17 +18,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.player.DisplayWatchStatus
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoProgressStore
 import com.maifeipin.webmusic.core.player.VideoWatchRecord
+import com.maifeipin.webmusic.ui.components.CinemaDefaultLandscapeCover
+import com.maifeipin.webmusic.ui.components.applyTrustedBearerAuth
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import com.maifeipin.webmusic.ui.theme.DarkBackground
 import com.maifeipin.webmusic.ui.theme.DarkSurface
@@ -51,11 +55,14 @@ fun VideoListItem(
     downloadProgress: Float?,
     showDirectoryChip: Boolean = false,
     isHighlighted: Boolean = false,
+    artworkOverrideUrl: String? = null,
+    authToken: String? = null,
     onClick: () -> Unit,
     onDirectoryClick: (() -> Unit)? = null,
     onMoreClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val episodeBadge = remember(video.id, video.filePath, video.title) {
         VideoEpisodeSorter.extractEpisodeKey(video.filePath, video.title).badge
     }
@@ -71,8 +78,9 @@ fun VideoListItem(
     val sizeText = remember(video.id, video.sizeBytes) {
         formatVideoSize(video.sizeBytes)
     }
-    val coverUrl = remember(activeServerUrl, video.coverArt) {
-        WebMusicNetwork.buildCoverUrl(activeServerUrl, video.coverArt)
+    val coverUrl = remember(activeServerUrl, artworkOverrideUrl, video.coverArt) {
+        artworkOverrideUrl?.takeIf { it.isNotBlank() }
+            ?: WebMusicNetwork.buildCoverUrl(activeServerUrl, video.coverArt)
     }
     val dirLabel = remember(video.id, video.parentPath, video.filePath) {
         val dir = video.parentPath?.takeIf { it.isNotBlank() } ?: VideoEpisodeSorter.parentDirectoryOf(video.filePath)
@@ -111,7 +119,11 @@ fun VideoListItem(
             ) {
                 if (!coverUrl.isNullOrBlank()) {
                     AsyncImage(
-                        model = coverUrl,
+                        model = ImageRequest.Builder(context)
+                            .data(coverUrl)
+                            .applyTrustedBearerAuth(coverUrl, activeServerUrl, authToken)
+                            .crossfade(true)
+                            .build(),
                         contentDescription = video.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -121,26 +133,27 @@ fun VideoListItem(
                             .fillMaxSize()
                             .background(Color.Black.copy(alpha = 0.2f))
                     )
+                } else if (!episodeBadge.isNullOrBlank()) {
+                    CinemaDefaultLandscapeCover(
+                        title = video.title,
+                        seed = video.id,
+                        badgeSize = 0.dp,
+                        watermarkSize = 40.dp
+                    )
+                    Text(
+                        text = episodeBadge,
+                        color = if (displayStatus == DisplayWatchStatus.NEXT_UP || isHighlighted) GreenPrimary else Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.align(Alignment.Center)
+                    )
                 } else {
-                    // 无缩略图时的统一设计占位：集号居中或播放图标
-                    if (!episodeBadge.isNullOrBlank()) {
-                        Text(
-                            text = episodeBadge,
-                            color = if (displayStatus == DisplayWatchStatus.NEXT_UP || isHighlighted) GreenPrimary else Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.align(Alignment.Center)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.PlayCircleOutline,
-                            contentDescription = null,
-                            tint = GreenPrimary.copy(alpha = 0.85f),
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .size(26.dp)
-                        )
-                    }
+                    CinemaDefaultLandscapeCover(
+                        title = video.title,
+                        seed = video.id,
+                        badgeSize = 30.dp,
+                        watermarkSize = 40.dp
+                    )
                 }
 
                 // 左上角：有封面时叠集号，否则叠真实分辨率/封装徽章

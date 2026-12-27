@@ -83,14 +83,21 @@ import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.core.player.VideoPlaybackSource
 import com.maifeipin.webmusic.core.player.VideoProgressStore
 import com.maifeipin.webmusic.core.directory.DirectoryBrowserStateStore
+import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.ui.directory.DirectoryBrowserViewModel
 import com.maifeipin.webmusic.ui.directory.DirectoryContentViewMode
+import com.maifeipin.webmusic.ui.directory.DirectoryLocateRequest
 import com.maifeipin.webmusic.ui.directory.DirectoryMediaFilter
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import com.maifeipin.webmusic.ui.discover.DeferredDiscoverMediaTarget
 import com.maifeipin.webmusic.ui.discover.DiscoverDeferredPlaylistPlan
 import com.maifeipin.webmusic.ui.discover.DiscoverPlaylistPlanner
 import com.maifeipin.webmusic.ui.discover.DiscoverViewModel
+import com.maifeipin.webmusic.ui.video.MobilePersonWorksScreen
+import com.maifeipin.webmusic.ui.video.MobileVideoWorkDetailScreen
+import com.maifeipin.webmusic.ui.video.MobileVideoWorksScreen
+import com.maifeipin.webmusic.ui.video.MobileVideoWorksSearchOverlay
+import com.maifeipin.webmusic.ui.video.VideoHomeTab
 import com.maifeipin.webmusic.ui.video.VideoTabContainer
 import com.maifeipin.webmusic.ui.video.VideoViewModel
 import com.maifeipin.webmusic.ui.video.VideoWorkViewModel
@@ -222,6 +229,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
             MainAppScreen(
                 tokenManager = host.auth.tokenManager,
                 videoViewModel = host.library.videoViewModel,
+                videoWorkViewModel = host.library.videoWorkViewModel,
                 musicDirectoryViewModel = host.library.musicDirectoryViewModel,
                 directoryBrowserViewModel = host.library.directoryBrowserViewModel,
                 discoverViewModel = host.library.discoverViewModel,
@@ -865,6 +873,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
 fun MainAppScreen(
     tokenManager: TokenManager,
     videoViewModel: VideoViewModel,
+    videoWorkViewModel: VideoWorkViewModel? = null,
     musicDirectoryViewModel: MusicDirectoryViewModel,
     directoryBrowserViewModel: DirectoryBrowserViewModel? = null,
     discoverViewModel: DiscoverViewModel? = null,
@@ -962,12 +971,13 @@ fun MainAppScreen(
 
     val audioActiveFilterCount = listOfNotNull(audioSelectedQuality, audioSelectedFormat, audioSelectedGenre).size
 
-    // 阶段 2 三栏底部导航 + 二级页签持久化记忆
+    // 阶段 3.3E-Mobile 四栏底部导航 + 二级页签持久化记忆（影视 / 音乐 / 目录 / 我的）
     val navStateStore = remember(context) { MainNavStateStore.create(context) }
     val initialNav = remember(navStateStore) { navStateStore.load() }
     var selectedRootTab by remember { mutableStateOf(initialNav.rootTab) }
     var selectedMusicSubTab by remember { mutableStateOf(initialNav.musicSubTab) }
     var selectedMineSubTab by remember { mutableStateOf(initialNav.mineSubTab) }
+    var showVideoWorksSearch by remember { mutableStateOf(false) }
 
     fun selectRootTab(tab: RootTab) {
         selectedRootTab = tab
@@ -990,9 +1000,10 @@ fun MainAppScreen(
     var songForDetails by remember { mutableStateOf<MediaFileDto?>(null) }
     var songForDetailsIsImported by remember { mutableStateOf(false) }
 
-    // 视频模块绑定（随 serverUrl / username / token 切换自动隔离刷新，非视频页冷启动绝不预拉取网络接口）
+    // 视频与影视作品模块绑定（随 serverUrl / username / token 切换自动隔离刷新，仅在「目录」Tab 激活时预拉取目录/视频列表）
     LaunchedEffect(tokenManager.serverUrl, tokenManager.username, tokenManager.token) {
-        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedRootTab == RootTab.VIDEO))
+        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedRootTab == RootTab.DIRECTORIES))
+        videoWorkViewModel?.bind(tokenManager)
         musicDirectoryViewModel.bind(
             tokenManager,
             directoryTabActive = (selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.DIRECTORY)
@@ -1000,9 +1011,9 @@ fun MainAppScreen(
         directoryBrowserViewModel?.bind(tokenManager)
         discoverViewModel?.bind(tokenManager)
     }
-    // 仅在真正进入「视频」一级页时按需懒加载当前子页（目录/列表分别首次进入才拉取，音乐/我的页零视频请求）
+    // 仅在真正进入「目录」一级页时按需懒加载目录/列表（影视/音乐/我的页零冗余视频列表请求）
     LaunchedEffect(selectedRootTab, tokenManager.token) {
-        videoViewModel.onVideoTabActiveChanged(selectedRootTab == RootTab.VIDEO)
+        videoViewModel.onVideoTabActiveChanged(selectedRootTab == RootTab.DIRECTORIES)
     }
     // 仅在进入「音乐 → 目录」时按需懒加载音频根目录
     LaunchedEffect(selectedRootTab, selectedMusicSubTab, tokenManager.token) {
@@ -1559,8 +1570,9 @@ fun MainAppScreen(
                 title = {
                     Text(
                         text = when (selectedRootTab) {
+                            RootTab.VIDEO -> "影视"
                             RootTab.MUSIC -> "WebMusic"
-                            RootTab.VIDEO -> "视频"
+                            RootTab.DIRECTORIES -> "目录"
                             RootTab.MINE -> "我的"
                         },
                         fontWeight = FontWeight.Bold,
@@ -1568,6 +1580,15 @@ fun MainAppScreen(
                     )
                 },
                 actions = {
+                    if (selectedRootTab == RootTab.VIDEO && !tokenManager.token.isNullOrBlank() && videoWorkViewModel != null) {
+                        IconButton(onClick = { showVideoWorksSearch = true }) {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "搜索影视或人物",
+                                tint = Color.LightGray
+                            )
+                        }
+                    }
                     IconButton(onClick = { showLoginDialog = true }) {
                         Icon(
                             imageVector = if (selectedRootTab == RootTab.MINE) {
@@ -1624,6 +1645,7 @@ fun MainAppScreen(
                 MineSubTab.PLAYLISTS -> playlistsListState.isScrollInProgress
             }
             RootTab.VIDEO -> false
+            RootTab.DIRECTORIES -> false
         }
         LaunchedEffect(activeListScrolling) {
             if (activeListScrolling) {
@@ -1673,6 +1695,17 @@ fun MainAppScreen(
                 }
                 RootTab.VIDEO -> {
                     videoViewModel.refreshLocalStores(resolveNextUp = true)
+                    if (tokenManager.token != null) {
+                        if (favoriteSongIds.isEmpty()) loadFavoriteIds()
+                        videoWorkViewModel?.loadHeroWorksIfNeeded()
+                        videoWorkViewModel?.loadWallIfNeeded()
+                    }
+                }
+                RootTab.DIRECTORIES -> {
+                    videoViewModel.refreshLocalStores(resolveNextUp = true)
+                    if (tokenManager.token != null && favoriteSongIds.isEmpty()) {
+                        loadFavoriteIds()
+                    }
                 }
                 RootTab.MINE -> {
                     if (tokenManager.token != null) {
@@ -2223,8 +2256,39 @@ fun MainAppScreen(
                 }
 
                 RootTab.VIDEO -> {
+                    if (videoWorkViewModel != null) {
+                        MobileVideoWorksScreen(
+                            workVm = videoWorkViewModel,
+                            videoViewModel = videoViewModel,
+                            tokenManager = tokenManager,
+                            onOpenWorkDetail = { workId -> videoWorkViewModel.openWorkDetail(workId) },
+                            onResumeVideo = { rec, dynamicNext ->
+                                val ctx = rec.toPlaybackContext()
+                                val targetSong = dynamicNext ?: rec.toMediaFileDto()
+                                if (isPlaying) onPlayPauseClick()
+                                openVideo(
+                                    song = targetSong,
+                                    candidates = listOf(targetSong),
+                                    playbackContext = ctx,
+                                    startFromBeginning = (dynamicNext == null && rec.status == PersistedWatchStatus.COMPLETED)
+                                )
+                            },
+                            onViewAllRecent = {
+                                selectRootTab(RootTab.DIRECTORIES)
+                                videoViewModel.selectHomeTab(VideoHomeTab.RECENT)
+                            },
+                            onOpenDirectories = {
+                                selectRootTab(RootTab.DIRECTORIES)
+                                videoViewModel.selectHomeTab(VideoHomeTab.DIRECTORY)
+                            }
+                        )
+                    }
+                }
+
+                RootTab.DIRECTORIES -> {
                     VideoTabContainer(
                         viewModel = videoViewModel,
+                        videoWorkViewModel = videoWorkViewModel,
                         directoryBrowserViewModel = directoryBrowserViewModel,
                         discoverViewModel = discoverViewModel,
                         tokenManager = tokenManager,
@@ -2817,7 +2881,8 @@ fun MainAppScreen(
                 MineSubTab.PLAYLISTS -> loadPlaylists()
             }
         }
-        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedRootTab == RootTab.VIDEO))
+        videoViewModel.bind(tokenManager, isVideoTabActive = (selectedRootTab == RootTab.DIRECTORIES))
+        videoWorkViewModel?.bind(tokenManager)
         musicDirectoryViewModel.bind(
             tokenManager,
             directoryTabActive = (selectedRootTab == RootTab.MUSIC && selectedMusicSubTab == MusicSubTab.DIRECTORY)
@@ -2885,6 +2950,8 @@ fun MainAppScreen(
                 knownSongDetails.clear()
 
                 videoViewModel.onSessionCleared()
+                videoWorkViewModel?.onSessionCleared()
+                showVideoWorksSearch = false
                 musicDirectoryViewModel.onSessionCleared()
                 directoryBrowserViewModel?.onSessionCleared()
                 discoverViewModel?.onSessionCleared()
@@ -3062,6 +3129,74 @@ fun MainAppScreen(
         )
     }
 
+    // 手机端影视搜索 / 人物作品 / 作品详情全屏浮层（位于 Scaffold 之上、播放器之下）
+    if (showVideoWorksSearch && videoWorkViewModel != null) {
+        MobileVideoWorksSearchOverlay(
+            tokenManager = tokenManager,
+            isChildOverlayOpen = (videoWorkViewModel.activeWorkId != null || videoWorkViewModel.activePersonName != null || activeVideoSong != null),
+            onOpenWorkDetail = { workId -> videoWorkViewModel.openWorkDetail(workId) },
+            onOpenPerson = { person, role -> videoWorkViewModel.openPerson(person.name, role, person) },
+            onDismiss = { showVideoWorksSearch = false }
+        )
+    }
+
+    if (videoWorkViewModel?.activePersonName != null) {
+        MobilePersonWorksScreen(
+            workVm = videoWorkViewModel,
+            tokenManager = tokenManager,
+            isDetailOpen = (videoWorkViewModel.activeWorkId != null),
+            isPlayerOpen = (activeVideoSong != null),
+            onOpenWorkDetail = { workId -> videoWorkViewModel.openWorkDetail(workId) },
+            onDismiss = { videoWorkViewModel.dismissPerson() }
+        )
+    }
+
+    if (videoWorkViewModel?.activeWorkId != null) {
+        MobileVideoWorkDetailScreen(
+            workVm = videoWorkViewModel,
+            videoViewModel = videoViewModel,
+            tokenManager = tokenManager,
+            favoriteSongIds = favoriteSongIds,
+            isPlayerOpen = (activeVideoSong != null),
+            onToggleFavorite = { toggleFavorite(it) },
+            onPlayVideo = { mv, ctx, candidates, restart ->
+                if (isPlaying) onPlayPauseClick()
+                openVideo(
+                    song = mv,
+                    candidates = candidates,
+                    playbackContext = ctx,
+                    startFromBeginning = restart
+                )
+            },
+            onOpenPerson = { name, role -> videoWorkViewModel.openPerson(name, role) },
+            onLocateDirectory = { ref, highlightMediaId ->
+                showVideoWorksSearch = false
+                videoWorkViewModel.dismissPerson()
+                videoWorkViewModel.dismissWorkDetail()
+                selectRootTab(RootTab.DIRECTORIES)
+                videoViewModel.selectHomeTab(VideoHomeTab.DIRECTORY)
+                val sess = directoryBrowserViewModel?.sessionFor(
+                    scopeId = DirectoryBrowserStateStore.SCOPE_MOBILE_VIDEO,
+                    defaultFilter = DirectoryMediaFilter.ALL,
+                    defaultViewMode = DirectoryContentViewMode.LIST,
+                    autoSelectDefaultSource = false
+                )
+                if (sess != null) {
+                    sess.revealAndSelectDirectory(
+                        DirectoryLocateRequest(
+                            targetRef = ref,
+                            highlightMediaId = highlightMediaId,
+                            mediaFilter = DirectoryMediaFilter.ALL
+                        )
+                    )
+                } else {
+                    videoViewModel.openDirectory(ref = ref, highlightMediaId = highlightMediaId)
+                }
+            },
+            onDismiss = { videoWorkViewModel.dismissWorkDetail() }
+        )
+    }
+
     // 全屏 MV 视频播放器
     // 播放器是 Activity 窗口内的一层全屏浮层（不是独立 Dialog 窗口）：
     // Dialog 窗口会被系统 inset 收窄，导致全屏仍有大黑边，详见 VideoPlayerDialog 注释
@@ -3146,7 +3281,9 @@ fun MainAppScreen(
                     handleMobileDiscoverProgressHeartbeat()
                 },
                 onWatchCompletionChanged = {
-                    videoViewModel.refreshLocalStores(resolveNextUp = (selectedRootTab == RootTab.VIDEO))
+                    videoViewModel.refreshLocalStores(
+                        resolveNextUp = (selectedRootTab == RootTab.VIDEO || selectedRootTab == RootTab.DIRECTORIES)
+                    )
                 },
                 onDismiss = {
                     flushMobileDiscoverExit()
@@ -3157,7 +3294,9 @@ fun MainAppScreen(
                     activeVideoPlaylist = emptyList()
                     activeVideoContext = null
                     activeVideoStartFromBeginning = false
-                    videoViewModel.refreshLocalStores(resolveNextUp = (selectedRootTab == RootTab.VIDEO))
+                    videoViewModel.refreshLocalStores(
+                        resolveNextUp = (selectedRootTab == RootTab.VIDEO || selectedRootTab == RootTab.DIRECTORIES)
+                    )
                 }
             )
         }
