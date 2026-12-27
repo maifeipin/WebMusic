@@ -543,6 +543,32 @@ public class VideoWorkMetadataIntegrationTests
         Assert.Equal(1, secondLink.TotalLinkedFiles);
     }
 
+    [Fact]
+    public void ComputeBayesianCompositeScore_DemotesLowVoteTmdb10_PreservesClassics()
+    {
+        // 熊出没之怪兽计划: TMDB 10.0 with only 1 vote
+        var lowVote = VideoWorkMetadataService.ComputeBayesianCompositeScore(null, null, null, null, 10.0, 1);
+        Assert.NotNull(lowVote);
+        Assert.InRange(lowVote!.Value, 7.0, 7.3);
+
+        // 绝命毒师: IMDb 9.5 (2.7M) + TMDB 9.0 (19k)
+        var breakingBad = VideoWorkMetadataService.ComputeBayesianCompositeScore(null, null, 9.5, 2_719_811, 9.0, 19_413);
+        Assert.NotNull(breakingBad);
+        Assert.InRange(breakingBad!.Value, 9.3, 9.4);
+
+        // 肖申克的救赎: IMDb 9.3 (3.27M) + TMDB 8.7 (32k)
+        var shawshank = VideoWorkMetadataService.ComputeBayesianCompositeScore(null, null, 9.3, 3_278_123, 8.7, 32_213);
+        Assert.NotNull(shawshank);
+        Assert.InRange(shawshank!.Value, 9.1, 9.2);
+
+        // 大明王朝1566: IMDb 9.1 (645) + TMDB 9.6 (39) stays high!
+        var ming = VideoWorkMetadataService.ComputeBayesianCompositeScore(null, null, 9.1, 645, 9.6, 39);
+        Assert.NotNull(ming);
+        Assert.True(ming!.Value > 8.6 && ming.Value < breakingBad.Value);
+
+        Assert.True(breakingBad > shawshank && shawshank > ming && ming > lowVote);
+    }
+
     private sealed class DummyHttpClientFactory : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => new();

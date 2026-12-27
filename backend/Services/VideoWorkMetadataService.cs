@@ -766,19 +766,61 @@ public class VideoWorkMetadataService
         work.TmdbScore = tmdb?.Score;
         work.TmdbVotes = tmdb?.VoteCount;
 
+        work.CompositeScore = ComputeBayesianCompositeScore(
+            douban?.Score, douban?.VoteCount,
+            imdb?.Score, imdb?.VoteCount,
+            tmdb?.Score, tmdb?.VoteCount);
+    }
+
+    /// <summary>
+    /// IMDb-style Bayesian weighted composite score so single-digit-vote TMDB 10.0 entries
+    /// never outrank classics with millions of votes. Raw provider scores remain untouched.
+    /// </summary>
+    internal static double? ComputeBayesianCompositeScore(
+        double? doubanScore, long? doubanVotes,
+        double? imdbScore, long? imdbVotes,
+        double? tmdbScore, long? tmdbVotes)
+    {
         var weighted = new List<(double Score, double Weight)>();
-        if (douban != null) weighted.Add((douban.Score, 0.50));
-        if (imdb != null) weighted.Add((imdb.Score, 0.35));
-        if (tmdb != null) weighted.Add((tmdb.Score, 0.15));
-        if (weighted.Count == 0)
+        if (doubanScore.HasValue && doubanScore.Value > 0) weighted.Add((doubanScore.Value, 0.50));
+        if (imdbScore.HasValue && imdbScore.Value > 0) weighted.Add((imdbScore.Value, 0.35));
+        if (tmdbScore.HasValue && tmdbScore.Value > 0) weighted.Add((tmdbScore.Value, 0.15));
+        if (weighted.Count == 0) return null;
+
+        var weightSum = weighted.Sum(x => x.Weight);
+        var rawAvg = weighted.Sum(x => x.Score * x.Weight) / weightSum;
+
+        // If no vote counts are recorded at all (legacy tests/data), fall back to raw weighted average
+        var hasAnyVote = (doubanVotes.HasValue && doubanVotes.Value > 0)
+            || (imdbVotes.HasValue && imdbVotes.Value > 0)
+            || (tmdbVotes.HasValue && tmdbVotes.Value > 0);
+        if (!hasAnyVote)
         {
-            work.CompositeScore = null;
+            return Math.Round(rawAvg, 2);
         }
-        else
+
+        const double priorMean = 7.0;
+        const double minConfidenceVotes = 300.0;
+        var effectiveVotes = (double)(doubanVotes ?? 0)
+            + (double)(imdbVotes ?? 0)
+            + (double)(tmdbVotes ?? 0) * 10.0;
+
+        var bayesian = (effectiveVotes / (effectiveVotes + minConfidenceVotes)) * rawAvg
+            + (minConfidenceVotes / (effectiveVotes + minConfidenceVotes)) * priorMean;
+        return Math.Round(bayesian, 2);
+    }
+
+    public async Task<int> RecomputeAllCompositeScoresAsync(CancellationToken ct = default)
+    {
+        var works = await _db.VideoWorks
+            .Include(w => w.Ratings)
+            .ToListAsync(ct);
+        foreach (var w in works)
         {
-            var weightSum = weighted.Sum(x => x.Weight);
-            work.CompositeScore = Math.Round(weighted.Sum(x => x.Score * x.Weight) / weightSum, 2);
+            RecomputeDenormalizedRatings(w);
         }
+        await _db.SaveChangesAsync(ct);
+        return works.Count;
     }
 
     private async Task UpsertArtworksAsync(int workId, List<GatewayArtworkDto> artworks, DateTime now, CancellationToken ct)

@@ -976,6 +976,19 @@ if (args.Contains("import-video-works", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
+// Recompute Bayesian composite scores locally from existing VideoWorkRatings (0 external requests)
+if (args.Contains("recompute-video-scores", StringComparer.OrdinalIgnoreCase))
+{
+    using var scoreScope = app.Services.CreateScope();
+    var db = scoreScope.ServiceProvider.GetRequiredService<AppDbContext>();
+    if (db.Database.IsSqlite()) db.Database.EnsureCreated();
+    else db.Database.Migrate();
+    var svc = scoreScope.ServiceProvider.GetRequiredService<WebMusic.Backend.Services.VideoWorkMetadataService>();
+    var updated = await svc.RecomputeAllCompositeScoresAsync();
+    Console.WriteLine($"Recomputed Bayesian composite scores for {updated} VideoWorks.");
+    return;
+}
+
 // Database Migration
 using (var scope = app.Services.CreateScope())
 {
