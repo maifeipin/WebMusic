@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.material.icons.Icons
@@ -140,12 +141,28 @@ fun TvPersonWorksScreen(
                 verticalArrangement = Arrangement.spacedBy(layout.itemSpacingDp.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                itemsIndexed(works, key = { _, w -> "pw_${w.id}" }) { _, work ->
+                itemsIndexed(works, key = { _, w -> "pw_${w.id}" }) { idx, work ->
                     TvWorkPosterCard(
                         work = work,
                         serverUrl = host.auth.activeServerUrl,
+                        onFocused = {
+                            if (idx >= works.size - cols * 2 && workVm.personError == null) {
+                                workVm.loadMorePersonWorks()
+                            }
+                        },
                         onClick = { onOpenWorkDetail(work.id) }
                     )
+                }
+                if (works.size < workVm.personTotalWorks) {
+                    item(span = { GridItemSpan(cols) }, key = "pw_load_more") {
+                        TvPagingFooterButton(
+                            isLoading = workVm.isPersonLoadingMore,
+                            error = workVm.personError,
+                            loaded = works.size,
+                            total = workVm.personTotalWorks,
+                            onLoadMore = { workVm.loadMorePersonWorks() }
+                        )
+                    }
                 }
             }
         }

@@ -103,6 +103,7 @@ interface WebMusicApi {
         @Query("genre") genre: String? = null,
         @Query("person") person: String? = null,
         @Query("role") role: String? = null,
+        @Query("exactPerson") exactPerson: Boolean? = null,
         @Query("country") country: String? = null,
         @Query("decade") decade: Int? = null,
         @Query("tag") tag: String? = null,

@@ -91,4 +91,72 @@ class VideoWorkFormatterTest {
         assertEquals(20, VideoWorkFormatter.pickPrimaryLink(listOf(a, b))?.mediaFileId)
         assertEquals(10, VideoWorkFormatter.pickPrimaryLink(listOf(a))?.mediaFileId)
     }
+
+    @Test
+    fun buildSeasonFilters_exposesAllSpecialSeasonsAndUnseasoned() {
+        val links = listOf(
+            VideoWorkFileLinkDto(id = 1, mediaFileId = 1, seasonNumber = 0, episodeStart = 1),
+            VideoWorkFileLinkDto(id = 2, mediaFileId = 2, seasonNumber = 1, episodeStart = 1),
+            VideoWorkFileLinkDto(id = 3, mediaFileId = 3, seasonNumber = 2, episodeStart = 1),
+            VideoWorkFileLinkDto(id = 4, mediaFileId = 4, seasonNumber = null, episodeStart = 5)
+        )
+        val filters = VideoWorkEpisodeSelectionHelper.buildSeasonFilters(links)
+        assertEquals(
+            listOf("全部剧集", "特别篇", "第 1 季", "第 2 季", "未分季"),
+            filters.map { it.label }
+        )
+        assertEquals(4, filters.first().let { f -> links.count { f.matches(it) } })
+        assertEquals(1, filters.last().let { f -> links.count { f.matches(it) } })
+    }
+
+    @Test
+    fun resolveResumePlan_alignsSeasonToResumeTarget_AndUsesNextUpAfterCompletion() {
+        val links = listOf(
+            VideoWorkFileLinkDto(id = 1, mediaFileId = 101, seasonNumber = 1, episodeStart = 1),
+            VideoWorkFileLinkDto(id = 2, mediaFileId = 102, seasonNumber = 1, episodeStart = 2),
+            VideoWorkFileLinkDto(id = 3, mediaFileId = 103, seasonNumber = 2, episodeStart = 1),
+            VideoWorkFileLinkDto(id = 4, mediaFileId = 104, seasonNumber = null, episodeStart = 99)
+        )
+
+        // 1) In-progress S02E01 -> selects Season(2)
+        val inProg = VideoWorkEpisodeSelectionHelper.resolveResumePlan(
+            links,
+            mapOf(103 to WorkEpisodeWatchHint(positionMs = 60_000L, isCompleted = false, watchedAtMs = 500L)),
+            isEpisodic = true
+        )
+        assertEquals(103, inProg.targetLink?.mediaFileId)
+        assertEquals("s_2", inProg.initialSeasonFilter.key)
+        assertEquals(true, inProg.isInProgress)
+
+        // 2) Completed S01E02 -> NEXT_UP advances to S02E01 and selects Season(2)
+        val nextUp = VideoWorkEpisodeSelectionHelper.resolveResumePlan(
+            links,
+            mapOf(
+                101 to WorkEpisodeWatchHint(positionMs = 1000L, isCompleted = true, watchedAtMs = 100L),
+                102 to WorkEpisodeWatchHint(positionMs = 1000L, isCompleted = true, watchedAtMs = 200L)
+            ),
+            isEpisodic = true
+        )
+        assertEquals(103, nextUp.targetLink?.mediaFileId)
+        assertEquals("s_2", nextUp.initialSeasonFilter.key)
+        assertEquals(true, nextUp.isNextUp)
+
+        // 3) Completed S02E01 -> NEXT_UP advances to unseasoned #104 and selects Unseasoned
+        val unseasonedNext = VideoWorkEpisodeSelectionHelper.resolveResumePlan(
+            links,
+            mapOf(103 to WorkEpisodeWatchHint(positionMs = 1000L, isCompleted = true, watchedAtMs = 300L)),
+            isEpisodic = true
+        )
+        assertEquals(104, unseasonedNext.targetLink?.mediaFileId)
+        assertEquals("unseasoned", unseasonedNext.initialSeasonFilter.key)
+
+        // 4) All completed -> restarts first link
+        val allDone = VideoWorkEpisodeSelectionHelper.resolveResumePlan(
+            links,
+            links.associate { it.mediaFileId to WorkEpisodeWatchHint(1000L, true, 100L) },
+            isEpisodic = true
+        )
+        assertEquals(101, allDone.targetLink?.mediaFileId)
+        assertEquals(true, allDone.allCompleted)
+    }
 }

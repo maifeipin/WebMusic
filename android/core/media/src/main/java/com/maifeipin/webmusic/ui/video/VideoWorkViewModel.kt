@@ -36,6 +36,7 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
 
     companion object {
         const val WALL_PAGE_SIZE = 36
+        const val PERSON_PAGE_SIZE = 40
         const val HERO_LIMIT = 8
         const val SHELF_PREVIEW_LIMIT = 12
     }
@@ -107,7 +108,11 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
         private set
     var personTotalWorks by mutableIntStateOf(0)
         private set
+    var personPage by mutableIntStateOf(1)
+        private set
     var isPersonLoading by mutableStateOf(false)
+        private set
+    var isPersonLoadingMore by mutableStateOf(false)
         private set
     var personError by mutableStateOf<String?>(null)
         private set
@@ -552,9 +557,55 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
         activePersonRole = PersonRoleFilter.ALL
         personWorks = emptyList()
         personTotalWorks = 0
+        personPage = 1
         isPersonLoading = false
+        isPersonLoadingMore = false
         personError = null
         activePersonProfile = null
+    }
+
+    fun loadMorePersonWorks() {
+        val tm = tokenManager ?: return
+        val name = activePersonName ?: return
+        if (tm.token.isNullOrBlank()) return
+        if (isPersonLoading || isPersonLoadingMore || personWorks.size >= personTotalWorks) return
+        val role = activePersonRole
+        val nextPage = personPage + 1
+        val version = personQueryVersion
+        personJob = viewModelScope.launch {
+            isPersonLoadingMore = true
+            personError = null
+            try {
+                val api = WebMusicNetwork.createApi(tm)
+                val resp = withContext(Dispatchers.IO) {
+                    api.getVideoWorks(
+                        person = name,
+                        role = role.apiValue,
+                        exactPerson = true,
+                        sortBy = VideoWorkSortOption.COMPOSITE.apiSortBy,
+                        sortDirection = "desc",
+                        page = nextPage,
+                        pageSize = PERSON_PAGE_SIZE
+                    )
+                }
+                if (isActive && version == personQueryVersion) {
+                    val existing = personWorks.mapTo(HashSet()) { it.id }
+                    personWorks = personWorks + resp.items.filter { existing.add(it.id) }
+                    personTotalWorks = resp.total
+                    personPage = resp.page
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isActive && version == personQueryVersion) {
+                    personError = "加载更多作品失败：${e.message ?: "请重试"}"
+                }
+            } finally {
+                if (isActive && version == personQueryVersion) {
+                    isPersonLoadingMore = false
+                }
+            }
+        }
     }
 
     private fun loadPersonWorks(name: String, role: PersonRoleFilter) {
@@ -564,8 +615,10 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
         val version = ++personQueryVersion
         personWorks = emptyList()
         personTotalWorks = 0
+        personPage = 1
         personError = null
         isPersonLoading = true
+        isPersonLoadingMore = false
         personJob = viewModelScope.launch {
             try {
                 val api = WebMusicNetwork.createApi(tm)
@@ -573,15 +626,17 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
                     api.getVideoWorks(
                         person = name,
                         role = role.apiValue,
+                        exactPerson = true,
                         sortBy = VideoWorkSortOption.COMPOSITE.apiSortBy,
                         sortDirection = "desc",
                         page = 1,
-                        pageSize = 60
+                        pageSize = PERSON_PAGE_SIZE
                     )
                 }
                 if (isActive && version == personQueryVersion) {
                     personWorks = resp.items
                     personTotalWorks = resp.total
+                    personPage = resp.page
                 }
             } catch (e: CancellationException) {
                 throw e

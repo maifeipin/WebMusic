@@ -359,3 +359,152 @@ object VideoWorkFormatter {
             .sortedBy { order[it.provider.lowercase(Locale.US)] ?: 9 }
     }
 }
+
+/**
+ * 剧集选季筛选芯片模型：完整覆盖「全部剧集 / 特别篇 (0) / 第 1..N 季 / 未分季 (null)」，
+ * 杜绝混合分季作品（如《米奇妙妙屋》118 集未分季、《汪汪队》104 集未分季）出现选集不可见问题。
+ */
+sealed class VideoWorkSeasonFilter(val key: String, val label: String) {
+    data object All : VideoWorkSeasonFilter("all", "全部剧集")
+    data class Season(val number: Int) : VideoWorkSeasonFilter(
+        key = "s_$number",
+        label = if (number == 0) "特别篇" else "第 $number 季"
+    )
+    data object Unseasoned : VideoWorkSeasonFilter("unseasoned", "未分季")
+
+    fun matches(link: VideoWorkFileLinkDto): Boolean = when (this) {
+        All -> true
+        is Season -> link.seasonNumber == number
+        Unseasoned -> link.seasonNumber == null
+    }
+}
+
+/** 轻量跨模块播放进度提示（隔离 :core:model 与 :core:database）。 */
+data class WorkEpisodeWatchHint(
+    val positionMs: Long,
+    val isCompleted: Boolean,
+    val watchedAtMs: Long
+)
+
+data class WorkResumePlan(
+    val targetLink: VideoWorkFileLinkDto?,
+    val initialSeasonFilter: VideoWorkSeasonFilter,
+    val isNextUp: Boolean,
+    val isInProgress: Boolean,
+    val allCompleted: Boolean
+)
+
+object VideoWorkEpisodeSelectionHelper {
+    /**
+     * 生成完整分季筛选列表：仅当存在多种分季状态（如多季、含特别篇、或混有未分季文件）时返回「全部剧集 + 各季 + 未分季」。
+     */
+    fun buildSeasonFilters(links: List<VideoWorkFileLinkDto>): List<VideoWorkSeasonFilter> {
+        if (links.isEmpty()) return emptyList()
+        val distinctSeasons = links.mapNotNull { it.seasonNumber }.distinct().sorted()
+        val hasUnseasoned = links.any { it.seasonNumber == null }
+        val buckets = distinctSeasons.size + (if (hasUnseasoned) 1 else 0)
+        if (buckets <= 1) {
+            return when {
+                distinctSeasons.size == 1 -> listOf(VideoWorkSeasonFilter.Season(distinctSeasons[0]))
+                else -> emptyList()
+            }
+        }
+        return buildList {
+            add(VideoWorkSeasonFilter.All)
+            for (sn in distinctSeasons) {
+                add(VideoWorkSeasonFilter.Season(sn))
+            }
+            if (hasUnseasoned) {
+                add(VideoWorkSeasonFilter.Unseasoned)
+            }
+        }
+    }
+
+    /**
+     * 统一解析作品详情的续播目标与默认选中季（复用 NEXT_UP 语义）：
+     * 1. 若存在「未看完且已观看 >0ms」的剧集，优先续播最近观看到的那一集；
+     * 2. 否则若存在「已看完」的剧集，自动推进到紧随其后的下一集（NEXT_UP）；
+     * 3. 若全部已看完，回到第 1 集并标记 allCompleted=true；
+     * 4. 默认选中季自动对齐 targetLink 所在季（未分季则选「未分季」，杜绝跨季错位）。
+     */
+    fun resolveResumePlan(
+        links: List<VideoWorkFileLinkDto>,
+        watchByMediaId: Map<Int, WorkEpisodeWatchHint>,
+        isEpisodic: Boolean
+    ): WorkResumePlan {
+        if (links.isEmpty()) {
+            return WorkResumePlan(null, VideoWorkSeasonFilter.All, false, false, false)
+        }
+        val filters = buildSeasonFilters(links)
+
+        fun seasonFilterFor(link: VideoWorkFileLinkDto?): VideoWorkSeasonFilter {
+            if (!isEpisodic || filters.isEmpty() || link == null) return filters.firstOrNull() ?: VideoWorkSeasonFilter.All
+            val targetFilter = link.seasonNumber?.let { VideoWorkSeasonFilter.Season(it) } ?: VideoWorkSeasonFilter.Unseasoned
+            return if (filters.any { it.key == targetFilter.key }) targetFilter else VideoWorkSeasonFilter.All
+        }
+
+        if (!isEpisodic) {
+            val inProgress = links
+                .mapNotNull { l -> watchByMediaId[l.mediaFileId]?.takeIf { it.positionMs > 0L && !it.isCompleted }?.let { l to it } }
+                .maxByOrNull { it.second.watchedAtMs }?.first
+            val primary = inProgress ?: VideoWorkFormatter.pickPrimaryLink(links)
+            val hint = primary?.let { watchByMediaId[it.mediaFileId] }
+            return WorkResumePlan(
+                targetLink = primary,
+                initialSeasonFilter = VideoWorkSeasonFilter.All,
+                isNextUp = false,
+                isInProgress = hint != null && hint.positionMs > 0L && !hint.isCompleted,
+                allCompleted = links.all { watchByMediaId[it.mediaFileId]?.isCompleted == true }
+            )
+        }
+
+        val inProgress = links
+            .mapNotNull { l -> watchByMediaId[l.mediaFileId]?.takeIf { it.positionMs > 0L && !it.isCompleted }?.let { l to it } }
+            .maxByOrNull { it.second.watchedAtMs }?.first
+        if (inProgress != null) {
+            return WorkResumePlan(
+                targetLink = inProgress,
+                initialSeasonFilter = seasonFilterFor(inProgress),
+                isNextUp = false,
+                isInProgress = true,
+                allCompleted = false
+            )
+        }
+
+        val lastCompleted = links.withIndex()
+            .mapNotNull { (idx, l) -> watchByMediaId[l.mediaFileId]?.takeIf { it.isCompleted }?.let { Triple(idx, l, it) } }
+            .maxByOrNull { it.third.watchedAtMs }
+        if (lastCompleted != null) {
+            val nextAfter = links.drop(lastCompleted.first + 1)
+                .firstOrNull { watchByMediaId[it.mediaFileId]?.isCompleted != true }
+            val fallbackUnwatched = nextAfter ?: links.firstOrNull { watchByMediaId[it.mediaFileId]?.isCompleted != true }
+            return if (fallbackUnwatched != null) {
+                WorkResumePlan(
+                    targetLink = fallbackUnwatched,
+                    initialSeasonFilter = seasonFilterFor(fallbackUnwatched),
+                    isNextUp = true,
+                    isInProgress = false,
+                    allCompleted = false
+                )
+            } else {
+                val first = links.first()
+                WorkResumePlan(
+                    targetLink = first,
+                    initialSeasonFilter = seasonFilterFor(first),
+                    isNextUp = false,
+                    isInProgress = false,
+                    allCompleted = true
+                )
+            }
+        }
+
+        val first = VideoWorkFormatter.pickPrimaryLink(links) ?: links.first()
+        return WorkResumePlan(
+            targetLink = first,
+            initialSeasonFilter = seasonFilterFor(first),
+            isNextUp = false,
+            isInProgress = false,
+            allCompleted = false
+        )
+    }
+}

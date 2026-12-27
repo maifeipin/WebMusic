@@ -56,11 +56,16 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.maifeipin.webmusic.core.network.PersonRoleFilter
 import com.maifeipin.webmusic.core.network.VideoWorkDetailDto
+import com.maifeipin.webmusic.core.network.VideoWorkEpisodeSelectionHelper
 import com.maifeipin.webmusic.core.network.VideoWorkFileLinkDto
 import com.maifeipin.webmusic.core.network.VideoWorkFormatter
 import com.maifeipin.webmusic.core.network.VideoWorkRatingDto
+import com.maifeipin.webmusic.core.network.VideoWorkSeasonFilter
+import com.maifeipin.webmusic.core.network.WorkEpisodeWatchHint
 import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
+import com.maifeipin.webmusic.core.player.VideoPlaybackSource
+import com.maifeipin.webmusic.core.player.VideoSortMode
 import com.maifeipin.webmusic.tv.ui.components.TvActionChip
 import com.maifeipin.webmusic.tv.ui.components.TvEmptyOrErrorCard
 import com.maifeipin.webmusic.tv.ui.components.TvLoadingPane
@@ -175,26 +180,32 @@ private fun TvVideoWorkDetailContent(
     val metaLine = remember(detail) { VideoWorkFormatter.detailMetaLine(detail) }
 
     val allLinks = detail.fileLinks
-    val seasonNumbers = remember(allLinks) {
-        allLinks.mapNotNull { it.seasonNumber }.distinct().sorted()
+    val seasonFilters = remember(allLinks) {
+        VideoWorkEpisodeSelectionHelper.buildSeasonFilters(allLinks)
     }
-    var selectedSeasonNumber by remember(detail.id, seasonNumbers) {
-        mutableStateOf(seasonNumbers.firstOrNull())
+    val watchHints = remember(watchById) {
+        watchById.mapValues { (_, rec) ->
+            WorkEpisodeWatchHint(
+                positionMs = rec.positionMs,
+                isCompleted = rec.status == PersistedWatchStatus.COMPLETED,
+                watchedAtMs = rec.watchedAtMs
+            )
+        }
     }
-    val visibleLinks = remember(allLinks, selectedSeasonNumber, detail.isEpisodic) {
-        if (detail.isEpisodic && selectedSeasonNumber != null) {
-            allLinks.filter { it.seasonNumber == selectedSeasonNumber }
+    // 统一续播目标与默认季（复用 NEXT_UP：跳过已完播集，默认选中续播目标所在季或「未分季」）
+    val resumePlan = remember(allLinks, watchHints, detail.isEpisodic) {
+        VideoWorkEpisodeSelectionHelper.resolveResumePlan(allLinks, watchHints, detail.isEpisodic)
+    }
+    var selectedSeasonFilter by remember(detail.id, seasonFilters) {
+        mutableStateOf(resumePlan.initialSeasonFilter)
+    }
+    val visibleLinks = remember(allLinks, selectedSeasonFilter, detail.isEpisodic) {
+        if (detail.isEpisodic && seasonFilters.isNotEmpty()) {
+            allLinks.filter { selectedSeasonFilter.matches(it) }
         } else allLinks
     }
 
-    // 选择用于「继续观看 / 立即播放」的默认文件（优先最近观看未看完，其次主版本/第一集）
-    val resumeLink = remember(allLinks, watchById) {
-        val watched = allLinks.mapNotNull { link ->
-            val rec = watchById[link.mediaFileId]
-            if (rec != null && rec.positionMs > 0L) link to rec else null
-        }.maxByOrNull { it.second.watchedAtMs }
-        watched?.first ?: VideoWorkFormatter.pickPrimaryLink(allLinks)
-    }
+    val resumeLink = resumePlan.targetLink
     val resumeRecord = resumeLink?.let { watchById[it.mediaFileId] }
     val isFav = resumeLink?.let { host.library.favoriteSongIds.contains(it.mediaFileId) } == true
 
@@ -204,13 +215,24 @@ private fun TvVideoWorkDetailContent(
     }
 
     fun playLink(link: VideoWorkFileLinkDto, restart: Boolean = false) {
-        val playlistLinks = if (detail.isEpisodic) visibleLinks.ifEmpty { allLinks } else listOf(link)
+        // 使用作品级 PLAYLIST 播放上下文，禁止物理目录（19 个多作品混放目录）重新加载覆盖作品选集队列
+        val playlistLinks = if (detail.isEpisodic) {
+            if (visibleLinks.any { it.mediaFileId == link.mediaFileId }) visibleLinks else allLinks
+        } else listOf(link)
         val dtos = playlistLinks.map { it.toMediaFileDto(fallbackTitle = detail.title) }
         val targetDto = dtos.firstOrNull { it.id == link.mediaFileId } ?: link.toMediaFileDto(detail.title)
         host.video.openVideo(
             song = targetDto,
             candidates = dtos,
-            playbackContext = VideoPlaybackContext.forMediaItem(targetDto),
+            playbackContext = VideoPlaybackContext(
+                source = VideoPlaybackSource.PLAYLIST,
+                sourceId = targetDto.scanSourceId,
+                directoryPath = targetDto.parentPath,
+                directoryDisplayName = detail.title,
+                recursive = false,
+                sortMode = VideoSortMode.ORIGINAL,
+                sortDescending = false
+            ),
             startFromBeginning = restart
         )
     }
@@ -392,15 +414,19 @@ private fun TvVideoWorkDetailContent(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (resumeLink != null) {
+                                val epTag = if (detail.isEpisodic && resumeLink.episodeStart != null) {
+                                    "E%02d".format(resumeLink.episodeStart)
+                                } else ""
                                 val playLabel = when {
-                                    resumeRecord != null && resumeRecord.status != PersistedWatchStatus.COMPLETED && resumeRecord.positionMs > 0L -> {
-                                        val epPrefix = if (detail.isEpisodic && resumeLink.episodeStart != null) {
-                                            "E%02d · ".format(resumeLink.episodeStart)
-                                        } else ""
-                                        "续播 $epPrefix${TvVideoCardFormatter.formatDurationCompact(resumeRecord.positionMs)}"
+                                    resumePlan.isInProgress && resumeRecord != null -> {
+                                        val prefix = if (epTag.isNotEmpty()) "$epTag · " else ""
+                                        "续播 $prefix${TvVideoCardFormatter.formatDurationCompact(resumeRecord.positionMs)}"
                                     }
-                                    detail.isEpisodic && resumeLink.episodeStart != null ->
-                                        "播放 ${resumeLink.displayEpisodeLabel(0)}"
+                                    resumePlan.isNextUp ->
+                                        if (epTag.isNotEmpty()) "下一集 $epTag" else "播放下一集"
+                                    resumePlan.allCompleted ->
+                                        if (epTag.isNotEmpty()) "重温 $epTag" else "重温影片"
+                                    epTag.isNotEmpty() -> "播放 $epTag"
                                     else -> "立即播放"
                                 }
                                 TvFocusButton(
@@ -548,13 +574,14 @@ private fun TvVideoWorkDetailContent(
                                 text = "选集（共 ${allLinks.size} 集）",
                                 style = typography.sectionTitle
                             )
-                            if (seasonNumbers.size > 1) {
+                            if (seasonFilters.size > 1) {
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    itemsIndexed(seasonNumbers) { _, sn ->
+                                    itemsIndexed(seasonFilters, key = { _, sf -> sf.key }) { _, sf ->
+                                        val count = allLinks.count { sf.matches(it) }
                                         TvActionChip(
-                                            label = if (sn == 0) "特别篇" else "第 $sn 季",
-                                            selected = selectedSeasonNumber == sn,
-                                            onClick = { selectedSeasonNumber = sn }
+                                            label = "${sf.label} ($count)",
+                                            selected = selectedSeasonFilter.key == sf.key,
+                                            onClick = { selectedSeasonFilter = sf }
                                         )
                                     }
                                 }
