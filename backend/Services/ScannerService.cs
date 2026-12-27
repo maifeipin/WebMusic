@@ -584,26 +584,23 @@ public class ScannerService
         {
             return new DiscoveryRegisterResult(null, false, false, "unsupported_media", "暂不支持播放此文件类型");
         }
-        if (sizeBytesHint.HasValue && sizeBytesHint.Value <= 0)
+
+        // P0 (3.2A.1): Always verify file existence, type, and real size server-side from storage.
+        // Never trust client-supplied sizeBytes to create or mutate MediaFile records.
+        var probeItem = TryLookupLiveDirectoryEntry(source, normalizedPath);
+        if (probeItem == null)
+        {
+            return new DiscoveryRegisterResult(null, false, false, "file_not_found", "存储中未找到该文件或无法访问，请刷新目录后重试");
+        }
+        if (!string.Equals(probeItem.Type, "File", StringComparison.OrdinalIgnoreCase))
+        {
+            return new DiscoveryRegisterResult(null, false, false, "invalid_path", "目标路径不是普通媒体文件");
+        }
+        if (!probeItem.SizeBytes.HasValue || probeItem.SizeBytes.Value <= 0)
         {
             return new DiscoveryRegisterResult(null, false, false, "zero_byte_file", "文件大小为 0 字节（可能仍在下载初始化），暂无法播放");
         }
-
-        // If client did not supply sizeBytes, verify non-zero file existence from single-directory metadata
-        // (zero full-file read) or minimal probe.
-        long verifiedSize = sizeBytesHint ?? 0L;
-        if (!sizeBytesHint.HasValue)
-        {
-            var probeItem = TryLookupLiveDirectoryEntry(source, normalizedPath);
-            if (probeItem != null)
-            {
-                if (probeItem.SizeBytes.HasValue && probeItem.SizeBytes.Value <= 0)
-                {
-                    return new DiscoveryRegisterResult(null, false, false, "zero_byte_file", "文件大小为 0 字节（可能仍在下载初始化），暂无法播放");
-                }
-                verifiedSize = probeItem.SizeBytes ?? 0L;
-            }
-        }
+        var verifiedSize = probeItem.SizeBytes.Value;
 
         var endpoint = await EnsureStorageEndpointAsync(source);
         var relativePath = ComputeRelativePath(normalizedPath, source.Path);
@@ -643,22 +640,26 @@ public class ScannerService
                 var mutated = false;
                 var needsBackfill = MediaFileFilter.IsDiscoveryPendingHash(existing.FileHash);
 
-                // Revive soft-deleted or Missing file safely in-place, preserving MediaFile.Id & watch history.
-                if (existing.IsDeleted || !string.Equals(existing.FileStatus, "Online", StringComparison.OrdinalIgnoreCase))
+                // P0 (3.2A.1): Protect explicitly soft-deleted records from silent auto-revival.
+                if (existing.IsDeleted)
                 {
-                    existing.IsDeleted = false;
-                    existing.DeletedAt = null;
+                    return new DiscoveryRegisterResult(null, false, false, "soft_deleted_protected", "该文件已在媒体库中被删除（回收站中），请先由管理员恢复后再播放");
+                }
+
+                // Revive previously Missing online record safely in-place, preserving MediaFile.Id & watch history.
+                if (!string.Equals(existing.FileStatus, "Online", StringComparison.OrdinalIgnoreCase))
+                {
                     existing.FileStatus = "Online";
                     existing.FileHash = GenerateDiscoveryPendingHash();
                     existing.ContentHash = null;
                     existing.LastSeenAt = now;
-                    if (verifiedSize > 0) existing.SizeBytes = verifiedSize;
+                    existing.SizeBytes = verifiedSize;
                     mutated = true;
                     needsBackfill = true;
                 }
-                else if (verifiedSize > 0 && existing.SizeBytes > 0 && existing.SizeBytes != verifiedSize)
+                else if (existing.SizeBytes > 0 && existing.SizeBytes != verifiedSize)
                 {
-                    // File changed on disk (e.g. finished downloading or replaced): invalidate hash & trigger re-probe.
+                    // Real file on disk changed (e.g. finished downloading or replaced): invalidate hash & trigger re-probe.
                     existing.SizeBytes = verifiedSize;
                     existing.FileHash = GenerateDiscoveryPendingHash();
                     existing.ContentHash = null;

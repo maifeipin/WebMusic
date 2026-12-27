@@ -55,10 +55,15 @@ public class DiscoveryRegistrationAndBackfillTests
         await db.SaveChangesAsync();
 
         var smb = new MemorySmbService();
+        smb.DirectoryEntries["PT/hdsky"] = new List<BrowsableItem>
+        {
+            new() { Name = "MovieA.mkv", Type = "File", Path = "PT/hdsky/MovieA.mkv", SizeBytes = 2_000_000, LastModifiedUtc = DateTime.UtcNow },
+            new() { Name = "MovieB.mkv", Type = "File", Path = "PT/hdsky/MovieB.mkv", SizeBytes = 3_000_000, LastModifiedUtc = DateTime.UtcNow }
+        };
         var scanner = new ScannerService(db, smb, NullLogger<ScannerService>.Instance, scopeFactory: null!, new ScanStateService());
 
-        var r1 = await scanner.EnsureDiscoveredFileRegisteredAsync(source, "hdsky/MovieA.mkv", 2_000_000, callerUserId: 2, callerIsAdmin: false);
-        var r2 = await scanner.EnsureDiscoveredFileRegisteredAsync(source, "hdsky/MovieB.mkv", 3_000_000, callerUserId: 2, callerIsAdmin: false);
+        var r1 = await scanner.EnsureDiscoveredFileRegisteredAsync(source, "hdsky/MovieA.mkv", null, callerUserId: 2, callerIsAdmin: false);
+        var r2 = await scanner.EnsureDiscoveredFileRegisteredAsync(source, "hdsky/MovieB.mkv", null, callerUserId: 2, callerIsAdmin: false);
 
         Assert.NotNull(r1.Media);
         Assert.NotNull(r2.Media);
@@ -81,7 +86,7 @@ public class DiscoveryRegistrationAndBackfillTests
     }
 
     [Fact]
-    public async Task PreparePlay_IsIdempotent_RevivesSoftDeleted_RejectsZeroByteAndTemp_AndEnforcesAuth()
+    public async Task PreparePlay_VerifiesRealFile_ProtectsSoftDeleted_RejectsSpoofedSize_AndEnforcesAuth()
     {
         var (conn, db) = await CreateSqliteDbAsync();
         await using var _ = conn;
@@ -94,6 +99,11 @@ public class DiscoveryRegistrationAndBackfillTests
         await db.SaveChangesAsync();
 
         var smb = new MemorySmbService();
+        smb.DirectoryEntries["PT/hdsky"] = new List<BrowsableItem>
+        {
+            new() { Name = "Ep01.mkv", Type = "File", Path = "PT/hdsky/Ep01.mkv", SizeBytes = 10_000, LastModifiedUtc = DateTime.UtcNow },
+            new() { Name = "Empty.mkv", Type = "File", Path = "PT/hdsky/Empty.mkv", SizeBytes = 0, LastModifiedUtc = DateTime.UtcNow }
+        };
         var scanner = new ScannerService(db, smb, NullLogger<ScannerService>.Instance, scopeFactory: null!, new ScanStateService());
         var controller = new FilesController(db, smb, scanner, NullLogger<FilesController>.Instance, new EphemeralDataProtectionProvider());
 
@@ -104,39 +114,144 @@ public class DiscoveryRegistrationAndBackfillTests
         // Alice calling prepare-play
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = MakeUser(2) } };
 
-        // 0-byte and temp download files rejected with 409 Conflict
-        Assert.IsType<ConflictObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Empty.mkv", 0), CancellationToken.None));
+        // P0: Missing file on storage rejected with 404 even if client supplies fake positive sizeBytes
+        Assert.IsType<NotFoundObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/DoesNotExist.mkv", 999_999), CancellationToken.None));
+
+        // 0-byte and temp download files rejected with 409 Conflict (even with spoofed positive sizeBytes)
+        Assert.IsType<ConflictObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Empty.mkv", 999_999), CancellationToken.None));
         Assert.IsType<ConflictObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Down.mkv.!qB", 5000), CancellationToken.None));
 
-        // First call registers; second call is strictly idempotent and returns exact same MediaFile.Id
-        var firstOk = Assert.IsType<OkObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Ep01.mkv", 10_000), CancellationToken.None));
-        var secondOk = Assert.IsType<OkObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Ep01.mkv", 10_000), CancellationToken.None));
+        // First call registers with REAL storage size (10_000), ignoring spoofed client size (888_888)
+        var firstOk = Assert.IsType<OkObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Ep01.mkv", 888_888), CancellationToken.None));
+        var secondOk = Assert.IsType<OkObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Ep01.mkv", 777_777), CancellationToken.None));
 
         using var doc1 = JsonDocument.Parse(JsonSerializer.Serialize(firstOk.Value));
         using var doc2 = JsonDocument.Parse(JsonSerializer.Serialize(secondOk.Value));
         var id1 = doc1.RootElement.GetProperty("media").GetProperty("Id").GetInt32();
         var id2 = doc2.RootElement.GetProperty("media").GetProperty("Id").GetInt32();
         Assert.Equal(id1, id2);
+        Assert.Equal(10_000L, doc1.RootElement.GetProperty("media").GetProperty("SizeBytes").GetInt64());
         Assert.True(doc1.RootElement.GetProperty("wasNewlyRegistered").GetBoolean());
         Assert.False(doc2.RootElement.GetProperty("wasNewlyRegistered").GetBoolean());
+        Assert.False(doc2.RootElement.GetProperty("media").GetProperty("SizeBytes").GetInt64() == 777_777L);
 
-        // Soft-delete the file, then prepare-play again -> revives same Id in-place with fresh pending hash
+        // P0: Explicitly soft-deleted records MUST be protected from silent auto-revival (409 Conflict)
         var entity = await db.MediaFiles.FindAsync(id1);
         entity!.IsDeleted = true;
         entity.DeletedAt = DateTime.UtcNow;
         entity.FileHash = "old_completed_hash";
         await db.SaveChangesAsync();
 
-        var reviveOk = Assert.IsType<OkObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Ep01.mkv", 12_000), CancellationToken.None));
+        var softDeletedRes = Assert.IsType<ConflictObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Ep01.mkv", 12_000), CancellationToken.None));
+        Assert.Contains("soft_deleted_protected", JsonSerializer.Serialize(softDeletedRes.Value));
+
+        var stillDeleted = await db.MediaFiles.AsNoTracking().FirstAsync(m => m.Id == id1);
+        Assert.True(stillDeleted.IsDeleted);
+        Assert.Equal("old_completed_hash", stillDeleted.FileHash);
+
+        // Whereas a non-deleted Missing record IS safely revived in-place
+        entity.IsDeleted = false;
+        entity.DeletedAt = null;
+        entity.FileStatus = "Missing";
+        await db.SaveChangesAsync();
+
+        var reviveOk = Assert.IsType<OkObjectResult>(await controller.PreparePlay(new FilesController.PreparePlayRequest(24, "hdsky/Ep01.mkv", null), CancellationToken.None));
         using var doc3 = JsonDocument.Parse(JsonSerializer.Serialize(reviveOk.Value));
         Assert.Equal(id1, doc3.RootElement.GetProperty("media").GetProperty("Id").GetInt32());
         Assert.True(doc3.RootElement.GetProperty("isPendingMetadata").GetBoolean());
-
         var revived = await db.MediaFiles.AsNoTracking().FirstAsync(m => m.Id == id1);
-        Assert.False(revived.IsDeleted);
         Assert.Equal("Online", revived.FileStatus);
-        Assert.Equal(12_000L, revived.SizeBytes);
+        Assert.Equal(10_000L, revived.SizeBytes);
         Assert.StartsWith("nohash_discovery_", revived.FileHash);
+    }
+
+    [Fact]
+    public void ActivePlaybackTracker_HoldsActiveUntilAllConnectionLeasesDispose_EvenAfterLongDuration()
+    {
+        var now = DateTime.UtcNow;
+        var tracker = new ActivePlaybackTracker(() => now);
+
+        var lease1 = tracker.TrackStream(42);
+        var lease2 = tracker.TrackStream(42);
+        Assert.Equal(2, tracker.GetActiveConnectionCount(42));
+        Assert.True(tracker.IsActivelyStreaming(42));
+
+        // 2 hours pass on a long movie over the same open HTTP connection -> MUST still report active!
+        now = now.AddHours(2);
+        Assert.True(tracker.IsActivelyStreaming(42));
+
+        // One connection closes; the other is still active -> MUST still report active!
+        lease1.Dispose();
+        Assert.Equal(1, tracker.GetActiveConnectionCount(42));
+        Assert.True(tracker.IsActivelyStreaming(42));
+
+        // Disposing the same lease twice must not decrement below 1
+        lease1.Dispose();
+        Assert.Equal(1, tracker.GetActiveConnectionCount(42));
+
+        // Final connection closes -> stays active during quiet window, then releases cleanly
+        lease2.Dispose();
+        Assert.Equal(0, tracker.GetActiveConnectionCount(42));
+        Assert.True(tracker.IsActivelyStreaming(42, TimeSpan.FromSeconds(30)));
+
+        now = now.AddMinutes(2);
+        Assert.False(tracker.IsActivelyStreaming(42, TimeSpan.FromSeconds(30)));
+    }
+
+    [Fact]
+    public async Task SyncDirectory_PaginatesFullDirectoryBeyond500_WithoutPermanentTruncation()
+    {
+        var (conn, db) = await CreateSqliteDbAsync();
+        await using var _ = conn;
+        await using var __ = db;
+
+        var cred = new StorageCredential { Id = 1, Name = "HomeNAS", Host = "10.67.89.18", AuthData = "{}" };
+        var source = new ScanSource { Id = 24, Name = "PT-Home", Path = "PT", StorageCredentialId = 1, StorageCredential = cred, UserId = 1 };
+        db.StorageCredentials.Add(cred);
+        db.ScanSources.Add(source);
+        await db.SaveChangesAsync();
+
+        var smb = new MemorySmbService();
+        var list = new List<BrowsableItem>();
+        for (int i = 1; i <= 520; i++)
+        {
+            list.Add(new BrowsableItem
+            {
+                Name = $"Track_{i:D3}.flac",
+                Type = "File",
+                Path = $"PT/bigalbum/Track_{i:D3}.flac",
+                SizeBytes = 10_000 + i,
+                LastModifiedUtc = DateTime.UtcNow.AddMinutes(-10)
+            });
+        }
+        smb.DirectoryEntries["PT/bigalbum"] = list;
+
+        var scanner = new ScannerService(db, smb, NullLogger<ScannerService>.Instance, scopeFactory: null!, new ScanStateService());
+        var controller = new FilesController(db, smb, scanner, NullLogger<FilesController>.Instance, new EphemeralDataProtectionProvider())
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = MakeUser(1, "Admin") } }
+        };
+
+        int offset = 0;
+        int totalRegistered = 0;
+        int batches = 0;
+        bool hasMore;
+        do
+        {
+            batches++;
+            var res = Assert.IsType<OkObjectResult>(await controller.SyncDirectory(
+                new FilesController.SyncDirectoryRequest(24, "bigalbum", Offset: offset, BatchSize: 200),
+                CancellationToken.None));
+            using var doc = JsonDocument.Parse(JsonSerializer.Serialize(res.Value));
+            Assert.Equal(520, doc.RootElement.GetProperty("totalMediaCount").GetInt32());
+            totalRegistered += doc.RootElement.GetProperty("registeredCount").GetInt32();
+            hasMore = doc.RootElement.GetProperty("hasMore").GetBoolean();
+            offset = doc.RootElement.GetProperty("nextOffset").GetInt32();
+        } while (hasMore);
+
+        Assert.Equal(3, batches);
+        Assert.Equal(520, totalRegistered);
+        Assert.Equal(520, await db.MediaFiles.CountAsync(m => m.ScanSourceId == 24 && !m.IsDeleted));
     }
 
     [Fact]

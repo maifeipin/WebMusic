@@ -98,6 +98,7 @@ fun TvDiscoverPane(
     onLeftBoundary: () -> Unit,
     onRefresh: () -> Unit,
     onCycleSort: () -> Unit,
+    onToggleOnlyUnindexed: () -> Unit,
     onSyncDirectory: () -> Unit,
     onTogglePinCurrent: () -> Unit,
     onOpenPinnedDialog: () -> Unit,
@@ -117,8 +118,9 @@ fun TvDiscoverPane(
         "tv_discover_${uiState.location.stableKey}_${uiState.sortMode.storageKey}"
     }
 
-    val itemKeys = remember(uiState.items) {
-        uiState.items.map { "disc_${it.sourceId}_${it.path}" }
+    val displayItems = uiState.visibleItems
+    val itemKeys = remember(displayItems) {
+        displayItems.map { "disc_${it.sourceId}_${it.path}" }
     }
 
     val playableVideos = remember(uiState.items) {
@@ -190,6 +192,15 @@ fun TvDiscoverPane(
             }
 
             if (!uiState.location.isRootOverview) {
+                item(key = "disc_tb_unindexed") {
+                    TvActionChip(
+                        label = if (uiState.onlyUnindexed) "仅新 (${uiState.newUnindexedCount})" else "仅新",
+                        selected = uiState.onlyUnindexed,
+                        modifier = Modifier.focusProperties { up = topBarFocusRequester },
+                        onClick = onToggleOnlyUnindexed
+                    )
+                }
+
                 item(key = "disc_tb_sync") {
                     TvActionChip(
                         label = if (uiState.isSyncing) "同步中..." else "同步本目录",
@@ -348,17 +359,19 @@ fun TvDiscoverPane(
                     )
                 }
 
-                uiState.items.isEmpty() -> {
+                displayItems.isEmpty() -> {
                     TvEmptyOrErrorCard(
-                        title = if (uiState.location.isRootOverview) "暂无可用扫描源" else "此目录暂无媒体或子目录",
+                        title = if (uiState.location.isRootOverview) "暂无可用扫描源" else if (uiState.onlyUnindexed) "本目录没有未入库的新文件" else "此目录暂无媒体或子目录",
                         subtitle = if (uiState.location.isRootOverview) {
                             "请先在 Web 管理台配置 NAS 扫描源"
+                        } else if (uiState.onlyUnindexed) {
+                            "可关闭「仅新」查看全部已入库媒体"
                         } else {
                             "临时下载文件（.part / .!qB / .tmp）及回收站已自动隐藏"
                         },
-                        actionLabel = "刷新",
+                        actionLabel = if (uiState.onlyUnindexed) "显示全部" else "刷新",
                         icon = Icons.Default.Explore,
-                        onAction = onRefresh
+                        onAction = { if (uiState.onlyUnindexed) onToggleOnlyUnindexed() else onRefresh() }
                     )
                 }
 
@@ -383,7 +396,7 @@ fun TvDiscoverPane(
                         }
 
                         itemsIndexed(
-                            items = uiState.items,
+                            items = displayItems,
                             key = { _, it -> "disc_${it.sourceId}_${it.path}" }
                         ) { idx, item ->
                             val itemKey = "disc_${item.sourceId}_${item.path}"

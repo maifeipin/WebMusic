@@ -72,6 +72,7 @@ class RetrofitDiscoverDataSource(
 data class DiscoverUiState(
     val location: DiscoverLocation = DiscoverLocation(),
     val sortMode: DiscoverSortMode = DiscoverSortMode.MODIFIED_DESC,
+    val onlyUnindexed: Boolean = false,
     val items: List<DiscoverFileItemDto> = emptyList(),
     val isLoading: Boolean = false,
     val error: String? = null,
@@ -80,6 +81,12 @@ data class DiscoverUiState(
     val lastFocusedItemKey: String? = null,
     val statusNotice: String? = null
 ) {
+    val visibleItems: List<DiscoverFileItemDto>
+        get() = if (!onlyUnindexed || location.isRootOverview) {
+            items
+        } else {
+            items.filter { it.isDirectory() || (!it.isIndexed() && it.isPlayableMedia()) }
+        }
     val videoCount: Int get() = items.count { it.isVideoFile() && !it.isZeroSize }
     val audioCount: Int get() = items.count { it.isAudioFile() && !it.isZeroSize }
     val newUnindexedCount: Int get() = items.count { it.isPlayableMedia() && !it.isIndexed() && !it.isZeroSize }
@@ -209,6 +216,11 @@ class DiscoverCoordinator(
         }
     }
 
+    fun toggleOnlyUnindexed() {
+        val st = readState()
+        writeState(st.copy(onlyUnindexed = !st.onlyUnindexed))
+    }
+
     private fun loadLocation(target: DiscoverLocation, sortMode: DiscoverSortMode, clearOldItems: Boolean) {
         loadJob?.cancel()
         val myVersion = ++requestVersion
@@ -335,9 +347,10 @@ class DiscoverCoordinator(
     }
 
     /**
-     * 音频按需播放（严格适配 240 首有界滑动窗口）：
-     * - 仅登记当前点击的这一首（若未入库），绝不因发现一个千首目录而一次性登记全部歌曲；
-     * - 同目录下已入库的音频直接拼入种子列表（按 240 首窗口上限截断）。
+     * 音频完整范围播放计划（P1 3.2A.1）：
+     * - 彻底解除 240 首硬截断！返回当前目录全部已入库音频完整列表；
+     * - 当前点击曲目若未入库，立即通过 prepare-play 按需登记单首并起播；
+     * - 其余未入库音频绝不一次性阻塞起播，可配合「同步本目录」分批入库后完整滑动窗口连播。
      */
     suspend fun prepareAudioPlaybackSeed(item: DiscoverFileItemDto): Result<Pair<List<MediaFileDto>, Int>> {
         val size = item.sizeBytes
@@ -354,7 +367,6 @@ class DiscoverCoordinator(
         val seed = mutableListOf<MediaFileDto>()
         val audioItems = readState().items.filter { it.isAudioFile() && !it.isZeroSize }
         for (a in audioItems) {
-            if (seed.size >= 240) break
             if (a.path == item.path || (a.mediaId != null && a.mediaId == active.id)) {
                 seed.add(active)
             } else {
@@ -408,7 +420,8 @@ class DiscoverCoordinator(
     }
 
     /**
-     * 用户主动点击「同步本目录」：仅对当前单层目录执行有界快登记并入低优先级后台回填队列。
+     * 用户主动点击「同步本目录」（P1 3.2A.1 解除前 500 项截断）：
+     * 循环分批请求（每批 200 项），直到 hasMore == false，实时汇报进度并输出准确汇总结果。
      */
     fun syncCurrentDirectory(onFinished: ((Result<SyncDirectoryResponse>) -> Unit)? = null) {
         val loc = readState().location
@@ -416,20 +429,72 @@ class DiscoverCoordinator(
         if (loc.isRootOverview || sid == null || sid <= 0) return
         if (readState().isSyncing) return
 
-        writeState(readState().copy(isSyncing = true, statusNotice = null))
+        writeState(readState().copy(isSyncing = true, statusNotice = "正在准备分批同步目录..."))
         scope.launch {
             val result = runCatching {
-                withContext(ioDispatcher) {
-                    dataSource.syncDirectory(
-                        SyncDirectoryRequest(sourceId = sid, path = loc.normalizedPath, maxFiles = 500)
-                    )
+                var offset = 0
+                var totalRegistered = 0
+                var totalAlready = 0
+                var totalSkipped = 0
+                var totalQueued = 0
+                var totalMedia = 0
+                var processedSoFar = 0
+                var safetyBatches = 0
+
+                while (safetyBatches < 200) {
+                    safetyBatches++
+                    val resp = withContext(ioDispatcher) {
+                        dataSource.syncDirectory(
+                            SyncDirectoryRequest(
+                                sourceId = sid,
+                                path = loc.normalizedPath,
+                                offset = offset,
+                                batchSize = 200
+                            )
+                        )
+                    }
+                    totalMedia = resp.totalMediaCount
+                    totalRegistered += resp.registeredCount
+                    totalAlready += resp.alreadyIndexedCount
+                    totalSkipped += resp.skippedCount
+                    totalQueued += resp.backfillQueuedCount
+                    processedSoFar += resp.processedCount
+
+                    if (resp.hasMore) {
+                        writeState(
+                            readState().copy(
+                                isSyncing = true,
+                                statusNotice = "正在分批同步... ($processedSoFar / $totalMedia)"
+                            )
+                        )
+                        offset = if (resp.nextOffset > offset) resp.nextOffset else offset + resp.processedCount.coerceAtLeast(1)
+                    } else {
+                        break
+                    }
                 }
+
+                SyncDirectoryResponse(
+                    registeredCount = totalRegistered,
+                    alreadyIndexedCount = totalAlready,
+                    skippedCount = totalSkipped,
+                    totalMediaCount = totalMedia,
+                    processedCount = processedSoFar,
+                    offset = offset,
+                    nextOffset = processedSoFar,
+                    hasMore = false,
+                    backfillQueuedCount = totalQueued
+                )
             }
             result.onSuccess { resp ->
                 val msg = when {
-                    resp.registeredCount > 0 -> "已登记 ${resp.registeredCount} 个新文件，后台正在补全元数据"
                     resp.totalMediaCount == 0 -> "本目录暂无可同步的音视频文件"
-                    else -> "本目录 ${resp.alreadyIndexedCount} 个媒体均已入库"
+                    resp.registeredCount > 0 && resp.skippedCount > 0 ->
+                        "同步完成：新登记 ${resp.registeredCount}，已有 ${resp.alreadyIndexedCount}，跳过 ${resp.skippedCount}（共 ${resp.totalMediaCount}）"
+                    resp.registeredCount > 0 ->
+                        "同步完成：新登记 ${resp.registeredCount}，已有 ${resp.alreadyIndexedCount}（共 ${resp.totalMediaCount}），后台正在补全元数据"
+                    resp.skippedCount > 0 ->
+                        "同步完成：已有 ${resp.alreadyIndexedCount}，跳过 ${resp.skippedCount}（共 ${resp.totalMediaCount}）"
+                    else -> "本目录 ${resp.alreadyIndexedCount} 个媒体均已完整入库"
                 }
                 writeState(readState().copy(isSyncing = false, statusNotice = msg))
                 refresh()

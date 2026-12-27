@@ -267,4 +267,56 @@ class DiscoverCoordinatorTest {
         assertEquals("Download", bob.lastPath)
         assertEquals(DiscoverSortMode.MODIFIED_DESC, bob.sortMode)
     }
+
+    @Test
+    fun `prepareAudioPlaybackSeed removes 240 hard truncation and returns full indexed audio range`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val ds = FakeDiscoverDataSource()
+        val items = (1..320).map { i ->
+            DiscoverFileItemDto(
+                name = "Track_%03d.flac".format(i),
+                type = "File",
+                path = "big/Track_%03d.flac".format(i),
+                sourceId = 24,
+                sizeBytes = 5_000_000L + i,
+                mediaType = "audio",
+                mediaId = 1000 + i
+            )
+        }
+        var state = DiscoverUiState(
+            location = DiscoverLocation(24, "PT-Home", "big"),
+            items = items
+        )
+        val coordinator = DiscoverCoordinator(
+            scope = scope,
+            dataSource = ds,
+            ioDispatcher = Dispatchers.Unconfined,
+            readState = { state },
+            writeState = { state = it }
+        )
+
+        val res = coordinator.prepareAudioPlaybackSeed(items.first())
+        assertTrue(res.isSuccess)
+        val (queue, startIdx) = res.getOrThrow()
+        assertEquals(320, queue.size)
+        assertEquals(0, startIdx)
+        scope.cancel()
+    }
+
+    @Test
+    fun `onlyUnindexed filter keeps folders and new playable media while sort mode cycles through episode natural`() {
+        val items = listOf(
+            DiscoverFileItemDto(name = "sub", type = "Directory", path = "a/sub", sourceId = 24, mediaType = "folder"),
+            DiscoverFileItemDto(name = "ep1.mkv", type = "File", path = "a/ep1.mkv", sourceId = 24, sizeBytes = 100, mediaType = "video", mediaId = 10),
+            DiscoverFileItemDto(name = "ep2.mkv", type = "File", path = "a/ep2.mkv", sourceId = 24, sizeBytes = 100, mediaType = "video", mediaId = null)
+        )
+        val st = DiscoverUiState(
+            location = DiscoverLocation(24, "PT-Home", "a"),
+            onlyUnindexed = true,
+            items = items
+        )
+        assertEquals(listOf("sub", "ep2.mkv"), st.visibleItems.map { it.name })
+        assertEquals(DiscoverSortMode.EPISODE_NATURAL, DiscoverSortMode.MODIFIED_DESC.next())
+        assertEquals("episode", DiscoverSortMode.EPISODE_NATURAL.apiSortBy)
+    }
 }

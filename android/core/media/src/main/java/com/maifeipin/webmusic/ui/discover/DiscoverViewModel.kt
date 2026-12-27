@@ -75,6 +75,8 @@ class DiscoverSession(
 
     fun setSortMode(mode: DiscoverSortMode) = coordinator.setSortMode(mode)
 
+    fun toggleOnlyUnindexed() = coordinator.toggleOnlyUnindexed()
+
     fun updateFocusKey(key: String?) = coordinator.updateFocusKey(key)
 
     fun clearStatusNotice() = coordinator.clearStatusNotice()

@@ -223,7 +223,7 @@ public class FilesController : ControllerBase
     }
 
     public record PreparePlayRequest(int SourceId, string Path, long? SizeBytes = null);
-    public record SyncDirectoryRequest(int SourceId, string? Path = "", int? MaxFiles = 500);
+    public record SyncDirectoryRequest(int SourceId, string? Path = "", int? MaxFiles = null, int? Offset = 0, int? BatchSize = 200);
     public record BackfillPriorityRequest(int MediaFileId, double PlayedSeconds = 0);
 
     /// <summary>
@@ -247,10 +247,11 @@ public class FilesController : ControllerBase
         if (!CanAccess(source)) return Forbid();
 
         var shareRelPath = GetRelativePathToShare(source, request.Path);
+        // P0 (3.2A.1): Ignore client-supplied sizeBytes; ScannerService verifies real file & size on storage.
         var result = await _scannerService.EnsureDiscoveredFileRegisteredAsync(
             source,
             shareRelPath,
-            request.SizeBytes,
+            null,
             GetUserId(),
             User.IsInRole("Admin"),
             ct);
@@ -260,7 +261,8 @@ public class FilesController : ControllerBase
             return result.ErrorCode switch
             {
                 "path_conflict_unauthorized" => Forbid(),
-                "zero_byte_file" or "temporary_file" or "path_conflict_cross_nas" or "registration_conflict"
+                "file_not_found" => NotFound(new { error = result.ErrorCode, message = result.ErrorMessage }),
+                "zero_byte_file" or "temporary_file" or "soft_deleted_protected" or "path_conflict_cross_nas" or "registration_conflict"
                     => Conflict(new { error = result.ErrorCode, message = result.ErrorMessage }),
                 _ => BadRequest(new { error = result.ErrorCode ?? "prepare_failed", message = result.ErrorMessage ?? "登记失败" })
             };
@@ -337,27 +339,31 @@ public class FilesController : ControllerBase
             entries = _smbService.ListContents(source.StorageCredential!, GetFullPath(source, normPath));
         }
 
-        var limit = Math.Clamp(request.MaxFiles ?? 500, 1, 500);
+        var naturalComparer = Comparer<string>.Create(VideoEpisodeNaturalComparer.CompareNatural);
+        var mediaEntries = entries
+            .Where(e => string.Equals(e.Type, "File", StringComparison.OrdinalIgnoreCase) &&
+                        !MediaFileFilter.IsIgnoredSystemFile(e.Name) &&
+                        !MediaFileFilter.IsTemporaryDownloadFile(e.Name) &&
+                        MediaFileFilter.IsSupportedMediaFile(e.Name))
+            .OrderBy(e => e.Name, naturalComparer)
+            .ToList();
+
+        var totalMedia = mediaEntries.Count;
+        var offset = Math.Max(0, request.Offset ?? 0);
+        var batchSize = Math.Clamp(request.BatchSize ?? request.MaxFiles ?? 200, 1, 500);
+        var slice = mediaEntries.Skip(offset).Take(batchSize).ToList();
+
         var callerId = GetUserId();
         var isAdmin = User.IsInRole("Admin");
 
         var registered = 0;
         var alreadyIndexed = 0;
         var skipped = 0;
-        var totalMedia = 0;
         var queuedIds = new List<int>();
 
-        foreach (var entry in entries)
+        foreach (var entry in slice)
         {
-            if (!string.Equals(entry.Type, "File", StringComparison.OrdinalIgnoreCase)) continue;
-            if (!MediaFileFilter.IsSupportedMediaFile(entry.Name)) continue;
-            totalMedia++;
-            if (totalMedia > limit)
-            {
-                skipped++;
-                continue;
-            }
-            if (entry.SizeBytes.HasValue && entry.SizeBytes.Value <= 0)
+            if (!entry.SizeBytes.HasValue || entry.SizeBytes.Value <= 0)
             {
                 skipped++;
                 continue;
@@ -366,7 +372,7 @@ public class FilesController : ControllerBase
             var itemBrowseRel = string.IsNullOrEmpty(normPath) ? entry.Name : $"{normPath}/{entry.Name}";
             var shareRel = GetRelativePathToShare(source, itemBrowseRel);
             var reg = await _scannerService.EnsureDiscoveredFileRegisteredAsync(
-                source, shareRel, entry.SizeBytes, callerId, isAdmin, ct);
+                source, shareRel, null, callerId, isAdmin, ct);
 
             if (reg.Media == null)
             {
@@ -387,12 +393,20 @@ public class FilesController : ControllerBase
             _discoveryBackfill?.Enqueue(id, highPriority: false);
         }
 
+        var processedCount = slice.Count;
+        var nextOffset = offset + processedCount;
+        var hasMore = nextOffset < totalMedia;
+
         return Ok(new
         {
             registeredCount = registered,
             alreadyIndexedCount = alreadyIndexed,
             skippedCount = skipped,
             totalMediaCount = totalMedia,
+            processedCount,
+            offset,
+            nextOffset,
+            hasMore,
             backfillQueuedCount = queuedIds.Count
         });
     }

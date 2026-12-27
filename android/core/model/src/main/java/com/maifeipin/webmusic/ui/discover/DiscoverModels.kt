@@ -16,11 +16,13 @@ enum class DiscoverSortMode(
     val apiSortDirection: String
 ) {
     MODIFIED_DESC("modified_desc", "最新修改 ↓", "modified", "desc"),
+    EPISODE_NATURAL("episode_asc", "集号自然序", "episode", "asc"),
     NAME_ASC("name_asc", "名称 A-Z", "name", "asc"),
     NAME_DESC("name_desc", "名称 Z-A", "name", "desc");
 
     fun next(): DiscoverSortMode = when (this) {
-        MODIFIED_DESC -> NAME_ASC
+        MODIFIED_DESC -> EPISODE_NATURAL
+        EPISODE_NATURAL -> NAME_ASC
         NAME_ASC -> NAME_DESC
         NAME_DESC -> MODIFIED_DESC
     }

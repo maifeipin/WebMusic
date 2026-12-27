@@ -1528,7 +1528,10 @@ public class MediaController : ControllerBase
         }
 
         if (stream == null || resolvedMedia == null) return NotFound("File not found on storage");
-        _activePlaybackTracker?.MarkStreaming(resolvedMedia.Id);
+        if (_activePlaybackTracker != null)
+        {
+            Response.RegisterForDispose(_activePlaybackTracker.TrackStream(resolvedMedia.Id));
+        }
 
         var resolvedHost = resolvedMedia.StorageEndpoint?.Host
             ?? resolvedMedia.ScanSource?.StorageCredential?.Host
@@ -1578,6 +1581,10 @@ public class MediaController : ControllerBase
             var (stream, backend) = OpenMediaStream(candidate.ScanSource, candidate);
             if (stream == null) continue;
 
+            if (_activePlaybackTracker != null)
+            {
+                Response.RegisterForDispose(_activePlaybackTracker.TrackStream(candidate.Id));
+            }
             Response.Headers["X-WebMusic-Storage-Backend"] = backend;
             var contentType = MediaFileFilter.GetMimeType(candidate.FilePath);
             if (transcode)

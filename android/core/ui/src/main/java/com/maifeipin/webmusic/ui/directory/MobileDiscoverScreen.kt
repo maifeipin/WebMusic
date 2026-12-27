@@ -298,6 +298,21 @@ fun MobileDiscoverScreen(
 
             if (!uiState.location.isRootOverview) {
                 Surface(
+                    color = if (uiState.onlyUnindexed) GreenPrimary else DarkSurface,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, if (uiState.onlyUnindexed) GreenPrimary else Color(0xFF2E2E2E)),
+                    modifier = Modifier.clickable { session.toggleOnlyUnindexed() }
+                ) {
+                    Text(
+                        text = if (uiState.onlyUnindexed) "仅新 (${uiState.newUnindexedCount})" else "仅新",
+                        color = if (uiState.onlyUnindexed) Color.Black else Color.LightGray,
+                        fontSize = 12.sp,
+                        fontWeight = if (uiState.onlyUnindexed) FontWeight.Bold else FontWeight.Normal,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+
+                Surface(
                     color = DarkSurface,
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, Color(0xFF2E2E2E)),
@@ -440,6 +455,7 @@ fun MobileDiscoverScreen(
         HorizontalDivider(color = Color(0xFF222222))
 
         // 5. 列表主体
+        val displayItems = uiState.visibleItems
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
                 uiState.isLoading && uiState.items.isEmpty() -> LoadingStateView()
@@ -447,14 +463,16 @@ fun MobileDiscoverScreen(
                     message = uiState.error!!,
                     onRetry = { session.refresh() }
                 )
-                uiState.items.isEmpty() -> EmptyStateView(
+                displayItems.isEmpty() -> EmptyStateView(
                     message = if (uiState.location.isRootOverview) {
                         "暂无可用扫描源\n请先在服务端配置 NAS 扫描源"
+                    } else if (uiState.onlyUnindexed) {
+                        "本目录没有未入库的新文件\n可关闭「仅新」查看全部媒体"
                     } else {
                         "当前目录暂无可见文件\n临时下载文件与回收站已自动过滤"
                     },
-                    actionLabel = "刷新",
-                    onAction = { session.refresh() }
+                    actionLabel = if (uiState.onlyUnindexed) "显示全部" else "刷新",
+                    onAction = { if (uiState.onlyUnindexed) session.toggleOnlyUnindexed() else session.refresh() }
                 )
                 else -> {
                     LazyColumn(
@@ -468,7 +486,7 @@ fun MobileDiscoverScreen(
                             }
                         }
                         items(
-                            items = uiState.items,
+                            items = displayItems,
                             key = { "md_${it.sourceId}_${it.path}" }
                         ) { item ->
                             MobileDiscoverRow(

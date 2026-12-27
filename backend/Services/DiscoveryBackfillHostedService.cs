@@ -6,12 +6,13 @@ using WebMusic.Backend.Services.StorageRead;
 namespace WebMusic.Backend.Services;
 
 /// <summary>
-/// Lock-free tracker of recently streamed MediaFile IDs across all clients (TV / mobile / web).
-/// Used by <see cref="DiscoveryBackfillHostedService"/> to defer background metadata probing
-/// whenever ANY device is actively streaming the same file, preventing NAS read contention.
+/// Lock-free tracker of active streaming connections and recently streamed MediaFile IDs across
+/// all clients (TV / mobile / web). Uses reference-counted connection leases so long movies
+/// streaming over a single open HTTP connection are NEVER misclassified as idle mid-playback.
 /// </summary>
 public class ActivePlaybackTracker
 {
+    private readonly ConcurrentDictionary<int, int> _activeConnections = new();
     private readonly ConcurrentDictionary<int, DateTime> _lastStreamedUtc = new();
     private readonly Func<DateTime> _utcNow;
 
@@ -22,6 +23,21 @@ public class ActivePlaybackTracker
         _utcNow = utcNow;
     }
 
+    /// <summary>
+    /// Acquires an active-stream lease for the lifetime of an HTTP streaming response.
+    /// Register the returned <see cref="IDisposable"/> via <c>Response.RegisterForDispose</c>.
+    /// </summary>
+    public IDisposable TrackStream(int mediaFileId)
+    {
+        if (mediaFileId <= 0) return NoopDisposable.Instance;
+        _activeConnections.AddOrUpdate(mediaFileId, 1, (_, count) => count + 1);
+        _lastStreamedUtc[mediaFileId] = _utcNow();
+        return new StreamLease(this, mediaFileId);
+    }
+
+    public int GetActiveConnectionCount(int mediaFileId) =>
+        _activeConnections.TryGetValue(mediaFileId, out var count) ? count : 0;
+
     public void MarkStreaming(int mediaFileId)
     {
         if (mediaFileId <= 0) return;
@@ -30,15 +46,72 @@ public class ActivePlaybackTracker
 
     public bool IsActivelyStreaming(int mediaFileId, TimeSpan? quietWindow = null)
     {
+        if (GetActiveConnectionCount(mediaFileId) > 0)
+        {
+            return true;
+        }
         if (!_lastStreamedUtc.TryGetValue(mediaFileId, out var ts)) return false;
         var window = quietWindow ?? TimeSpan.FromSeconds(90);
         if (_utcNow() - ts <= window)
         {
             return true;
         }
-        // Opportunistic cleanup of stale entries
-        _lastStreamedUtc.TryRemove(new KeyValuePair<int, DateTime>(mediaFileId, ts));
+        // Opportunistic cleanup of stale entries (only when no active connections exist)
+        if (GetActiveConnectionCount(mediaFileId) == 0)
+        {
+            _lastStreamedUtc.TryRemove(new KeyValuePair<int, DateTime>(mediaFileId, ts));
+        }
         return false;
+    }
+
+    private void ReleaseStream(int mediaFileId)
+    {
+        _lastStreamedUtc[mediaFileId] = _utcNow();
+        while (true)
+        {
+            if (!_activeConnections.TryGetValue(mediaFileId, out var current))
+            {
+                break;
+            }
+            if (current <= 1)
+            {
+                if (_activeConnections.TryRemove(new KeyValuePair<int, int>(mediaFileId, current)))
+                {
+                    break;
+                }
+            }
+            else if (_activeConnections.TryUpdate(mediaFileId, current - 1, current))
+            {
+                break;
+            }
+        }
+    }
+
+    private sealed class StreamLease : IDisposable
+    {
+        private readonly ActivePlaybackTracker _owner;
+        private readonly int _mediaFileId;
+        private int _disposed;
+
+        public StreamLease(ActivePlaybackTracker owner, int mediaFileId)
+        {
+            _owner = owner;
+            _mediaFileId = mediaFileId;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _owner.ReleaseStream(_mediaFileId);
+            }
+        }
+    }
+
+    private sealed class NoopDisposable : IDisposable
+    {
+        public static readonly NoopDisposable Instance = new();
+        public void Dispose() { }
     }
 }
 

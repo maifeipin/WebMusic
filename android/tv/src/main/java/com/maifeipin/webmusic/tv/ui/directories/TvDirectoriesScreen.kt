@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
@@ -509,6 +510,7 @@ fun TvDirectoriesScreen(
                     onLeftBoundary = { openOverlay(TvDirectoryOverlay.NAV_RAIL) },
                     onRefresh = { discoverSession.refresh() },
                     onCycleSort = { discoverSession.cycleSortMode() },
+                    onToggleOnlyUnindexed = { discoverSession.toggleOnlyUnindexed() },
                     onSyncDirectory = {
                         discoverSession.syncCurrentDirectory { result ->
                             result.onSuccess { resp ->
@@ -1145,8 +1147,9 @@ private fun TvDirectoryTopBar(
                             modifier = Modifier.size(18.dp)
                         )
                         TvActionChip(
-                            label = seg.displayName,
+                            label = if (seg.displayName.length > 22) seg.displayName.take(20) + "…" else seg.displayName,
                             selected = isLast,
+                            modifier = Modifier.widthIn(max = 260.dp),
                             onClick = { if (!isLast) onClickLibraryBreadcrumb(seg) }
                         )
                     }
@@ -1172,8 +1175,9 @@ private fun TvDirectoryTopBar(
                             modifier = Modifier.size(18.dp)
                         )
                         TvActionChip(
-                            label = seg.displayName,
+                            label = if (seg.displayName.length > 22) seg.displayName.take(20) + "…" else seg.displayName,
                             selected = isLast,
+                            modifier = Modifier.widthIn(max = 260.dp),
                             onClick = { if (!isLast) onClickDiscoverBreadcrumb(seg) }
                         )
                     }

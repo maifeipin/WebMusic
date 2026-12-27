@@ -421,7 +421,9 @@ data class PreparePlayResponse(
 data class SyncDirectoryRequest(
     val sourceId: Int,
     val path: String = "",
-    val maxFiles: Int = 500
+    val maxFiles: Int? = null,
+    val offset: Int = 0,
+    val batchSize: Int = 200
 )
 
 data class SyncDirectoryResponse(
@@ -429,6 +431,10 @@ data class SyncDirectoryResponse(
     val alreadyIndexedCount: Int = 0,
     val skippedCount: Int = 0,
     val totalMediaCount: Int = 0,
+    val processedCount: Int = 0,
+    val offset: Int = 0,
+    val nextOffset: Int = 0,
+    val hasMore: Boolean = false,
     val backfillQueuedCount: Int = 0
 )
 
