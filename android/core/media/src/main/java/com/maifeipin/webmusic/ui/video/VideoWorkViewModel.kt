@@ -8,9 +8,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.maifeipin.webmusic.core.network.PersonRoleFilter
 import com.maifeipin.webmusic.core.network.TokenManager
 import com.maifeipin.webmusic.core.network.VideoWorkDetailDto
 import com.maifeipin.webmusic.core.network.VideoWorkGenreFacetDto
+import com.maifeipin.webmusic.core.network.VideoWorkPersonDto
 import com.maifeipin.webmusic.core.network.VideoWorkShelfDto
 import com.maifeipin.webmusic.core.network.VideoWorkSortOption
 import com.maifeipin.webmusic.core.network.VideoWorkSummaryDto
@@ -96,15 +98,33 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
     var detailError by mutableStateOf<String?>(null)
         private set
 
+    // 人物反查作品页状态（区分 全部 / 导演作品 / 参演作品）
+    var activePersonName by mutableStateOf<String?>(null)
+        private set
+    var activePersonRole by mutableStateOf(PersonRoleFilter.ALL)
+        private set
+    var personWorks by mutableStateOf<List<VideoWorkSummaryDto>>(emptyList())
+        private set
+    var personTotalWorks by mutableIntStateOf(0)
+        private set
+    var isPersonLoading by mutableStateOf(false)
+        private set
+    var personError by mutableStateOf<String?>(null)
+        private set
+    var activePersonProfile by mutableStateOf<VideoWorkPersonDto?>(null)
+        private set
+
     private var heroJob: Job? = null
     private var shelvesJob: Job? = null
     private var facetsJob: Job? = null
     private var wallJob: Job? = null
     private var detailJob: Job? = null
+    private var personJob: Job? = null
     private var shelvesVersion = 0L
     private var facetsVersion = 0L
     private var wallQueryVersion = 0L
     private var detailQueryVersion = 0L
+    private var personQueryVersion = 0L
 
     fun bind(tm: TokenManager) {
         tokenManager = tm
@@ -121,10 +141,12 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
         facetsJob?.cancel()
         wallJob?.cancel()
         detailJob?.cancel()
+        personJob?.cancel()
         shelvesVersion++
         facetsVersion++
         wallQueryVersion++
         detailQueryVersion++
+        personQueryVersion++
         heroWorks = emptyList()
         heroLoadedOnce = false
         isHeroLoading = false
@@ -146,6 +168,13 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
         activeDetail = null
         isDetailLoading = false
         detailError = null
+        activePersonName = null
+        activePersonRole = PersonRoleFilter.ALL
+        personWorks = emptyList()
+        personTotalWorks = 0
+        isPersonLoading = false
+        personError = null
+        activePersonProfile = null
     }
 
     fun loadHeroWorksIfNeeded(forceRefresh: Boolean = false) {
@@ -491,5 +520,80 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
         activeDetail = null
         detailError = null
         isDetailLoading = false
+    }
+
+    fun openPerson(name: String, initialRole: PersonRoleFilter = PersonRoleFilter.ALL, profile: VideoWorkPersonDto? = null) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        // 若从详情页点演员进入，先收起详情页，再展示人物页，用户点新作品可无缝进新详情
+        dismissWorkDetail()
+        activePersonName = clean
+        activePersonRole = initialRole
+        activePersonProfile = profile
+        loadPersonWorks(clean, initialRole)
+    }
+
+    fun selectPersonRole(role: PersonRoleFilter) {
+        val name = activePersonName ?: return
+        if (activePersonRole == role) return
+        activePersonRole = role
+        loadPersonWorks(name, role)
+    }
+
+    fun retryPersonWorks() {
+        val name = activePersonName ?: return
+        loadPersonWorks(name, activePersonRole)
+    }
+
+    fun dismissPerson() {
+        personJob?.cancel()
+        personQueryVersion++
+        activePersonName = null
+        activePersonRole = PersonRoleFilter.ALL
+        personWorks = emptyList()
+        personTotalWorks = 0
+        isPersonLoading = false
+        personError = null
+        activePersonProfile = null
+    }
+
+    private fun loadPersonWorks(name: String, role: PersonRoleFilter) {
+        val tm = tokenManager ?: return
+        if (tm.token.isNullOrBlank()) return
+        personJob?.cancel()
+        val version = ++personQueryVersion
+        personWorks = emptyList()
+        personTotalWorks = 0
+        personError = null
+        isPersonLoading = true
+        personJob = viewModelScope.launch {
+            try {
+                val api = WebMusicNetwork.createApi(tm)
+                val resp = withContext(Dispatchers.IO) {
+                    api.getVideoWorks(
+                        person = name,
+                        role = role.apiValue,
+                        sortBy = VideoWorkSortOption.COMPOSITE.apiSortBy,
+                        sortDirection = "desc",
+                        page = 1,
+                        pageSize = 60
+                    )
+                }
+                if (isActive && version == personQueryVersion) {
+                    personWorks = resp.items
+                    personTotalWorks = resp.total
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isActive && version == personQueryVersion) {
+                    personError = "加载人物作品失败：${e.message ?: "请检查网络"}"
+                }
+            } finally {
+                if (isActive && version == personQueryVersion) {
+                    isPersonLoading = false
+                }
+            }
+        }
     }
 }

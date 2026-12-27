@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -47,7 +48,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.network.PersonRoleFilter
 import com.maifeipin.webmusic.core.network.TokenManager
+import com.maifeipin.webmusic.core.network.VideoWorkPersonDto
+import com.maifeipin.webmusic.core.network.VideoWorkSummaryDto
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.player.VideoPlaybackContext
 import com.maifeipin.webmusic.tv.ui.components.TvActionChip
@@ -68,6 +72,7 @@ import com.maifeipin.webmusic.tv.ui.theme.TvColors
 import com.maifeipin.webmusic.tv.ui.theme.TvPreferences
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.tv.ui.video.TvPagingFooterButton
+import com.maifeipin.webmusic.tv.ui.video.TvWorkPosterCard
 import com.maifeipin.webmusic.ui.host.WebMusicHostState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -100,6 +105,10 @@ class TvSearchStateHolder(
         private set
 
     var results by mutableStateOf<List<MediaFileDto>>(emptyList())
+        private set
+    var matchedPeople by mutableStateOf<List<VideoWorkPersonDto>>(emptyList())
+        private set
+    var matchedWorks by mutableStateOf<List<VideoWorkSummaryDto>>(emptyList())
         private set
     var total by mutableIntStateOf(0)
         private set
@@ -153,9 +162,27 @@ class TvSearchStateHolder(
                         mediaType = selectedFilter.apiMediaType
                     )
                 }
+                val metaPeople = if (!append && selectedFilter != TvSearchFilter.AUDIO) {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            api.getVideoWorkPeople(query = clean, role = "any", limit = 10).items
+                        }
+                    }.getOrDefault(emptyList())
+                } else matchedPeople
+                val metaWorks = if (!append && selectedFilter != TvSearchFilter.AUDIO) {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            api.getVideoWorks(tag = clean, sortBy = "composite", sortDirection = "desc", page = 1, pageSize = 12).items
+                        }
+                    }.getOrDefault(emptyList())
+                } else matchedWorks
                 if (version == queryVersion) {
                     total = resp.total
                     page = nextPage
+                    if (!append) {
+                        matchedPeople = metaPeople
+                        matchedWorks = metaWorks
+                    }
                     results = if (append) {
                         val seen = results.map { it.id }.toHashSet()
                         results + resp.files.filter { seen.add(it.id) }
@@ -181,6 +208,8 @@ class TvSearchStateHolder(
         activeJob?.cancel()
         queryVersion++
         results = emptyList()
+        matchedPeople = emptyList()
+        matchedWorks = emptyList()
         total = 0
         page = 1
         error = null
@@ -220,7 +249,9 @@ fun TvSearchScreen(
     leftRailFocusRequester: FocusRequester,
     focusRestoreToken: Long,
     onLocateVideoInDirectory: (MediaFileDto) -> Unit,
-    onLocateAudioInDirectory: (MediaFileDto) -> Unit
+    onLocateAudioInDirectory: (MediaFileDto) -> Unit,
+    onOpenWorkDetail: (Int) -> Unit = {},
+    onOpenPerson: (VideoWorkPersonDto, PersonRoleFilter) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val typography = TvTheme.typography
@@ -408,10 +439,10 @@ fun TvSearchScreen(
                     }
                 )
             }
-            searchState.submittedQuery.isNotBlank() && results.isEmpty() -> {
+            searchState.submittedQuery.isNotBlank() && results.isEmpty() && searchState.matchedPeople.isEmpty() && searchState.matchedWorks.isEmpty() -> {
                 TvEmptyOrErrorCard(
                     title = "未找到相关内容",
-                    subtitle = "尝试更换关键词，或将筛选切换为「全部」",
+                    subtitle = "尝试更换关键词（支持片名、导演、演员、分类标签、歌名或歌手），或将筛选切换为「全部」",
                     actionLabel = if (searchState.filter != TvSearchFilter.ALL) "切到全部" else null,
                     onAction = if (searchState.filter != TvSearchFilter.ALL) {
                         { searchState.selectFilter(TvSearchFilter.ALL, host.auth.tokenManager) }
@@ -431,7 +462,7 @@ fun TvSearchScreen(
                     ) {
                         Text(text = "全库跨源检索", style = typography.sectionTitle)
                         Text(
-                            text = "支持按片名、剧集、歌手、专辑或文件名搜索。找到视频后可直接播放，或按「定位目录 / 菜单键」直达所在目录与对应集数位置（按返回键可原样回到当前搜索结果）。",
+                            text = "支持按片名、导演（如 诺兰）、演员（如 周星驰）、分类标签（如 科幻 / 悬疑 / 玄幻）、国家、歌手或文件名搜索。点击人物可严格区分「导演作品」与「参演作品」。",
                             style = typography.subtitle
                         )
                     }
@@ -444,9 +475,65 @@ fun TvSearchScreen(
                 LazyColumn(
                     state = listState,
                     contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 44.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
+                    // 影视人物分区（导演 / 演员动态检索）
+                    if (searchState.matchedPeople.isNotEmpty()) {
+                        item(key = "sr_people_section") {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "影视人物（${searchState.matchedPeople.size}）",
+                                    style = typography.sectionTitle
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    itemsIndexed(searchState.matchedPeople, key = { _, p -> "p_${p.name}" }) { _, person ->
+                                        val desc = buildString {
+                                            append(person.name)
+                                            if (person.directorCount > 0 || person.actorCount > 0) {
+                                                append(" · ")
+                                                if (person.directorCount > 0) append("导${person.directorCount}")
+                                                if (person.directorCount > 0 && person.actorCount > 0) append(" ")
+                                                if (person.actorCount > 0) append("演${person.actorCount}")
+                                            }
+                                        }
+                                        TvActionChip(
+                                            label = desc,
+                                            onClick = { onOpenPerson(person, PersonRoleFilter.ALL) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 影视作品标签/标题命中分区
+                    if (searchState.matchedWorks.isNotEmpty()) {
+                        item(key = "sr_works_section") {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "相关影视作品（${searchState.matchedWorks.size}）",
+                                    style = typography.sectionTitle
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    itemsIndexed(searchState.matchedWorks, key = { _, w -> "sw_${w.id}" }) { _, work ->
+                                        TvWorkPosterCard(
+                                            work = work,
+                                            serverUrl = host.auth.activeServerUrl,
+                                            modifier = Modifier.width(146.dp),
+                                            onClick = { onOpenWorkDetail(work.id) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (results.isNotEmpty() && (searchState.matchedPeople.isNotEmpty() || searchState.matchedWorks.isNotEmpty())) {
+                        item(key = "sr_files_header") {
+                            Text(text = "NAS 文件匹配（${searchState.total}）", style = typography.sectionTitle)
+                        }
+                    }
                     itemsIndexed(results, key = { _, item -> "sr_${item.id}" }) { idx, item ->
                         val itemKey = "sr_${item.id}"
                         if (item.isVideo()) {

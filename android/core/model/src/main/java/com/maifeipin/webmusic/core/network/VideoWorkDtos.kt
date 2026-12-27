@@ -183,10 +183,41 @@ data class VideoWorkGenreFacetDto(
     val count: Int = 0
 )
 
+data class VideoWorkCountryFacetDto(
+    val key: String = "",
+    val label: String = "",
+    val count: Int = 0
+)
+
+data class VideoWorkDecadeFacetDto(
+    val decade: Int = 0,
+    val label: String = "",
+    val count: Int = 0
+)
+
+data class VideoWorkPersonDto(
+    val name: String = "",
+    val directorCount: Int = 0,
+    val actorCount: Int = 0,
+    val totalCount: Int = 0
+)
+
+data class VideoWorkPeopleResponse(
+    val items: List<VideoWorkPersonDto> = emptyList()
+)
+
 data class VideoWorkFacetsResponse(
     val total: Int = 0,
-    val genres: List<VideoWorkGenreFacetDto> = emptyList()
+    val genres: List<VideoWorkGenreFacetDto> = emptyList(),
+    val countries: List<VideoWorkCountryFacetDto> = emptyList(),
+    val decades: List<VideoWorkDecadeFacetDto> = emptyList()
 )
+
+enum class PersonRoleFilter(val apiValue: String, val label: String) {
+    ALL("any", "全部"),
+    DIRECTOR("director", "导演作品"),
+    ACTOR("actor", "参演作品")
+}
 
 data class VideoWorkShelfDto(
     val id: String = "",

@@ -96,11 +96,16 @@ interface WebMusicApi {
         @Body ids: List<Int>
     ): List<MediaFileDto>
 
-    // --- 影视作品与海报墙（Phase 3.3B / 3.3E） ---
+    // --- 影视作品与海报墙（Phase 3.3B / 3.3E — 数据驱动分组、分类与演职员检索） ---
     @GET("api/video-works")
     suspend fun getVideoWorks(
         @Query("workType") workType: String? = null,
         @Query("genre") genre: String? = null,
+        @Query("person") person: String? = null,
+        @Query("role") role: String? = null,
+        @Query("country") country: String? = null,
+        @Query("decade") decade: Int? = null,
+        @Query("tag") tag: String? = null,
         @Query("search") search: String? = null,
         @Query("year") year: Int? = null,
         @Query("minScore") minScore: Double? = null,
@@ -109,6 +114,13 @@ interface WebMusicApi {
         @Query("page") page: Int = 1,
         @Query("pageSize") pageSize: Int = 40
     ): PagedVideoWorksResponse
+
+    @GET("api/video-works/people")
+    suspend fun getVideoWorkPeople(
+        @Query("q") query: String? = null,
+        @Query("role") role: String = "any",
+        @Query("limit") limit: Int = 24
+    ): VideoWorkPeopleResponse
 
     @GET("api/video-works/facets")
     suspend fun getVideoWorkFacets(

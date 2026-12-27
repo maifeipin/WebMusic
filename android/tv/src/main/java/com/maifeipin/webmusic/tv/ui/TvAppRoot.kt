@@ -68,6 +68,7 @@ import com.maifeipin.webmusic.tv.ui.theme.TvLayoutSpec
 import com.maifeipin.webmusic.tv.ui.theme.TvPreferences
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.tv.ui.theme.TvVideoViewMode
+import com.maifeipin.webmusic.tv.ui.video.TvPersonWorksScreen
 import com.maifeipin.webmusic.tv.ui.video.TvVideoScreen
 import com.maifeipin.webmusic.tv.ui.video.TvVideoWorkDetailScreen
 import com.maifeipin.webmusic.ui.host.WebMusicHostState
@@ -319,9 +320,10 @@ private fun TvAuthenticatedShell(
         }
     }
 
-    // 分层系统返回键：详情页与目录浏览器自行接管返回栈；其余栏目维持既有逐层退出逻辑
+    // 分层系统返回键：详情页、人物页与目录浏览器自行接管返回栈；其余栏目维持既有逐层退出逻辑
     val hasActiveWorkDetail = host.library.videoWorkViewModel.activeWorkId != null
-    BackHandler(enabled = host.video.activeSong == null && !hasActiveWorkDetail && selectedDestination != TvNavDestination.DIRECTORIES) {
+    val hasActivePersonOverlay = host.library.videoWorkViewModel.activePersonName != null
+    BackHandler(enabled = host.video.activeSong == null && !hasActiveWorkDetail && !hasActivePersonOverlay && selectedDestination != TvNavDestination.DIRECTORIES) {
         if (isFocusInContent) {
             runCatching { currentRailRequester.requestFocus() }
         } else if (selectedDestination != TvNavDestination.HOME) {
@@ -338,12 +340,13 @@ private fun TvAuthenticatedShell(
         }
     }
 
-    // 全屏 Emby / Jellyfin 风格影视详情页浮层（位于视频播放器下方、主框架上方，退出播放器自动回到原详情页）
+    // 全屏 Emby / Jellyfin 风格影视详情页浮层（位于人物页与主框架上方、视频播放器下方）
     if (hasActiveWorkDetail) {
         TvVideoWorkDetailScreen(
             host = host,
             onLocateDirectory = { ref, highlightId ->
                 val origin = selectedDestination
+                host.library.videoWorkViewModel.dismissPerson()
                 host.library.videoWorkViewModel.dismissWorkDetail()
                 openDirectoryRefFrom(
                     origin = origin,
@@ -352,8 +355,26 @@ private fun TvAuthenticatedShell(
                     preferredFilter = DirectoryMediaFilter.ALL
                 )
             },
+            onOpenPerson = { personName, role ->
+                host.library.videoWorkViewModel.openPerson(personName, role)
+            },
             onDismiss = {
                 host.library.videoWorkViewModel.dismissWorkDetail()
+                onBumpFocusRestore()
+            }
+        )
+        return
+    }
+
+    // 全屏影视人物作品页浮层（区分 全部 / 导演作品 / 参演作品）
+    if (hasActivePersonOverlay) {
+        TvPersonWorksScreen(
+            host = host,
+            onOpenWorkDetail = { workId ->
+                host.library.videoWorkViewModel.openWorkDetail(workId)
+            },
+            onDismiss = {
+                host.library.videoWorkViewModel.dismissPerson()
                 onBumpFocusRestore()
             }
         )
@@ -567,6 +588,12 @@ private fun TvAuthenticatedShell(
                         },
                         onLocateAudioInDirectory = { song ->
                             locateAudioFrom(TvNavDestination.SEARCH, song)
+                        },
+                        onOpenWorkDetail = { workId ->
+                            host.library.videoWorkViewModel.openWorkDetail(workId)
+                        },
+                        onOpenPerson = { person, role ->
+                            host.library.videoWorkViewModel.openPerson(person.name, role, person)
                         }
                     )
                     TvNavDestination.SETTINGS -> TvSettingsScreen(

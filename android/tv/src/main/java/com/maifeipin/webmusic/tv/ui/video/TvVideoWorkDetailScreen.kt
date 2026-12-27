@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.maifeipin.webmusic.core.network.PersonRoleFilter
 import com.maifeipin.webmusic.core.network.VideoWorkDetailDto
 import com.maifeipin.webmusic.core.network.VideoWorkFileLinkDto
 import com.maifeipin.webmusic.core.network.VideoWorkFormatter
@@ -84,6 +85,7 @@ import kotlinx.coroutines.delay
 fun TvVideoWorkDetailScreen(
     host: WebMusicHostState,
     onLocateDirectory: (DirectoryRef, Int?) -> Unit,
+    onOpenPerson: (String, PersonRoleFilter) -> Unit = { _, _ -> },
     onDismiss: () -> Unit
 ) {
     val workVm = host.library.videoWorkViewModel
@@ -105,6 +107,7 @@ fun TvVideoWorkDetailScreen(
                 host = host,
                 detail = detail,
                 onLocateDirectory = onLocateDirectory,
+                onOpenPerson = onOpenPerson,
                 onDismiss = onDismiss
             )
             isLoading -> {
@@ -150,6 +153,7 @@ private fun TvVideoWorkDetailContent(
     host: WebMusicHostState,
     detail: VideoWorkDetailDto,
     onLocateDirectory: (DirectoryRef, Int?) -> Unit,
+    onOpenPerson: (String, PersonRoleFilter) -> Unit,
     onDismiss: () -> Unit
 ) {
     val typography = TvTheme.typography
@@ -473,24 +477,46 @@ private fun TvVideoWorkDetailContent(
                             }
                         }
 
-                        // 导演 / 主演
+                        // 导演 / 主演（可点击反查该人物的全部导演作品 / 参演作品）
                         if (detail.directors.isNotEmpty() || detail.actors.isNotEmpty()) {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (detail.directors.isNotEmpty()) {
-                                    Text(
-                                        text = "导演：${detail.directors.take(4).joinToString(" / ")}",
-                                        style = typography.subtitle.copy(color = TvColors.TextSecondary),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "导演：",
+                                            style = typography.badge.copy(color = TvColors.TextMuted)
+                                        )
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            itemsIndexed(detail.directors.take(5), key = { _, n -> "dir_$n" }) { _, director ->
+                                                TvActionChip(
+                                                    label = director,
+                                                    onClick = { onOpenPerson(director, PersonRoleFilter.DIRECTOR) }
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                                 if (detail.actors.isNotEmpty()) {
-                                    Text(
-                                        text = "主演：${detail.actors.take(8).joinToString(" / ")}",
-                                        style = typography.subtitle.copy(color = TvColors.TextSecondary),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "主演：",
+                                            style = typography.badge.copy(color = TvColors.TextMuted)
+                                        )
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            itemsIndexed(detail.actors.take(10), key = { _, n -> "act_$n" }) { _, actor ->
+                                                TvActionChip(
+                                                    label = actor,
+                                                    onClick = { onOpenPerson(actor, PersonRoleFilter.ACTOR) }
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
