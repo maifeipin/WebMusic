@@ -44,6 +44,14 @@ public class AppDbContext : DbContext
     public DbSet<VirtualCollection> VirtualCollections { get; set; }
     public DbSet<AutoTagRule> AutoTagRules { get; set; }
 
+    // Independent video works & metadata center (Phase 3.3B — decoupled from MusicBrainz music tables)
+    public DbSet<VideoWork> VideoWorks { get; set; }
+    public DbSet<VideoWorkSeason> VideoWorkSeasons { get; set; }
+    public DbSet<VideoWorkFileLink> VideoWorkFileLinks { get; set; }
+    public DbSet<VideoWorkExternalId> VideoWorkExternalIds { get; set; }
+    public DbSet<VideoWorkRating> VideoWorkRatings { get; set; }
+    public DbSet<MediaArtworkAsset> MediaArtworkAssets { get; set; }
+
     // Pocket ID OIDC server-side auth flows, sessions, and BCL anti-replay/tombstones
     public DbSet<OidcAuthFlow> OidcAuthFlows { get; set; }
     public DbSet<OidcSession> OidcSessions { get; set; }
@@ -436,6 +444,52 @@ public class AppDbContext : DbContext
 
         modelBuilder.Entity<MediaExternalReference>()
             .HasIndex(r => new { r.MediaItemId, r.Provider, r.SubjectType });
+
+        // Independent video works & metadata center (Phase 3.3B)
+        modelBuilder.Entity<VideoWork>()
+            .HasIndex(w => new { w.WorkType, w.MatchStatus });
+
+        modelBuilder.Entity<VideoWork>()
+            .HasIndex(w => w.DoubanScore);
+
+        modelBuilder.Entity<VideoWork>()
+            .HasIndex(w => w.ImdbScore);
+
+        modelBuilder.Entity<VideoWork>()
+            .HasIndex(w => w.TmdbScore);
+
+        modelBuilder.Entity<VideoWork>()
+            .HasIndex(w => w.MetadataRefreshAfter);
+
+        modelBuilder.Entity<VideoWorkSeason>()
+            .HasIndex(s => new { s.VideoWorkId, s.SeasonNumber })
+            .IsUnique();
+
+        modelBuilder.Entity<VideoWorkFileLink>()
+            .HasIndex(l => new { l.VideoWorkId, l.MediaFileId })
+            .IsUnique();
+
+        modelBuilder.Entity<VideoWorkFileLink>()
+            .HasIndex(l => l.MediaFileId);
+
+        modelBuilder.Entity<VideoWorkFileLink>()
+            .HasOne(l => l.MediaFile)
+            .WithMany()
+            .HasForeignKey(l => l.MediaFileId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<VideoWorkExternalId>()
+            .HasIndex(e => new { e.VideoWorkId, e.Provider, e.SeasonNumber });
+
+        modelBuilder.Entity<VideoWorkExternalId>()
+            .HasIndex(e => new { e.Provider, e.ExternalId });
+
+        modelBuilder.Entity<VideoWorkRating>()
+            .HasIndex(r => new { r.VideoWorkId, r.Provider, r.SeasonNumber, r.EpisodeNumber });
+
+        modelBuilder.Entity<MediaArtworkAsset>()
+            .HasIndex(a => new { a.OwnerType, a.OwnerKey, a.ImageType })
+            .IsUnique();
 
         // Pocket ID OIDC tables
         modelBuilder.Entity<OidcAuthFlow>()

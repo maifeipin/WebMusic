@@ -289,6 +289,12 @@ builder.Services.AddScoped<WebMusic.Backend.Services.TagService>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.PathResolver>(); // Centralized path resolution
 builder.Services.AddSingleton<WebMusic.Backend.Services.DirectoryEpisodeOrderCache>(); // Bounded cache for naturally sorted directory IDs
 builder.Services.AddSingleton<WebMusic.Backend.Services.DirectoryTreeIndexCache>(); // Per-source coalesced directory tree cache
+
+// Phase 3.3B: Standalone LAN MediaMetadataGateway HTTP client & video work metadata service
+builder.Services.Configure<WebMusic.Backend.Services.MetadataGatewayOptions>(
+    builder.Configuration.GetSection(WebMusic.Backend.Services.MetadataGatewayOptions.SectionName));
+builder.Services.AddHttpClient<WebMusic.Backend.Services.IMetadataGatewayClient, WebMusic.Backend.Services.MetadataGatewayClient>();
+builder.Services.AddScoped<WebMusic.Backend.Services.VideoWorkMetadataService>();
 builder.Services.AddSingleton<WebMusic.Backend.Services.AppReleaseStore>(); // In-app update APK manifest
 builder.Services.AddScoped<WebMusic.Backend.Services.DataManagementService>();
 builder.Services.AddScoped<WebMusic.Backend.Services.LyricsService>();

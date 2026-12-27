@@ -533,6 +533,68 @@ namespace WebMusic.Backend.Migrations
                     b.ToTable("Lyrics");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.MediaArtworkAsset", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("ContentSha256")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int?>("Height")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ImageType")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("OwnerKey")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("OwnerType")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("SourceKind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("SourceUrl")
+                        .HasMaxLength(2048)
+                        .HasColumnType("character varying(2048)");
+
+                    b.Property<string>("StoragePath")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("VersionTag")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int?>("Width")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("OwnerType", "OwnerKey", "ImageType")
+                        .IsUnique();
+
+                    b.ToTable("MediaArtworkAssets");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.MediaExternalReference", b =>
                 {
                     b.Property<int>("Id")
@@ -1862,6 +1924,319 @@ namespace WebMusic.Backend.Migrations
                     b.ToTable("Users");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWork", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("ActorsJson")
+                        .HasColumnType("text");
+
+                    b.Property<string>("CandidatesJson")
+                        .HasColumnType("text");
+
+                    b.Property<double?>("CompositeScore")
+                        .HasColumnType("double precision");
+
+                    b.Property<string>("CountriesJson")
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DirectorsJson")
+                        .HasColumnType("text");
+
+                    b.Property<double?>("DoubanScore")
+                        .HasColumnType("double precision");
+
+                    b.Property<long?>("DoubanVotes")
+                        .HasColumnType("bigint");
+
+                    b.Property<int?>("EpisodeCount")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("GenresJson")
+                        .HasColumnType("text");
+
+                    b.Property<double?>("ImdbScore")
+                        .HasColumnType("double precision");
+
+                    b.Property<long?>("ImdbVotes")
+                        .HasColumnType("bigint");
+
+                    b.Property<bool>("IsDegradedMetadata")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsManualLocked")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("LanguagesJson")
+                        .HasColumnType("text");
+
+                    b.Property<DateTime?>("LastMetadataSyncAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<double?>("MatchConfidence")
+                        .HasColumnType("double precision");
+
+                    b.Property<string>("MatchMethod")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("MatchStatus")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("MatchedBy")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime?>("MetadataRefreshAfter")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("OriginalTitle")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<int?>("ReleaseYear")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("RuntimeMinutes")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("SeasonCount")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("SortTitle")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("Summary")
+                        .HasColumnType("text");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<double?>("TmdbScore")
+                        .HasColumnType("double precision");
+
+                    b.Property<long?>("TmdbVotes")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("WorkType")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DoubanScore");
+
+                    b.HasIndex("ImdbScore");
+
+                    b.HasIndex("MetadataRefreshAfter");
+
+                    b.HasIndex("TmdbScore");
+
+                    b.HasIndex("WorkType", "MatchStatus");
+
+                    b.ToTable("VideoWorks");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWorkExternalId", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("CanonicalUrl")
+                        .HasMaxLength(1024)
+                        .HasColumnType("character varying(1024)");
+
+                    b.Property<string>("ExternalId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<int?>("SeasonNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("VerifiedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("VideoWorkId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Provider", "ExternalId");
+
+                    b.HasIndex("VideoWorkId", "Provider", "SeasonNumber");
+
+                    b.ToTable("VideoWorkExternalIds");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWorkFileLink", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("EpisodeEnd")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("EpisodeStart")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("HdrTag")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<bool>("IsManualLocked")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsPrimaryVersion")
+                        .HasColumnType("boolean");
+
+                    b.Property<int>("MediaFileId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ResolutionTag")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<int?>("SeasonId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("VersionLabel")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int>("VideoWorkId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("MediaFileId");
+
+                    b.HasIndex("SeasonId");
+
+                    b.HasIndex("VideoWorkId", "MediaFileId")
+                        .IsUnique();
+
+                    b.ToTable("VideoWorkFileLinks");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWorkRating", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<int?>("EpisodeNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<double>("MaxScore")
+                        .HasColumnType("double precision");
+
+                    b.Property<DateTime>("ObservedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<DateTime?>("RefreshAfter")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<double>("Score")
+                        .HasColumnType("double precision");
+
+                    b.Property<int?>("SeasonNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<int>("VideoWorkId")
+                        .HasColumnType("integer");
+
+                    b.Property<long?>("VoteCount")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("VideoWorkId", "Provider", "SeasonNumber", "EpisodeNumber");
+
+                    b.ToTable("VideoWorkRatings");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWorkSeason", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<int?>("EpisodeCount")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("ReleaseYear")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("SeasonNumber")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Summary")
+                        .HasColumnType("text");
+
+                    b.Property<string>("Title")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("VideoWorkId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("VideoWorkId", "SeasonNumber")
+                        .IsUnique();
+
+                    b.ToTable("VideoWorkSeasons");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.VirtualCollection", b =>
                 {
                     b.Property<int>("Id")
@@ -2317,6 +2692,64 @@ namespace WebMusic.Backend.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWorkExternalId", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.VideoWork", "VideoWork")
+                        .WithMany("ExternalIds")
+                        .HasForeignKey("VideoWorkId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("VideoWork");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWorkFileLink", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.MediaFile", "MediaFile")
+                        .WithMany()
+                        .HasForeignKey("MediaFileId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("WebMusic.Backend.Models.VideoWorkSeason", "Season")
+                        .WithMany()
+                        .HasForeignKey("SeasonId");
+
+                    b.HasOne("WebMusic.Backend.Models.VideoWork", "VideoWork")
+                        .WithMany("FileLinks")
+                        .HasForeignKey("VideoWorkId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("MediaFile");
+
+                    b.Navigation("Season");
+
+                    b.Navigation("VideoWork");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWorkRating", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.VideoWork", "VideoWork")
+                        .WithMany("Ratings")
+                        .HasForeignKey("VideoWorkId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("VideoWork");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWorkSeason", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.VideoWork", "VideoWork")
+                        .WithMany("Seasons")
+                        .HasForeignKey("VideoWorkId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("VideoWork");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.VirtualCollection", b =>
                 {
                     b.HasOne("WebMusic.Backend.Models.User", "User")
@@ -2413,6 +2846,17 @@ namespace WebMusic.Backend.Migrations
                     b.Navigation("Children");
 
                     b.Navigation("MediaItems");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.VideoWork", b =>
+                {
+                    b.Navigation("ExternalIds");
+
+                    b.Navigation("FileLinks");
+
+                    b.Navigation("Ratings");
+
+                    b.Navigation("Seasons");
                 });
 #pragma warning restore 612, 618
         }
