@@ -328,10 +328,106 @@ public class VideoWorkMetadataIntegrationTests
             await controller.GetShelves(limitPerShelf: 8));
         var shelvesJson = System.Text.Json.JsonSerializer.Serialize(shelvesRes.Value, unescapedOpts);
         Assert.Contains("high_score", shelvesJson);
-        Assert.Contains("genre_scifi", shelvesJson);
-        Assert.Contains("genre_mystery", shelvesJson);
-        Assert.Contains("genre_fantasy", shelvesJson);
+        Assert.Contains("genre_科幻", shelvesJson);
+        Assert.Contains("genre_悬疑", shelvesJson);
+        Assert.Contains("genre_奇幻", shelvesJson);
         Assert.DoesNotContain("type_doc", shelvesJson);
+    }
+
+    [Fact]
+    public async Task VideoWorksController_SupportsPersonRoleSplit_AndDynamicNewGenreDiscovery()
+    {
+        var (conn, db) = await CreateDbAsync();
+        await using var _ = conn;
+        await using var __ = db;
+
+        db.VideoWorks.AddRange(
+            new VideoWork
+            {
+                Id = 10, WorkType = "movie", Title = "功夫", SortTitle = "功夫", ReleaseYear = 2004,
+                GenresJson = "[\"喜剧\",\"动作\",\"赛博朋克\"]", // verify brand-new genre auto-discovers with zero code edits!
+                CountriesJson = "[\"中国香港\"]",
+                DirectorsJson = "[\"周星驰\"]",
+                ActorsJson = "[\"周星驰\",\"元秋\"]",
+                CompositeScore = 8.8, MatchStatus = "manual_locked"
+            },
+            new VideoWork
+            {
+                Id = 11, WorkType = "movie", Title = "美人鱼", SortTitle = "美人鱼", ReleaseYear = 2016,
+                GenresJson = "[\"喜剧\",\"爱情\"]",
+                CountriesJson = "[\"中国大陆\"]",
+                DirectorsJson = "[\"周星驰\"]",
+                ActorsJson = "[\"邓超\",\"林允\"]",
+                CompositeScore = 7.2, MatchStatus = "manual_locked"
+            },
+            new VideoWork
+            {
+                Id = 12, WorkType = "movie", Title = "星际穿越", SortTitle = "星际穿越", ReleaseYear = 2014,
+                GenresJson = "[\"科幻\",\"剧情\"]",
+                CountriesJson = "[\"美国\"]",
+                DirectorsJson = "[\"克里斯托弗·诺兰\"]",
+                ActorsJson = "[\"马修·麦康纳\"]",
+                CompositeScore = 9.4, MatchStatus = "manual_locked"
+            });
+        await db.SaveChangesAsync();
+
+        var controller = new WebMusic.Backend.Controllers.VideoWorksController(
+            db,
+            new FakeGatewayClient(),
+            new VideoWorkMetadataService(db, new FakeGatewayClient(), NullLogger<VideoWorkMetadataService>.Instance),
+            new DummyHttpClientFactory(),
+            NullLogger<WebMusic.Backend.Controllers.VideoWorksController>.Instance)
+        {
+            ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+            {
+                HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+                {
+                    User = new System.Security.Claims.ClaimsPrincipal(
+                        new System.Security.Claims.ClaimsIdentity(new[]
+                        {
+                            new System.Security.Claims.Claim("sub", "1"),
+                            new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Role, "Admin")
+                        }, "test"))
+                }
+            }
+        };
+
+        var unescapedOpts = new System.Text.Json.JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
+
+        // 1) 周星驰 as ACTOR -> ONLY 功夫 (excludes 美人鱼 where he only directed!)
+        var actorJson = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+                await controller.ListWorks(person: "周星驰", role: "actor")).Value, unescapedOpts);
+        Assert.Contains("功夫", actorJson);
+        Assert.DoesNotContain("美人鱼", actorJson);
+
+        // 2) 周星驰 as DIRECTOR -> BOTH 功夫 and 美人鱼
+        var dirJson = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+                await controller.ListWorks(person: "周星驰", role: "director")).Value, unescapedOpts);
+        Assert.Contains("功夫", dirJson);
+        Assert.Contains("美人鱼", dirJson);
+
+        // 3) People search finds 诺兰 & reports exact directorCount / actorCount
+        var peopleJson = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+                await controller.SearchPeople(q: "诺兰")).Value, unescapedOpts);
+        Assert.Contains("克里斯托弗·诺兰", peopleJson);
+        Assert.Contains("\"directorCount\":1", peopleJson);
+        Assert.Contains("\"actorCount\":0", peopleJson);
+
+        // 4) Brand-new genre "赛博朋克" automatically shows up in /facets AND /shelves with ZERO hardcoded code
+        var facetsJson = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+                await controller.GetFacets()).Value, unescapedOpts);
+        Assert.Contains("赛博朋克", facetsJson);
+        var shelvesJson = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+                await controller.GetShelves(maxGenreShelves: 15)).Value, unescapedOpts);
+        Assert.Contains("赛博朋克", shelvesJson);
     }
 
     private sealed class DummyHttpClientFactory : IHttpClientFactory
