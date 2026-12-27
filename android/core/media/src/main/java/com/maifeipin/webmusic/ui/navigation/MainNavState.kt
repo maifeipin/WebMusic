@@ -6,16 +6,22 @@ import com.maifeipin.webmusic.core.player.SharedPreferencesKeyValueStore
 import com.maifeipin.webmusic.ui.video.VideoHomeTab
 
 /**
- * 一级底部导航入口（阶段 2：三栏主导航）
+ * 一级底部导航入口（阶段 3.3E-Mobile：四栏主导航 影视 / 音乐 / 目录 / 我的）
  */
 enum class RootTab(val label: String) {
+    VIDEO("影视"),
     MUSIC("音乐"),
-    VIDEO("视频"),
+    DIRECTORIES("目录"),
     MINE("我的");
 
     companion object {
-        fun fromStored(raw: String?): RootTab =
-            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: MUSIC
+        fun fromStored(raw: String?): RootTab = when (raw?.trim()?.uppercase()) {
+            "VIDEO", "MOVIES" -> VIDEO
+            "MUSIC" -> MUSIC
+            "DIRECTORIES", "DIRECTORY", "DIR" -> DIRECTORIES
+            "MINE" -> MINE
+            else -> VIDEO
+        }
     }
 }
 
@@ -48,7 +54,7 @@ enum class MineSubTab(val label: String) {
 }
 
 data class MainNavSnapshot(
-    val rootTab: RootTab = RootTab.MUSIC,
+    val rootTab: RootTab = RootTab.VIDEO,
     val musicSubTab: MusicSubTab = MusicSubTab.LIBRARY,
     val videoSubTab: VideoHomeTab = VideoHomeTab.DIRECTORY,
     val mineSubTab: MineSubTab = MineSubTab.RECENT

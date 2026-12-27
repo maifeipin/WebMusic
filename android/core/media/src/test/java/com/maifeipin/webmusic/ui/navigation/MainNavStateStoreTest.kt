@@ -19,17 +19,17 @@ private class InMemoryNavKeyValueStore : KeyValueStore {
 class MainNavStateStoreTest {
 
     @Test
-    fun defaultLoadReturnsMusicLibraryVideoDirectoryAndMineRecent() {
+    fun defaultLoadReturnsMoviesLibraryVideoDirectoryAndMineRecent() {
         val store = MainNavStateStore(InMemoryNavKeyValueStore())
         val snap = store.load()
-        assertEquals(RootTab.MUSIC, snap.rootTab)
+        assertEquals(RootTab.VIDEO, snap.rootTab)
         assertEquals(MusicSubTab.LIBRARY, snap.musicSubTab)
         assertEquals(VideoHomeTab.DIRECTORY, snap.videoSubTab)
         assertEquals(MineSubTab.RECENT, snap.mineSubTab)
     }
 
     @Test
-    fun saveAndReloadPersistsAllRootAndSubTabsIncludingVideo() {
+    fun saveAndReloadPersistsAllFourRootTabsAndSubTabs() {
         val kv = InMemoryNavKeyValueStore()
         val store = MainNavStateStore(kv)
 
@@ -44,16 +44,31 @@ class MainNavStateStoreTest {
         assertEquals(VideoHomeTab.LIST, reloaded.videoSubTab)
         assertEquals(MineSubTab.FAVORITES, reloaded.mineSubTab)
 
-        store.saveRoot(RootTab.VIDEO)
+        store.saveRoot(RootTab.DIRECTORIES)
         store.saveMusicSub(MusicSubTab.OFFLINE)
         store.saveVideoSub(VideoHomeTab.RECENT)
         store.saveMineSub(MineSubTab.PLAYLISTS)
 
         val reloaded2 = MainNavStateStore(kv).load()
-        assertEquals(RootTab.VIDEO, reloaded2.rootTab)
+        assertEquals(RootTab.DIRECTORIES, reloaded2.rootTab)
         assertEquals(MusicSubTab.OFFLINE, reloaded2.musicSubTab)
         assertEquals(VideoHomeTab.RECENT, reloaded2.videoSubTab)
         assertEquals(MineSubTab.PLAYLISTS, reloaded2.mineSubTab)
+
+        store.saveRoot(RootTab.MUSIC)
+        assertEquals(RootTab.MUSIC, MainNavStateStore(kv).load().rootTab)
+    }
+
+    @Test
+    fun legacyAndAliasRootTabValuesMapCorrectly() {
+        assertEquals(RootTab.VIDEO, RootTab.fromStored("VIDEO"))
+        assertEquals(RootTab.VIDEO, RootTab.fromStored("video"))
+        assertEquals(RootTab.VIDEO, RootTab.fromStored("MOVIES"))
+        assertEquals(RootTab.DIRECTORIES, RootTab.fromStored("DIRECTORIES"))
+        assertEquals(RootTab.DIRECTORIES, RootTab.fromStored("directory"))
+        assertEquals(RootTab.DIRECTORIES, RootTab.fromStored("DIR"))
+        assertEquals(RootTab.MUSIC, RootTab.fromStored("MUSIC"))
+        assertEquals(RootTab.MINE, RootTab.fromStored("MINE"))
     }
 
     @Test
@@ -65,7 +80,7 @@ class MainNavStateStoreTest {
             putString("last_mine_sub_tab", "")
         }
         val snap = MainNavStateStore(kv).load()
-        assertEquals(RootTab.MUSIC, snap.rootTab)
+        assertEquals(RootTab.VIDEO, snap.rootTab)
         assertEquals(MusicSubTab.LIBRARY, snap.musicSubTab)
         assertEquals(VideoHomeTab.DIRECTORY, snap.videoSubTab)
         assertEquals(MineSubTab.RECENT, snap.mineSubTab)
