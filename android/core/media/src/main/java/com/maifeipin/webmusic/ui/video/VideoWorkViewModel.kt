@@ -204,7 +204,16 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 if (isActive) {
                     val withBackdrop = resp.items.filter { !it.backdropUrl.isNullOrBlank() }
-                    heroWorks = (if (withBackdrop.isNotEmpty()) withBackdrop else resp.items).take(HERO_LIMIT)
+                    val authoritative = withBackdrop.filter { item ->
+                        val douban = item.doubanScore
+                        val imdb = item.imdbScore
+                        (douban != null && douban > 0.0) || (imdb != null && imdb > 0.0)
+                    }
+                    heroWorks = when {
+                        authoritative.isNotEmpty() -> authoritative
+                        withBackdrop.isNotEmpty() -> withBackdrop
+                        else -> resp.items
+                    }.take(HERO_LIMIT)
                     heroLoadedOnce = true
                 }
             } catch (e: CancellationException) {

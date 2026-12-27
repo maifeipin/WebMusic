@@ -444,8 +444,11 @@ public class VideoWorksController : ControllerBase
             selectedRaw.Add((id, title, fWorkType, fGenre, minScore, sortBy, list.Count, ordered.Take(limitPerShelf).ToList()));
         }
 
-        // 1. Universal editorial shelves
-        TryAddShelf("high_score", "高分必看", null, null, 8.2, "composite", allWorks.Where(w => EffectiveScore(w) >= 8.2));
+        // 1. Universal editorial shelves (require meaningful vote count for 高分必看 so low-vote 10.0 entries don't crowd classics)
+        bool HasMeaningfulVotes(VideoWork w) =>
+            (w.DoubanVotes ?? 0) >= 500 || (w.ImdbVotes ?? 0) >= 1000 || (w.TmdbVotes ?? 0) >= 100;
+        TryAddShelf("high_score", "高分必看", null, null, 8.2, "composite",
+            allWorks.Where(w => EffectiveScore(w) >= 8.2 && HasMeaningfulVotes(w)));
         TryAddShelf("latest", "最新上映", null, null, null, "year", allWorks.Where(w => (w.ReleaseYear ?? 0) >= 2015), sortByYear: true);
 
         // 2. Work-type shelves when viewing all groups

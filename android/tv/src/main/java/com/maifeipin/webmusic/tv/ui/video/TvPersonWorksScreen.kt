@@ -145,6 +145,7 @@ fun TvPersonWorksScreen(
                     TvWorkPosterCard(
                         work = work,
                         serverUrl = host.auth.activeServerUrl,
+                        authToken = host.auth.tokenManager.token,
                         onFocused = {
                             if (idx >= works.size - cols * 2 && workVm.personError == null) {
                                 workVm.loadMorePersonWorks()

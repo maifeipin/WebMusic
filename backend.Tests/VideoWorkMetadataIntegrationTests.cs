@@ -253,6 +253,7 @@ public class VideoWorkMetadataIntegrationTests
                 ReleaseYear = 2014,
                 GenresJson = "[\"科幻\",\"剧情\"]",
                 ImdbScore = 8.7,
+                ImdbVotes = 50000,
                 CompositeScore = 8.7,
                 MatchStatus = "manual_locked"
             },
@@ -265,6 +266,7 @@ public class VideoWorkMetadataIntegrationTests
                 ReleaseYear = 2000,
                 GenresJson = "[\"悬疑\",\"惊悚\"]",
                 ImdbScore = 8.4,
+                ImdbVotes = 40000,
                 CompositeScore = 8.4,
                 MatchStatus = "manual_locked"
             },
@@ -277,6 +279,7 @@ public class VideoWorkMetadataIntegrationTests
                 ReleaseYear = 2024,
                 GenresJson = "[\"奇幻\",\"动画\"]",
                 ImdbScore = 8.3,
+                ImdbVotes = 5000,
                 CompositeScore = 8.3,
                 MatchStatus = "manual_locked"
             });

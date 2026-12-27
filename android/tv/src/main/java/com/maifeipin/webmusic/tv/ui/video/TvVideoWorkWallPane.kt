@@ -293,6 +293,7 @@ private fun TvPosterShelvesPane(
                                 TvWorkPosterCard(
                                     work = work,
                                     serverUrl = host.auth.activeServerUrl,
+                                    authToken = host.auth.tokenManager.token,
                                     modifier = Modifier
                                         .width(162.dp)
                                         .then(
@@ -437,6 +438,7 @@ private fun TvPosterPagedGridPane(
                     TvWorkPosterCard(
                         work = work,
                         serverUrl = host.auth.activeServerUrl,
+                        authToken = host.auth.tokenManager.token,
                         modifier = Modifier
                             .tvFocusItem(registry, itemKey)
                             .then(if (idx == 0) Modifier.focusRequester(firstFocusRequester) else Modifier)
@@ -480,6 +482,7 @@ private fun TvPosterPagedGridPane(
 internal fun TvWorkPosterCard(
     work: VideoWorkSummaryDto,
     serverUrl: String,
+    authToken: String? = null,
     modifier: Modifier = Modifier,
     onFocused: (() -> Unit)? = null,
     onClick: () -> Unit
@@ -541,6 +544,11 @@ internal fun TvWorkPosterCard(
                     AsyncImage(
                         model = ImageRequest.Builder(context)
                             .data(fullPosterUrl)
+                            .apply {
+                                if (!authToken.isNullOrBlank() && fullPosterUrl.startsWith(serverUrl.trimEnd('/'), ignoreCase = true)) {
+                                    addHeader("Authorization", "Bearer $authToken")
+                                }
+                            }
                             .size(targetPx.widthPx, targetPx.heightPx)
                             .crossfade(false)
                             .build(),

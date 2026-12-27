@@ -127,17 +127,20 @@ fun TvHomePreviewScreen(
         }
     }
 
+    val homeColumnState = rememberLazyListState()
     val continueRowState = rememberLazyListState()
     val dirRowState = rememberLazyListState()
     val musicRowState = rememberLazyListState()
     val continueRegistry = rememberTvItemFocusRegistry()
 
+    val hasHero = heroWorks.isNotEmpty()
     val hasContinue = continueCards.isNotEmpty()
     val hasPinned = pinnedDirs.isNotEmpty()
     val hasRootFallback = !hasPinned && rootSources.isNotEmpty()
     val continueKeys = remember(continueCards) { continueCards.map { "cw_${it.mediaId}" } }
+    val hasContinueRestoreSnapshot = focusMemory.get("home_continue") != null && focusRestoreToken > 0L
 
-    // 播放器退出或切回首页时恢复继续观看焦点
+    // 仅在退出播放器/明确需要恢复继续观看焦点时聚焦继续观看；首次打开首页优先让 Hero 完整展示在首屏
     TvRestoreListFocusEffect(
         restoreToken = focusRestoreToken,
         listState = continueRowState,
@@ -145,11 +148,18 @@ fun TvHomePreviewScreen(
         snapshot = focusMemory.get("home_continue"),
         registry = continueRegistry,
         fallbackRequester = firstFocusRequester,
-        enabled = hasContinue && host.video.activeSong == null
+        enabled = hasContinue && host.video.activeSong == null && (hasContinueRestoreSnapshot || !hasHero)
     )
 
-    LaunchedEffect(hasContinue, hasPinned, hasRootFallback, recentMusic.isNotEmpty()) {
-        if (!hasContinue) {
+    LaunchedEffect(hasHero, hasContinueRestoreSnapshot) {
+        if (hasHero && !hasContinueRestoreSnapshot) {
+            homeColumnState.scrollToItem(0)
+            runCatching { firstFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(hasContinue, hasHero, hasPinned, hasRootFallback, recentMusic.isNotEmpty()) {
+        if (!hasContinue && !hasHero) {
             val requested = runCatching { firstFocusRequester.requestFocus() }.isSuccess
             if (!requested && !hasPinned && !hasRootFallback && recentMusic.isEmpty()) {
                 runCatching { leftRailFocusRequester.requestFocus() }
@@ -158,6 +168,7 @@ fun TvHomePreviewScreen(
     }
 
     LazyColumn(
+        state = homeColumnState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             top = 8.dp,
@@ -166,11 +177,13 @@ fun TvHomePreviewScreen(
         verticalArrangement = Arrangement.spacedBy(layout.shelfSpacingDp.dp)
     ) {
         // ==================== Shelf 0: 轻量 Emby 风格静态 Hero 横幅（500ms 焦点防抖、零预告片） ====================
-        if (heroWorks.isNotEmpty()) {
+        if (hasHero) {
             item(key = "shelf_hero") {
                 TvHomeHeroBanner(
                     works = heroWorks,
                     serverUrl = host.auth.activeServerUrl,
+                    authToken = host.auth.tokenManager.token,
+                    primaryFocusRequester = firstFocusRequester,
                     leftRailFocusRequester = leftRailFocusRequester,
                     onOpenDetail = onOpenWorkDetail,
                     onOpenPosterWall = onNavigateToVideos
@@ -258,7 +271,7 @@ fun TvHomePreviewScreen(
                                 posterHeightDp = layout.continueCardHeightDp,
                                 modifier = Modifier
                                     .tvFocusItem(continueRegistry, itemKey)
-                                    .then(if (index == 0) Modifier.focusRequester(firstFocusRequester) else Modifier)
+                                    .then(if (!hasHero && index == 0) Modifier.focusRequester(firstFocusRequester) else Modifier)
                                     .focusProperties {
                                         if (index == 0) left = leftRailFocusRequester
                                     },
@@ -546,6 +559,8 @@ fun TvHomePreviewScreen(
 private fun TvHomeHeroBanner(
     works: List<VideoWorkSummaryDto>,
     serverUrl: String,
+    authToken: String?,
+    primaryFocusRequester: FocusRequester,
     leftRailFocusRequester: FocusRequester,
     onOpenDetail: (Int) -> Unit,
     onOpenPosterWall: () -> Unit
@@ -598,6 +613,11 @@ private fun TvHomeHeroBanner(
                     AsyncImage(
                         model = ImageRequest.Builder(context)
                             .data(url)
+                            .apply {
+                                if (!authToken.isNullOrBlank() && url.startsWith(serverUrl.trimEnd('/'), ignoreCase = true)) {
+                                    addHeader("Authorization", "Bearer $authToken")
+                                }
+                            }
                             .size(bgPx.widthPx, bgPx.heightPx)
                             .crossfade(false)
                             .build(),
@@ -718,7 +738,9 @@ private fun TvHomeHeroBanner(
                                 tint = Color.Black
                             )
                         },
-                        modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                        modifier = Modifier
+                            .focusRequester(primaryFocusRequester)
+                            .focusProperties { left = leftRailFocusRequester },
                         onClick = { onOpenDetail(activeWork.id) }
                     )
                     TvFocusButton(

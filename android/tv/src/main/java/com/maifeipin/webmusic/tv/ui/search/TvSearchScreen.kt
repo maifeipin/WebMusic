@@ -520,6 +520,7 @@ fun TvSearchScreen(
                                         TvWorkPosterCard(
                                             work = work,
                                             serverUrl = host.auth.activeServerUrl,
+                                            authToken = host.auth.tokenManager.token,
                                             modifier = Modifier.width(146.dp),
                                             onClick = { onOpenWorkDetail(work.id) }
                                         )

@@ -251,6 +251,12 @@ private fun TvVideoWorkDetailContent(
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(fullBackdropUrl)
+                    .apply {
+                        val tok = host.auth.tokenManager.token
+                        if (!tok.isNullOrBlank() && fullBackdropUrl.startsWith(host.auth.activeServerUrl.trimEnd('/'), ignoreCase = true)) {
+                            addHeader("Authorization", "Bearer $tok")
+                        }
+                    }
                     .size(bgPx.widthPx, bgPx.heightPx)
                     .crossfade(true)
                     .build(),
@@ -346,6 +352,12 @@ private fun TvVideoWorkDetailContent(
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
                                     .data(fullPosterUrl)
+                                    .apply {
+                                        val tok = host.auth.tokenManager.token
+                                        if (!tok.isNullOrBlank() && fullPosterUrl.startsWith(host.auth.activeServerUrl.trimEnd('/'), ignoreCase = true)) {
+                                            addHeader("Authorization", "Bearer $tok")
+                                        }
+                                    }
                                     .size(posterPx.widthPx, posterPx.heightPx)
                                     .crossfade(false)
                                     .build(),
