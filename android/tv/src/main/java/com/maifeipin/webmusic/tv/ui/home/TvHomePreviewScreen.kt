@@ -1,34 +1,61 @@
 package com.maifeipin.webmusic.tv.ui.home
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.maifeipin.webmusic.core.network.VideoWorkFormatter
+import com.maifeipin.webmusic.core.network.VideoWorkSummaryDto
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.core.player.VideoWatchRecord
@@ -40,15 +67,18 @@ import com.maifeipin.webmusic.tv.ui.components.TvFolderTileCard
 import com.maifeipin.webmusic.tv.ui.components.TvMenuActionItem
 import com.maifeipin.webmusic.tv.ui.components.TvVideoCardFormatter
 import com.maifeipin.webmusic.tv.ui.components.TvVideoPosterCard
+import com.maifeipin.webmusic.tv.ui.focus.TvFocusButton
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusMemory
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusSnapshot
 import com.maifeipin.webmusic.tv.ui.focus.TvRestoreListFocusEffect
 import com.maifeipin.webmusic.tv.ui.focus.rememberTvItemFocusRegistry
 import com.maifeipin.webmusic.tv.ui.focus.tvFocusItem
 import com.maifeipin.webmusic.tv.ui.theme.TvColors
+import com.maifeipin.webmusic.tv.ui.theme.TvCoverSizing
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
 import com.maifeipin.webmusic.ui.host.WebMusicHostState
+import kotlinx.coroutines.delay
 
 /**
  * TV 首页（阶段 3.1E-2 完整交互版）：
@@ -67,6 +97,7 @@ fun TvHomePreviewScreen(
     focusRestoreToken: Long = 0L,
     onNavigateToVideos: () -> Unit,
     onNavigateToRecentVideos: () -> Unit = onNavigateToVideos,
+    onOpenWorkDetail: (Int) -> Unit = {},
     onOpenVideoDirectory: (DirectoryRef, Int?) -> Unit = { _, _ -> onNavigateToVideos() },
     onNavigateToDirectories: () -> Unit = onNavigateToVideos,
     onNavigateToMusic: () -> Unit
@@ -74,7 +105,9 @@ fun TvHomePreviewScreen(
     val layout = TvTheme.layout
     val typography = TvTheme.typography
     val videoVm = host.library.videoViewModel
+    val workVm = host.library.videoWorkViewModel
 
+    val heroWorks = workVm.heroWorks
     val continueCards = videoVm.continueWatchingCards
     val nextUpMap = videoVm.continueWatchingNextUp
     val pinnedDirs = videoVm.pinnedDirectories
@@ -85,6 +118,7 @@ fun TvHomePreviewScreen(
 
     LaunchedEffect(host.auth.isAuthenticated, host.auth.activeServerUrl) {
         if (host.auth.isAuthenticated) {
+            workVm.loadHeroWorksIfNeeded()
             videoVm.refreshLocalStores(resolveNextUp = true)
             if (videoVm.rootSources.isEmpty() && !videoVm.isRootLoading) {
                 videoVm.loadRootSources()
@@ -131,6 +165,19 @@ fun TvHomePreviewScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(layout.shelfSpacingDp.dp)
     ) {
+        // ==================== Shelf 0: 轻量 Emby 风格静态 Hero 横幅（500ms 焦点防抖、零预告片） ====================
+        if (heroWorks.isNotEmpty()) {
+            item(key = "shelf_hero") {
+                TvHomeHeroBanner(
+                    works = heroWorks,
+                    serverUrl = host.auth.activeServerUrl,
+                    leftRailFocusRequester = leftRailFocusRequester,
+                    onOpenDetail = onOpenWorkDetail,
+                    onOpenPosterWall = onNavigateToVideos
+                )
+            }
+        }
+
         // ==================== Shelf 1: 继续观看 ====================
         item(key = "shelf_continue") {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -486,5 +533,247 @@ fun TvHomePreviewScreen(
             },
             onDismiss = { menuRecord = null }
         )
+    }
+}
+
+/**
+ * 轻量级 Emby / Jellyfin 风格首页静态 Hero 推荐横幅：
+ * - 严格遵守 32 位低内存电视（1.6GB RAM）约束：焦点切换 500ms 防抖后才解码 960px 限幅静态剧照；
+ * - 不自动播放预告片，零额外解码器占用；提供「查看详情 / 切换精选 / 全部海报」入口。
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun TvHomeHeroBanner(
+    works: List<VideoWorkSummaryDto>,
+    serverUrl: String,
+    leftRailFocusRequester: FocusRequester,
+    onOpenDetail: (Int) -> Unit,
+    onOpenPosterWall: () -> Unit
+) {
+    val typography = TvTheme.typography
+    val context = LocalContext.current
+    val density = LocalDensity.current.density
+    var selectedIdx by remember(works.size) { mutableIntStateOf(0) }
+    val safeIdx = selectedIdx.coerceIn(0, works.lastIndex)
+    val activeWork = works[safeIdx]
+    var displayedWork by remember { mutableStateOf(activeWork) }
+
+    // 500ms 焦点切换防抖，避免快速左右切换时连续解码多张高清横幅图
+    LaunchedEffect(activeWork.id) {
+        if (displayedWork.id == activeWork.id) return@LaunchedEffect
+        delay(500L)
+        displayedWork = activeWork
+    }
+
+    val backdropUrl = remember(serverUrl, displayedWork.backdropUrl) {
+        VideoWorkFormatter.resolveFullArtworkUrl(serverUrl, displayedWork.backdropUrl)
+    }
+    val ratingText = remember(activeWork) { VideoWorkFormatter.preferredBadgeText(activeWork) }
+    val metaLine = remember(activeWork) { VideoWorkFormatter.summarySubtitle(activeWork) }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = TvColors.Surface,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .height(252.dp)
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Crossfade(
+                targetState = backdropUrl,
+                animationSpec = tween(durationMillis = 360),
+                label = "heroBackdrop"
+            ) { url ->
+                if (!url.isNullOrBlank()) {
+                    val bgPx = remember(density) {
+                        TvCoverSizing.computeTargetPx(
+                            widthDp = 960f,
+                            heightDp = 320f,
+                            density = density,
+                            maxLongEdgePx = 960
+                        )
+                    }
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(url)
+                            .size(bgPx.widthPx, bgPx.heightPx)
+                            .crossfade(false)
+                            .build(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.linearGradient(
+                                    listOf(Color(0xFF1D4433), TvColors.Background)
+                                )
+                            )
+                    )
+                }
+            }
+
+            // 左侧与底部暗色遮罩，保证高对比远距可读
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            0.0f to TvColors.Background.copy(alpha = 0.94f),
+                            0.55f to TvColors.Background.copy(alpha = 0.68f),
+                            1.0f to Color.Transparent
+                        )
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.72f to TvColors.Background.copy(alpha = 0.55f),
+                            1.0f to TvColors.Background.copy(alpha = 0.88f)
+                        )
+                    )
+            )
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth(0.72f)
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = TvColors.AccentGreen.copy(alpha = 0.9f)
+                    ) {
+                        Text(
+                            text = "精选推荐",
+                            style = typography.badge.copy(color = Color.Black),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    if (!ratingText.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = Color.Black.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
+                        ) {
+                            Text(
+                                text = ratingText,
+                                style = typography.badge.copy(color = Color(0xFFF5C518)),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = metaLine,
+                        style = typography.badge.copy(
+                            color = TvColors.TextSecondary,
+                            fontWeight = FontWeight.Normal
+                        ),
+                        maxLines = 1
+                    )
+                }
+
+                Text(
+                    text = activeWork.title.ifBlank { activeWork.originalTitle ?: "未命名作品" },
+                    style = typography.pageTitle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                val heroSummary = activeWork.summary
+                if (!heroSummary.isNullOrBlank()) {
+                    Text(
+                        text = heroSummary,
+                        style = typography.subtitle.copy(color = TvColors.TextPrimary.copy(alpha = 0.85f)),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 4.dp)
+                ) {
+                    TvFocusButton(
+                        text = "查看详情",
+                        isPrimary = true,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.Black
+                            )
+                        },
+                        modifier = Modifier.focusProperties { left = leftRailFocusRequester },
+                        onClick = { onOpenDetail(activeWork.id) }
+                    )
+                    TvFocusButton(
+                        text = "海报墙",
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Info,
+                                contentDescription = null,
+                                tint = TvColors.TextPrimary
+                            )
+                        },
+                        onClick = onOpenPosterWall
+                    )
+                    if (works.size > 1) {
+                        TvActionChip(
+                            label = "上一部",
+                            icon = Icons.Default.ChevronLeft,
+                            onClick = {
+                                selectedIdx = (safeIdx - 1 + works.size) % works.size
+                            }
+                        )
+                        TvActionChip(
+                            label = "下一部",
+                            icon = Icons.Default.ChevronRight,
+                            onClick = {
+                                selectedIdx = (safeIdx + 1) % works.size
+                            }
+                        )
+                    }
+                }
+            }
+
+            // 右下角页码指示点
+            if (works.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(horizontal = 22.dp, vertical = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    works.forEachIndexed { idx, _ ->
+                        Box(
+                            modifier = Modifier
+                                .width(if (idx == safeIdx) 22.dp else 8.dp)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(
+                                    if (idx == safeIdx) TvColors.AccentGreen
+                                    else Color.White.copy(alpha = 0.35f)
+                                )
+                        )
+                    }
+                }
+            }
+        }
     }
 }

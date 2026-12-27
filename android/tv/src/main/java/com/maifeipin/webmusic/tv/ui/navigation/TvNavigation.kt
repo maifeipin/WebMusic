@@ -75,7 +75,7 @@ enum class TvNavDestination(
     val icon: ImageVector
 ) {
     HOME("home", "首页", Icons.Default.Home),
-    VIDEO("video", "视频", Icons.Default.Movie),
+    VIDEO("video", "影视", Icons.Default.Movie),
     MUSIC("music", "音乐", Icons.Default.MusicNote),
     FAVORITES("favorites", "收藏", Icons.Default.Star),
     DIRECTORIES("directories", "目录", Icons.Default.Folder),

@@ -96,6 +96,37 @@ interface WebMusicApi {
         @Body ids: List<Int>
     ): List<MediaFileDto>
 
+    // --- 影视作品与海报墙（Phase 3.3B / 3.3E） ---
+    @GET("api/video-works")
+    suspend fun getVideoWorks(
+        @Query("workType") workType: String? = null,
+        @Query("genre") genre: String? = null,
+        @Query("search") search: String? = null,
+        @Query("year") year: Int? = null,
+        @Query("minScore") minScore: Double? = null,
+        @Query("sortBy") sortBy: String = "composite",
+        @Query("sortDirection") sortDirection: String = "desc",
+        @Query("page") page: Int = 1,
+        @Query("pageSize") pageSize: Int = 40
+    ): PagedVideoWorksResponse
+
+    @GET("api/video-works/facets")
+    suspend fun getVideoWorkFacets(
+        @Query("workType") workType: String? = null,
+        @Query("minScore") minScore: Double? = null
+    ): VideoWorkFacetsResponse
+
+    @GET("api/video-works/shelves")
+    suspend fun getVideoWorkShelves(
+        @Query("workType") workType: String? = null,
+        @Query("limitPerShelf") limitPerShelf: Int = 12
+    ): VideoWorkShelvesResponse
+
+    @GET("api/video-works/{id}")
+    suspend fun getVideoWorkDetail(
+        @Path("id") id: Int
+    ): VideoWorkDetailDto
+
     @PUT("api/media/{id}")
     suspend fun updateMedia(
         @Path("id") id: Int,

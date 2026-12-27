@@ -69,6 +69,7 @@ import com.maifeipin.webmusic.tv.ui.theme.TvPreferences
 import com.maifeipin.webmusic.tv.ui.theme.TvTheme
 import com.maifeipin.webmusic.tv.ui.theme.TvVideoViewMode
 import com.maifeipin.webmusic.tv.ui.video.TvVideoScreen
+import com.maifeipin.webmusic.tv.ui.video.TvVideoWorkDetailScreen
 import com.maifeipin.webmusic.ui.host.WebMusicHostState
 import com.maifeipin.webmusic.ui.video.VideoHomeTab
 import kotlinx.coroutines.delay
@@ -212,6 +213,7 @@ private fun TvAuthenticatedShell(
     val shellScope = rememberCoroutineScope()
     val navItems = remember { TvNavRegistry.defaultItems() }
     var selectedDestination by remember { mutableStateOf(TvNavDestination.HOME) }
+    var preferVideoPosterWall by remember { mutableStateOf(true) }
     var musicSubTab by remember { mutableStateOf(TvMusicSubTab.ALL) }
     val focusMemory = remember { TvFocusMemory() }
     val searchState = remember(tvPrefs) { TvSearchStateHolder(shellScope, tvPrefs) }
@@ -317,8 +319,9 @@ private fun TvAuthenticatedShell(
         }
     }
 
-    // 分层系统返回键：目录浏览器在自身内部接管完整返回状态机；其余栏目维持既有逐层退出逻辑
-    BackHandler(enabled = host.video.activeSong == null && selectedDestination != TvNavDestination.DIRECTORIES) {
+    // 分层系统返回键：详情页与目录浏览器自行接管返回栈；其余栏目维持既有逐层退出逻辑
+    val hasActiveWorkDetail = host.library.videoWorkViewModel.activeWorkId != null
+    BackHandler(enabled = host.video.activeSong == null && !hasActiveWorkDetail && selectedDestination != TvNavDestination.DIRECTORIES) {
         if (isFocusInContent) {
             runCatching { currentRailRequester.requestFocus() }
         } else if (selectedDestination != TvNavDestination.HOME) {
@@ -333,6 +336,28 @@ private fun TvAuthenticatedShell(
                 Toast.makeText(context, "再按一次返回键退出 WebMusic TV", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    // 全屏 Emby / Jellyfin 风格影视详情页浮层（位于视频播放器下方、主框架上方，退出播放器自动回到原详情页）
+    if (hasActiveWorkDetail) {
+        TvVideoWorkDetailScreen(
+            host = host,
+            onLocateDirectory = { ref, highlightId ->
+                val origin = selectedDestination
+                host.library.videoWorkViewModel.dismissWorkDetail()
+                openDirectoryRefFrom(
+                    origin = origin,
+                    ref = ref,
+                    highlightId = highlightId,
+                    preferredFilter = DirectoryMediaFilter.ALL
+                )
+            },
+            onDismiss = {
+                host.library.videoWorkViewModel.dismissWorkDetail()
+                onBumpFocusRestore()
+            }
+        )
+        return
     }
 
     // 「目录」栏目进入沉浸式双栏画布（自动隐藏 208dp 固定侧栏，内部顶栏 ☰ 与左键可随时呼出全栏目导航浮层）
@@ -438,13 +463,18 @@ private fun TvAuthenticatedShell(
                         leftRailFocusRequester = currentRailRequester,
                         focusRestoreToken = focusRestoreToken,
                         onNavigateToVideos = {
+                            preferVideoPosterWall = true
                             selectedDestination = TvNavDestination.VIDEO
                             onBumpFocusRestore()
                         },
                         onNavigateToRecentVideos = {
+                            preferVideoPosterWall = false
                             host.library.videoViewModel.selectHomeTab(VideoHomeTab.RECENT)
                             selectedDestination = TvNavDestination.VIDEO
                             onBumpFocusRestore()
+                        },
+                        onOpenWorkDetail = { workId ->
+                            host.library.videoWorkViewModel.openWorkDetail(workId)
                         },
                         onOpenVideoDirectory = { ref, highlightId ->
                             openDirectoryRefFrom(
@@ -471,6 +501,11 @@ private fun TvAuthenticatedShell(
                         firstFocusRequester = currentContentRequester,
                         leftRailFocusRequester = currentRailRequester,
                         focusRestoreToken = focusRestoreToken,
+                        onOpenWorkDetail = { workId ->
+                            host.library.videoWorkViewModel.openWorkDetail(workId)
+                        },
+                        preferPosterWall = preferVideoPosterWall,
+                        onConsumePreferPosterWall = { preferVideoPosterWall = it },
                         onDirectoryPopBack = {
                             val videoVm = host.library.videoViewModel
                             videoVm.popBack()
@@ -543,7 +578,29 @@ private fun TvAuthenticatedShell(
                     )
                 }
             }
+            // 实时时钟已在 TvTopHeaderBar 渲染
         }
+    }
+
+    // 全屏 Emby / Jellyfin 风格影视详情页浮层（位于视频播放器下方、主框架上方，退出播放器自动回到原详情页）
+    if (host.library.videoWorkViewModel.activeWorkId != null && host.video.activeSong == null) {
+        TvVideoWorkDetailScreen(
+            host = host,
+            onLocateDirectory = { ref, highlightId ->
+                val origin = selectedDestination
+                host.library.videoWorkViewModel.dismissWorkDetail()
+                openDirectoryRefFrom(
+                    origin = origin,
+                    ref = ref,
+                    highlightId = highlightId,
+                    preferredFilter = DirectoryMediaFilter.ALL
+                )
+            },
+            onDismiss = {
+                host.library.videoWorkViewModel.dismissWorkDetail()
+                onBumpFocusRestore()
+            }
+        )
     }
 }
 

@@ -101,6 +101,9 @@ fun TvVideoScreen(
     firstFocusRequester: FocusRequester,
     leftRailFocusRequester: FocusRequester,
     focusRestoreToken: Long,
+    onOpenWorkDetail: (Int) -> Unit = {},
+    preferPosterWall: Boolean = true,
+    onConsumePreferPosterWall: (Boolean) -> Unit = {},
     onDirectoryPopBack: () -> Unit = { host.library.videoViewModel.popBack() },
     onOpenGlobalSearch: () -> Unit
 ) {
@@ -140,12 +143,15 @@ fun TvVideoScreen(
             host = host,
             videoVm = videoVm,
             activeTab = activeTab,
+            showPosterWall = preferPosterWall,
+            onSetShowPosterWall = onConsumePreferPosterWall,
             focusMemory = focusMemory,
             viewMode = viewMode,
             onChangeViewMode = onChangeViewMode,
             firstFocusRequester = firstFocusRequester,
             leftRailFocusRequester = leftRailFocusRequester,
             focusRestoreToken = focusRestoreToken,
+            onOpenWorkDetail = onOpenWorkDetail,
             onOpenGlobalSearch = onOpenGlobalSearch
         )
     }
@@ -157,12 +163,15 @@ private fun TvVideoHomePane(
     host: WebMusicHostState,
     videoVm: VideoViewModel,
     activeTab: VideoHomeTab,
+    showPosterWall: Boolean,
+    onSetShowPosterWall: (Boolean) -> Unit,
     focusMemory: TvFocusMemory,
     viewMode: TvVideoViewMode,
     onChangeViewMode: (TvVideoViewMode) -> Unit,
     firstFocusRequester: FocusRequester,
     leftRailFocusRequester: FocusRequester,
     focusRestoreToken: Long,
+    onOpenWorkDetail: (Int) -> Unit,
     onOpenGlobalSearch: () -> Unit
 ) {
     var menuVideo by remember { mutableStateOf<MediaFileDto?>(null) }
@@ -173,14 +182,22 @@ private fun TvVideoHomePane(
             .padding(horizontal = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 顶部子页签 + 视图切换 + 搜索快捷入口
+        // 顶部子页签（默认海报墙，保留目录 / 全部视频 / 最近观看）+ 视图切换 + 搜索快捷入口
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                VideoHomeTab.values().forEachIndexed { idx, tab ->
+                TvActionChip(
+                    label = "海报墙",
+                    selected = showPosterWall,
+                    modifier = Modifier
+                        .focusRequester(firstFocusRequester)
+                        .focusProperties { left = leftRailFocusRequester },
+                    onClick = { onSetShowPosterWall(true) }
+                )
+                VideoHomeTab.values().forEach { tab ->
                     val label = when (tab) {
                         VideoHomeTab.DIRECTORY -> "目录"
                         VideoHomeTab.LIST -> "全部视频"
@@ -188,25 +205,27 @@ private fun TvVideoHomePane(
                     }
                     TvActionChip(
                         label = label,
-                        selected = activeTab == tab,
-                        modifier = Modifier
-                            .then(if (idx == 0) Modifier.focusRequester(firstFocusRequester) else Modifier)
-                            .focusProperties { if (idx == 0) left = leftRailFocusRequester },
-                        onClick = { videoVm.selectHomeTab(tab) }
+                        selected = !showPosterWall && activeTab == tab,
+                        onClick = {
+                            onSetShowPosterWall(false)
+                            videoVm.selectHomeTab(tab)
+                        }
                     )
                 }
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TvActionChip(
-                    label = if (viewMode == TvVideoViewMode.GRID) "大卡片网格" else "大字列表",
-                    icon = if (viewMode == TvVideoViewMode.GRID) Icons.Default.GridView else Icons.AutoMirrored.Filled.FormatListBulleted,
-                    onClick = {
-                        onChangeViewMode(
-                            if (viewMode == TvVideoViewMode.GRID) TvVideoViewMode.LIST else TvVideoViewMode.GRID
-                        )
-                    }
-                )
+                if (!showPosterWall && activeTab != VideoHomeTab.DIRECTORY) {
+                    TvActionChip(
+                        label = if (viewMode == TvVideoViewMode.GRID) "大卡片网格" else "大字列表",
+                        icon = if (viewMode == TvVideoViewMode.GRID) Icons.Default.GridView else Icons.AutoMirrored.Filled.FormatListBulleted,
+                        onClick = {
+                            onChangeViewMode(
+                                if (viewMode == TvVideoViewMode.GRID) TvVideoViewMode.LIST else TvVideoViewMode.GRID
+                            )
+                        }
+                    )
+                }
                 TvActionChip(
                     label = "搜索",
                     icon = Icons.Default.Search,
@@ -215,38 +234,54 @@ private fun TvVideoHomePane(
             }
         }
 
-        when (activeTab) {
-            VideoHomeTab.DIRECTORY -> {
-                TvVideoRootDirectoryList(
-                    videoVm = videoVm,
-                    focusMemory = focusMemory,
-                    leftRailFocusRequester = leftRailFocusRequester,
-                    firstFocusRequester = firstFocusRequester,
-                    focusRestoreToken = focusRestoreToken
-                )
-            }
-            VideoHomeTab.LIST -> {
-                TvVideoAllListPane(
-                    host = host,
-                    videoVm = videoVm,
-                    viewMode = viewMode,
-                    focusMemory = focusMemory,
-                    leftRailFocusRequester = leftRailFocusRequester,
-                    firstFocusRequester = firstFocusRequester,
-                    focusRestoreToken = focusRestoreToken,
-                    onMenuVideo = { menuVideo = it }
-                )
-            }
-            VideoHomeTab.RECENT -> {
-                TvVideoRecentPane(
-                    host = host,
-                    videoVm = videoVm,
-                    viewMode = viewMode,
-                    focusMemory = focusMemory,
-                    leftRailFocusRequester = leftRailFocusRequester,
-                    firstFocusRequester = firstFocusRequester,
-                    focusRestoreToken = focusRestoreToken
-                )
+        if (showPosterWall) {
+            TvVideoWorkWallPane(
+                host = host,
+                workVm = host.library.videoWorkViewModel,
+                focusMemory = focusMemory,
+                leftRailFocusRequester = leftRailFocusRequester,
+                firstFocusRequester = firstFocusRequester,
+                focusRestoreToken = focusRestoreToken,
+                onOpenWorkDetail = onOpenWorkDetail,
+                onSwitchToDirectory = {
+                    onSetShowPosterWall(false)
+                    videoVm.selectHomeTab(VideoHomeTab.DIRECTORY)
+                }
+            )
+        } else {
+            when (activeTab) {
+                VideoHomeTab.DIRECTORY -> {
+                    TvVideoRootDirectoryList(
+                        videoVm = videoVm,
+                        focusMemory = focusMemory,
+                        leftRailFocusRequester = leftRailFocusRequester,
+                        firstFocusRequester = firstFocusRequester,
+                        focusRestoreToken = focusRestoreToken
+                    )
+                }
+                VideoHomeTab.LIST -> {
+                    TvVideoAllListPane(
+                        host = host,
+                        videoVm = videoVm,
+                        viewMode = viewMode,
+                        focusMemory = focusMemory,
+                        leftRailFocusRequester = leftRailFocusRequester,
+                        firstFocusRequester = firstFocusRequester,
+                        focusRestoreToken = focusRestoreToken,
+                        onMenuVideo = { menuVideo = it }
+                    )
+                }
+                VideoHomeTab.RECENT -> {
+                    TvVideoRecentPane(
+                        host = host,
+                        videoVm = videoVm,
+                        viewMode = viewMode,
+                        focusMemory = focusMemory,
+                        leftRailFocusRequester = leftRailFocusRequester,
+                        firstFocusRequester = firstFocusRequester,
+                        focusRestoreToken = focusRestoreToken
+                    )
+                }
             }
         }
     }

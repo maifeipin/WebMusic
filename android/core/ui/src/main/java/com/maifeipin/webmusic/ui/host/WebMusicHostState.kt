@@ -55,6 +55,7 @@ import com.maifeipin.webmusic.ui.mine.PagedListState
 import com.maifeipin.webmusic.ui.music.AudioDirectoryViewState
 import com.maifeipin.webmusic.ui.music.MusicDirectoryViewModel
 import com.maifeipin.webmusic.ui.video.VideoViewModel
+import com.maifeipin.webmusic.ui.video.VideoWorkViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -638,6 +639,7 @@ class HostVideoSessionState(
 @Stable
 class HostLibraryState(
     val videoViewModel: VideoViewModel,
+    val videoWorkViewModel: VideoWorkViewModel,
     val musicDirectoryViewModel: MusicDirectoryViewModel,
     val directoryBrowserViewModel: DirectoryBrowserViewModel,
     val discoverViewModel: DiscoverViewModel,
@@ -927,6 +929,7 @@ class HostLibraryState(
         playlists.clear()
         playlistsError = null
         videoViewModel.onSessionCleared()
+        videoWorkViewModel.onSessionCleared()
         musicDirectoryViewModel.onSessionCleared()
         directoryBrowserViewModel.onSessionCleared()
         discoverViewModel.onSessionCleared()
@@ -951,6 +954,7 @@ class WebMusicHostState(
 fun rememberWebMusicHostState(
     tokenManager: TokenManager,
     videoViewModel: VideoViewModel,
+    videoWorkViewModel: VideoWorkViewModel,
     musicDirectoryViewModel: MusicDirectoryViewModel,
     directoryBrowserViewModel: DirectoryBrowserViewModel,
     discoverViewModel: DiscoverViewModel,
@@ -965,9 +969,10 @@ fun rememberWebMusicHostState(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val host = remember(tokenManager, videoViewModel, musicDirectoryViewModel, directoryBrowserViewModel, discoverViewModel, updateController, audioPlayback) {
+    val host = remember(tokenManager, videoViewModel, videoWorkViewModel, musicDirectoryViewModel, directoryBrowserViewModel, discoverViewModel, updateController, audioPlayback) {
         val library = HostLibraryState(
             videoViewModel = videoViewModel,
+            videoWorkViewModel = videoWorkViewModel,
             musicDirectoryViewModel = musicDirectoryViewModel,
             directoryBrowserViewModel = directoryBrowserViewModel,
             discoverViewModel = discoverViewModel,
@@ -999,6 +1004,7 @@ fun rememberWebMusicHostState(
                 library.loadFavoriteIds()
                 library.refreshOfflineSongs()
                 videoViewModel.bind(tokenManager, isVideoTabActive = true)
+                videoWorkViewModel.bind(tokenManager)
                 musicDirectoryViewModel.bind(tokenManager, directoryTabActive = false)
                 directoryBrowserViewModel.bind(tokenManager)
                 discoverViewModel.bind(tokenManager)
@@ -1031,6 +1037,7 @@ fun rememberWebMusicHostState(
                 host.auth.tokenManager,
                 isVideoTabActive = host.auth.isAuthenticated
             )
+            host.library.videoWorkViewModel.bind(host.auth.tokenManager)
             host.library.musicDirectoryViewModel.bind(
                 host.auth.tokenManager,
                 directoryTabActive = false

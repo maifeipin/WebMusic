@@ -93,6 +93,7 @@ import com.maifeipin.webmusic.ui.discover.DiscoverPlaylistPlanner
 import com.maifeipin.webmusic.ui.discover.DiscoverViewModel
 import com.maifeipin.webmusic.ui.video.VideoTabContainer
 import com.maifeipin.webmusic.ui.video.VideoViewModel
+import com.maifeipin.webmusic.ui.video.VideoWorkViewModel
 import com.maifeipin.webmusic.ui.navigation.MainBottomNavBar
 import com.maifeipin.webmusic.ui.navigation.MainNavStateStore
 import com.maifeipin.webmusic.ui.navigation.MineSubTab
@@ -261,6 +262,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
     private lateinit var tokenManager: TokenManager
     private lateinit var oidcAuthViewModel: OidcAuthViewModel
     private lateinit var videoViewModel: VideoViewModel
+    private lateinit var videoWorkViewModel: VideoWorkViewModel
     private lateinit var musicDirectoryViewModel: MusicDirectoryViewModel
     private lateinit var directoryBrowserViewModel: DirectoryBrowserViewModel
     private lateinit var discoverViewModel: DiscoverViewModel
@@ -324,6 +326,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
         tokenManager = TokenManager(this)
         oidcAuthViewModel = ViewModelProvider(this)[OidcAuthViewModel::class.java]
         videoViewModel = ViewModelProvider(this)[VideoViewModel::class.java]
+        videoWorkViewModel = ViewModelProvider(this)[VideoWorkViewModel::class.java]
         musicDirectoryViewModel = ViewModelProvider(this)[MusicDirectoryViewModel::class.java]
         directoryBrowserViewModel = ViewModelProvider(this)[DirectoryBrowserViewModel::class.java]
         discoverViewModel = ViewModelProvider(this)[DiscoverViewModel::class.java]
@@ -448,6 +451,7 @@ abstract class BaseWebMusicHostActivity : ComponentActivity() {
             val host = rememberWebMusicHostState(
                 tokenManager = tokenManager,
                 videoViewModel = videoViewModel,
+                videoWorkViewModel = videoWorkViewModel,
                 musicDirectoryViewModel = musicDirectoryViewModel,
                 directoryBrowserViewModel = directoryBrowserViewModel,
                 discoverViewModel = discoverViewModel,
