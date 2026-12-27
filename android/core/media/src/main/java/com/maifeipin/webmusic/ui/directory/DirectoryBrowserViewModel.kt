@@ -74,7 +74,7 @@ class DirectoryBrowserSession(
     fun ensureInitialized(forceRefresh: Boolean = false) {
         val tm = tokenManagerProvider() ?: return
         if (tm.token.isNullOrBlank()) return
-        if (hasInitializedForSession && !forceRefresh && uiState.roots.isNotEmpty()) return
+        if (hasInitializedForSession && !forceRefresh && (uiState.roots.isNotEmpty() || uiState.isRootsLoading)) return
         hasInitializedForSession = true
         val persisted = stateStore.load(
             canonicalServerUrl = tm.serverUrl,
