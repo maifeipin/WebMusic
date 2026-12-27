@@ -64,6 +64,7 @@ public class VideoWorksController : ControllerBase
         [FromQuery] string? genre = null,
         [FromQuery] string? person = null,
         [FromQuery] string? role = "any",
+        [FromQuery] bool exactPerson = false,
         [FromQuery] string? country = null,
         [FromQuery] int? decade = null,
         [FromQuery] string? tag = null,
@@ -162,8 +163,12 @@ public class VideoWorksController : ControllerBase
                 {
                     var directors = SafeDeserializeList(c.DirectorsJson);
                     var actors = SafeDeserializeList(c.ActorsJson);
-                    var isDir = MatchesContainsAny(directors, personQuery);
-                    var isAct = MatchesContainsAny(actors, personQuery);
+                    var isDir = exactPerson
+                        ? MatchesExactAny(directors, personQuery)
+                        : MatchesContainsAny(directors, personQuery);
+                    var isAct = exactPerson
+                        ? MatchesExactAny(actors, personQuery)
+                        : MatchesContainsAny(actors, personQuery);
                     var roleMatch = normalizedRole switch
                     {
                         "director" => isDir,
@@ -672,6 +677,17 @@ public class VideoWorksController : ControllerBase
         ["历史"] = "历史风云",
         ["灾难"] = "震撼灾难"
     };
+
+    private static bool MatchesExactAny(List<string> items, string needle)
+    {
+        if (items.Count == 0 || string.IsNullOrWhiteSpace(needle)) return false;
+        var clean = needle.Trim();
+        foreach (var item in items)
+        {
+            if (string.Equals(item.Trim(), clean, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
 
     private static bool MatchesContainsAny(List<string> items, string needle)
     {

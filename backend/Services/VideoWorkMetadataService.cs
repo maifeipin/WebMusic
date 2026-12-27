@@ -26,6 +26,7 @@ public record VideoWorkImportItemResult(
     string? Title,
     string Status,
     int LinkedFiles,
+    int AddedFileLinks,
     bool Degraded,
     string? Error = null);
 
@@ -33,10 +34,24 @@ public record VideoWorkImportBatchResult(
     bool DryRun,
     int Total,
     int Succeeded,
+    int Created,
+    int Updated,
+    int Conflicts,
     int Failed,
     int Skipped,
+    int AddedFileLinks,
     int TotalLinkedFiles,
     List<VideoWorkImportItemResult> Items);
+
+public sealed class VideoWorkExternalIdConflictException : InvalidOperationException
+{
+    public VideoWorkExternalIdConflictException(string message) : base(message) { }
+}
+
+public sealed record VideoWorkSyncResult(
+    VideoWork Work,
+    bool WasCreated,
+    int AddedFileLinks);
 
 /// <summary>
 /// Orchestrates integration between WebMusic's independent VideoWork domain tables and AI B's
@@ -83,6 +98,27 @@ public class VideoWorkMetadataService
         bool refresh = false,
         CancellationToken ct = default)
     {
+        var result = await BindAndSyncDetailedAsync(
+            existingWorkId, imdbId, tmdbId, doubanId, mediaType, seasonNumber,
+            mediaFileIds, isManualLock, matchedBy, matchMethod, confidence, refresh, ct);
+        return result.Work;
+    }
+
+    public async Task<VideoWorkSyncResult> BindAndSyncDetailedAsync(
+        int? existingWorkId,
+        string? imdbId,
+        int? tmdbId,
+        string? doubanId,
+        string? mediaType,
+        int? seasonNumber,
+        IReadOnlyCollection<int>? mediaFileIds,
+        bool isManualLock,
+        string matchedBy,
+        string matchMethod,
+        double? confidence,
+        bool refresh = false,
+        CancellationToken ct = default)
+    {
         var meta = await _gateway.GetVideoMetadataAsync(
             imdbId: imdbId,
             tmdbId: tmdbId,
@@ -91,6 +127,9 @@ public class VideoWorkMetadataService
             seasonNumber: seasonNumber,
             refresh: refresh,
             ct: ct);
+
+        var normalizedWorkType = NormalizeWorkType(meta.WorkType, meta.MediaType);
+        var incomingNamespace = WorkTypeToTmdbNamespace(normalizedWorkType);
 
         VideoWork? work = null;
         if (existingWorkId.HasValue && existingWorkId.Value > 0)
@@ -102,23 +141,78 @@ public class VideoWorkMetadataService
                 .FirstOrDefaultAsync(w => w.Id == existingWorkId.Value, ct);
         }
 
+        // P0: Strict namespace-isolated identity resolution & conflict refusal.
+        // TMDB movie/100 and tv/100 are independent ID spaces; conflicting IMDb vs TMDB rows NEVER auto-merge.
         if (work == null && (!string.IsNullOrWhiteSpace(meta.ExternalIds.ImdbId) || meta.ExternalIds.TmdbId.HasValue))
         {
-            var matchedId = await _db.VideoWorkExternalIds
-                .AsNoTracking()
-                .Where(e => e.SeasonNumber == null &&
-                    ((meta.ExternalIds.ImdbId != null && e.Provider == "imdb" && e.ExternalId == meta.ExternalIds.ImdbId) ||
-                     (meta.ExternalIds.TmdbId.HasValue && e.Provider == "tmdb" && e.ExternalId == meta.ExternalIds.TmdbId.Value.ToString())))
-                .Select(e => (int?)e.VideoWorkId)
-                .FirstOrDefaultAsync(ct);
+            var matchedCandidates = new HashSet<int>();
+            int? imdbWorkId = null;
+            int? tmdbWorkId = null;
 
-            if (matchedId.HasValue)
+            if (!string.IsNullOrWhiteSpace(meta.ExternalIds.ImdbId))
             {
+                var imdbMatches = await _db.VideoWorkExternalIds
+                    .AsNoTracking()
+                    .Where(e => e.SeasonNumber == null && e.Provider == "imdb" && e.ExternalId == meta.ExternalIds.ImdbId)
+                    .Select(e => e.VideoWorkId)
+                    .Distinct()
+                    .ToListAsync(ct);
+                if (imdbMatches.Count > 1)
+                {
+                    throw new VideoWorkExternalIdConflictException(
+                        $"external_id_conflict: imdb={meta.ExternalIds.ImdbId} maps to multiple works ({string.Join(",", imdbMatches)})");
+                }
+                if (imdbMatches.Count == 1)
+                {
+                    imdbWorkId = imdbMatches[0];
+                    matchedCandidates.Add(imdbMatches[0]);
+                }
+            }
+
+            if (meta.ExternalIds.TmdbId.HasValue)
+            {
+                var tmdbStr = meta.ExternalIds.TmdbId.Value.ToString();
+                var tmdbRows = await _db.VideoWorkExternalIds
+                    .AsNoTracking()
+                    .Where(e => e.SeasonNumber == null && e.Provider == "tmdb" && e.ExternalId == tmdbStr)
+                    .Join(_db.VideoWorks.AsNoTracking(),
+                        e => e.VideoWorkId,
+                        w => w.Id,
+                        (e, w) => new { w.Id, w.WorkType })
+                    .ToListAsync(ct);
+
+                var sameNamespace = tmdbRows
+                    .Where(r => WorkTypeToTmdbNamespace(r.WorkType) == incomingNamespace)
+                    .Select(r => r.Id)
+                    .Distinct()
+                    .ToList();
+
+                if (sameNamespace.Count > 1)
+                {
+                    throw new VideoWorkExternalIdConflictException(
+                        $"external_id_conflict: tmdb {incomingNamespace}/{tmdbStr} maps to multiple works ({string.Join(",", sameNamespace)})");
+                }
+                if (sameNamespace.Count == 1)
+                {
+                    tmdbWorkId = sameNamespace[0];
+                    matchedCandidates.Add(sameNamespace[0]);
+                }
+            }
+
+            if (matchedCandidates.Count > 1)
+            {
+                throw new VideoWorkExternalIdConflictException(
+                    $"external_id_conflict: imdb={meta.ExternalIds.ImdbId} (work #{imdbWorkId}) conflicts with tmdb {incomingNamespace}/{meta.ExternalIds.TmdbId} (work #{tmdbWorkId})");
+            }
+
+            if (matchedCandidates.Count == 1)
+            {
+                var targetId = matchedCandidates.First();
                 work = await _db.VideoWorks
                     .Include(w => w.ExternalIds)
                     .Include(w => w.Ratings)
                     .Include(w => w.FileLinks)
-                    .FirstOrDefaultAsync(w => w.Id == matchedId.Value, ct);
+                    .FirstOrDefaultAsync(w => w.Id == targetId, ct);
             }
         }
 
@@ -133,10 +227,12 @@ public class VideoWorkMetadataService
             _db.VideoWorks.Add(work);
         }
 
+        var allowIdentityMutation = isNew || !work.IsManualLocked || isManualLock;
+
         // Respect manual lock: only an explicit manual operation may alter a locked work's identity.
-        if (!work.IsManualLocked || isManualLock)
+        if (allowIdentityMutation)
         {
-            work.WorkType = NormalizeWorkType(meta.WorkType, meta.MediaType);
+            work.WorkType = normalizedWorkType;
             work.Title = string.IsNullOrWhiteSpace(meta.Title) ? (meta.OriginalTitle ?? work.Title) : meta.Title.Trim();
             work.OriginalTitle = meta.OriginalTitle?.Trim();
             work.SortTitle = work.Title.ToLowerInvariant();
@@ -166,11 +262,11 @@ public class VideoWorkMetadataService
 
         await _db.SaveChangesAsync(ct);
 
-        // Upsert external IDs (whole work or specific seasonNumber)
-        UpsertExternalId(work, "imdb", meta.ExternalIds.ImdbId, meta.CanonicalUrls?.GetValueOrDefault("imdb"), null, now);
-        UpsertExternalId(work, "tmdb", meta.ExternalIds.TmdbId?.ToString(), meta.CanonicalUrls?.GetValueOrDefault("tmdb"), null, now);
-        UpsertExternalId(work, "tvdb", meta.ExternalIds.TvdbId, meta.CanonicalUrls?.GetValueOrDefault("tvdb"), null, now);
-        UpsertExternalId(work, "douban", meta.ExternalIds.DoubanId, meta.CanonicalUrls?.GetValueOrDefault("douban"), seasonNumber, now);
+        // Upsert external IDs (protect locked works' existing provider IDs from automated overwrite)
+        UpsertExternalId(work, "imdb", meta.ExternalIds.ImdbId, meta.CanonicalUrls?.GetValueOrDefault("imdb"), null, now, allowOverwrite: allowIdentityMutation);
+        UpsertExternalId(work, "tmdb", meta.ExternalIds.TmdbId?.ToString(), meta.CanonicalUrls?.GetValueOrDefault("tmdb"), null, now, allowOverwrite: allowIdentityMutation);
+        UpsertExternalId(work, "tvdb", meta.ExternalIds.TvdbId, meta.CanonicalUrls?.GetValueOrDefault("tvdb"), null, now, allowOverwrite: allowIdentityMutation);
+        UpsertExternalId(work, "douban", meta.ExternalIds.DoubanId, meta.CanonicalUrls?.GetValueOrDefault("douban"), seasonNumber, now, allowOverwrite: allowIdentityMutation);
 
         // Upsert structured multi-platform ratings & sync denormalized sort columns
         foreach (var r in meta.Ratings)
@@ -183,6 +279,7 @@ public class VideoWorkMetadataService
         await UpsertArtworksAsync(work.Id, meta.Artworks, now, ct);
 
         // Link physical MediaFiles if provided (many-to-many, auto-deriving resolution/HDR/season/episode tags)
+        var addedFileLinks = 0;
         if (mediaFileIds != null && mediaFileIds.Count > 0)
         {
             var distinctIds = mediaFileIds.Where(id => id > 0).Distinct().ToList();
@@ -238,6 +335,7 @@ public class VideoWorkMetadataService
                         IsManualLocked = isManualLock,
                         CreatedAt = now
                     });
+                    addedFileLinks++;
                 }
                 else
                 {
@@ -253,9 +351,9 @@ public class VideoWorkMetadataService
 
         await _db.SaveChangesAsync(ct);
         _logger.LogInformation(
-            "Synced VideoWork #{WorkId} ({Title}, isNew={IsNew}, degraded={Degraded}, ratings={Ratings}, links={Links})",
-            work.Id, work.Title, isNew, degraded, work.Ratings.Count, work.FileLinks.Count);
-        return work;
+            "Synced VideoWork #{WorkId} ({Title}, isNew={IsNew}, degraded={Degraded}, ratings={Ratings}, addedLinks={AddedLinks}, totalLinks={Links})",
+            work.Id, work.Title, isNew, degraded, work.Ratings.Count, addedFileLinks, work.FileLinks.Count);
+        return new VideoWorkSyncResult(work, isNew, addedFileLinks);
     }
 
     public async Task<VideoWorkImportBatchResult> ImportBatchAsync(
@@ -266,8 +364,12 @@ public class VideoWorkMetadataService
     {
         var results = new List<VideoWorkImportItemResult>(items.Count);
         var succeeded = 0;
+        var created = 0;
+        var updated = 0;
+        var conflicts = 0;
         var failed = 0;
         var skipped = 0;
+        var totalAddedLinks = 0;
         var totalLinked = 0;
         var safeDelayMs = Math.Clamp(delayMs, 0, 5000);
 
@@ -278,7 +380,7 @@ public class VideoWorkMetadataService
             if (string.IsNullOrWhiteSpace(item.ImdbId) && !item.TmdbId.HasValue && string.IsNullOrWhiteSpace(item.DoubanId))
             {
                 skipped++;
-                results.Add(new VideoWorkImportItemResult(item.Title, null, null, "skipped_no_id", 0, false, "Missing imdbId/tmdbId/doubanId"));
+                results.Add(new VideoWorkImportItemResult(item.Title, null, null, "skipped_no_id", 0, 0, false, "Missing imdbId/tmdbId/doubanId"));
                 continue;
             }
 
@@ -289,10 +391,13 @@ public class VideoWorkMetadataService
                     : 0;
                 succeeded++;
                 totalLinked += validCount;
-                results.Add(new VideoWorkImportItemResult(item.Title, null, item.Title, "dry_run_ok", validCount, false));
+                results.Add(new VideoWorkImportItemResult(item.Title, null, item.Title, "dry_run_ok", validCount, validCount, false));
                 continue;
             }
 
+            await using var tx = _db.Database.CurrentTransaction == null
+                ? await _db.Database.BeginTransactionAsync(ct)
+                : null;
             try
             {
                 var mediaType = !string.IsNullOrWhiteSpace(item.MediaType)
@@ -301,7 +406,7 @@ public class VideoWorkMetadataService
                        string.Equals(item.WorkType, "documentary", StringComparison.OrdinalIgnoreCase) ||
                        string.Equals(item.WorkType, "anime", StringComparison.OrdinalIgnoreCase) ? "tv" : "movie");
 
-                var work = await BindAndSyncFromGatewayAsync(
+                var sync = await BindAndSyncDetailedAsync(
                     existingWorkId: null,
                     imdbId: item.ImdbId,
                     tmdbId: item.TmdbId,
@@ -316,17 +421,34 @@ public class VideoWorkMetadataService
                     refresh: item.Refresh,
                     ct: ct);
 
+                if (tx != null) await tx.CommitAsync(ct);
+
+                var work = sync.Work;
                 var linked = work.FileLinks.Count;
                 succeeded++;
+                if (sync.WasCreated) created++;
+                else updated++;
+                totalAddedLinks += sync.AddedFileLinks;
                 totalLinked += linked;
-                results.Add(new VideoWorkImportItemResult(item.Title, work.Id, work.Title, "ok", linked, work.IsDegradedMetadata));
+                var status = sync.WasCreated ? "created" : (sync.AddedFileLinks > 0 ? "updated_links" : "updated");
+                results.Add(new VideoWorkImportItemResult(item.Title, work.Id, work.Title, status, linked, sync.AddedFileLinks, work.IsDegradedMetadata));
+            }
+            catch (VideoWorkExternalIdConflictException cex)
+            {
+                if (tx != null) await tx.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
+                conflicts++;
+                _logger.LogWarning("External ID conflict during import for {Title}: {Message}", item.Title, cex.Message);
+                results.Add(new VideoWorkImportItemResult(item.Title, null, null, "conflict_needs_review", 0, 0, false, cex.Message));
             }
             catch (Exception ex)
             {
+                if (tx != null) await tx.RollbackAsync(ct);
+                _db.ChangeTracker.Clear();
                 failed++;
                 _logger.LogWarning(ex, "Batch import failed for {Title} (imdb={Imdb}, tmdb={Tmdb}, douban={Douban})",
                     item.Title, item.ImdbId, item.TmdbId, item.DoubanId);
-                results.Add(new VideoWorkImportItemResult(item.Title, null, null, "failed", 0, false, ex.Message));
+                results.Add(new VideoWorkImportItemResult(item.Title, null, null, "failed", 0, 0, false, ex.Message));
             }
 
             if (safeDelayMs > 0 && i + 1 < items.Count)
@@ -335,7 +457,7 @@ public class VideoWorkMetadataService
             }
         }
 
-        return new VideoWorkImportBatchResult(dryRun, items.Count, succeeded, failed, skipped, totalLinked, results);
+        return new VideoWorkImportBatchResult(dryRun, items.Count, succeeded, created, updated, conflicts, failed, skipped, totalAddedLinks, totalLinked, results);
     }
 
     internal sealed record MediaFileLinkSource(
@@ -549,7 +671,13 @@ public class VideoWorkMetadataService
         return raw is "movie" or "tv" or "documentary" or "anime" ? raw : "movie";
     }
 
-    private void UpsertExternalId(VideoWork work, string provider, string? externalId, string? canonicalUrl, int? seasonNumber, DateTime now)
+    internal static string WorkTypeToTmdbNamespace(string? workType)
+    {
+        var raw = (workType ?? "movie").Trim().ToLowerInvariant();
+        return raw is "tv" or "documentary" or "anime" ? "tv" : "movie";
+    }
+
+    private void UpsertExternalId(VideoWork work, string provider, string? externalId, string? canonicalUrl, int? seasonNumber, DateTime now, bool allowOverwrite)
     {
         if (string.IsNullOrWhiteSpace(externalId)) return;
         var trimmed = externalId.Trim();
@@ -568,11 +696,17 @@ public class VideoWorkMetadataService
                 VerifiedAt = now
             });
         }
-        else
+        else if (allowOverwrite)
         {
             existing.ExternalId = trimmed;
             if (!string.IsNullOrWhiteSpace(canonicalUrl)) existing.CanonicalUrl = canonicalUrl;
             existing.VerifiedAt = now;
+        }
+        else if (!string.Equals(existing.ExternalId, trimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning(
+                "Protected manual-locked VideoWork #{WorkId} external ID {Provider}={Existing} from automated overwrite to {Incoming}",
+                work.Id, provider, existing.ExternalId, trimmed);
         }
     }
 

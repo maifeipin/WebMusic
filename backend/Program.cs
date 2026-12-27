@@ -967,12 +967,12 @@ if (args.Contains("import-video-works", StringComparer.OrdinalIgnoreCase))
     var importer = importScope.ServiceProvider.GetRequiredService<WebMusic.Backend.Services.VideoWorkMetadataService>();
     Console.WriteLine($"=== VideoWorks Official Import (dryRun={dryRun}, count={items.Count}, delayMs={delayMs}) ===");
     var result = await importer.ImportBatchAsync(items, dryRun: dryRun, delayMs: delayMs);
-    Console.WriteLine($"Done: Succeeded={result.Succeeded}, Failed={result.Failed}, Skipped={result.Skipped}, TotalLinkedFiles={result.TotalLinkedFiles}");
+    Console.WriteLine($"Done: Succeeded={result.Succeeded} (Created={result.Created}, Updated={result.Updated}), Conflicts={result.Conflicts}, Failed={result.Failed}, Skipped={result.Skipped}, AddedFileLinks={result.AddedFileLinks}, TotalLinkedFiles={result.TotalLinkedFiles}");
     foreach (var r in result.Items)
     {
-        Console.WriteLine($"  [{r.Status}] #{r.WorkId?.ToString() ?? "-"} {r.Title ?? r.InputTitle} (links={r.LinkedFiles}, degraded={r.Degraded}){(r.Error != null ? " ERROR=" + r.Error : "")}");
+        Console.WriteLine($"  [{r.Status}] #{r.WorkId?.ToString() ?? "-"} {r.Title ?? r.InputTitle} (added={r.AddedFileLinks}, links={r.LinkedFiles}, degraded={r.Degraded}){(r.Error != null ? " ERROR=" + r.Error : "")}");
     }
-    if (result.Failed > 0) Environment.ExitCode = 2;
+    if (result.Failed > 0 || result.Conflicts > 0) Environment.ExitCode = 2;
     return;
 }
 

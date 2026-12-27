@@ -428,6 +428,116 @@ public class VideoWorkMetadataIntegrationTests
             Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
                 await controller.GetShelves(maxGenreShelves: 15)).Value, unescapedOpts);
         Assert.Contains("赛博朋克", shelvesJson);
+
+        // 5) exactPerson=true eliminates substring collision ("周星" must NOT match "周星驰")
+        var exactMissJson = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+                await controller.ListWorks(person: "周星", exactPerson: true)).Value, unescapedOpts);
+        Assert.Contains("\"total\":0", exactMissJson);
+        var exactHitJson = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+                await controller.ListWorks(person: "周星驰", exactPerson: true)).Value, unescapedOpts);
+        Assert.Contains("\"total\":2", exactHitJson);
+    }
+
+    [Fact]
+    public async Task BindAndSync_IsolatesTmdbMovieTvNamespaces_RejectsConflicts_ProtectsLockedIds_AndTracksIdempotentDelta()
+    {
+        var (conn, db) = await CreateDbAsync();
+        await using var _ = conn;
+        await using var __ = db;
+
+        var fakeGateway = new FakeGatewayClient();
+        var svc = new VideoWorkMetadataService(db, fakeGateway, NullLogger<VideoWorkMetadataService>.Instance);
+
+        // 1) TMDB movie/100 and tv/100 MUST remain two separate VideoWorks
+        fakeGateway.NextMetadata = new GatewayMetadataResponse
+        {
+            WorkType = "movie", MediaType = "movie", Title = "电影100",
+            ExternalIds = new GatewayExternalIdsDto { ImdbId = "tt0000100", TmdbId = 100 }
+        };
+        var movieWork = await svc.BindAndSyncFromGatewayAsync(
+            null, "tt0000100", 100, null, "movie", null, null, true, "admin", "manual_bind", 1.0);
+
+        fakeGateway.NextMetadata = new GatewayMetadataResponse
+        {
+            WorkType = "tv", MediaType = "tv", Title = "剧集100",
+            ExternalIds = new GatewayExternalIdsDto { ImdbId = "tt9990100", TmdbId = 100 }
+        };
+        var tvWork = await svc.BindAndSyncFromGatewayAsync(
+            null, "tt9990100", 100, null, "tv", null, null, true, "admin", "manual_bind", 1.0);
+
+        Assert.NotEqual(movieWork.Id, tvWork.Id);
+        Assert.Equal(2, await db.VideoWorks.CountAsync());
+
+        // 2) IMDb pointing to movieWork + TMDB pointing to a third movieWork MUST refuse auto-merge
+        fakeGateway.NextMetadata = new GatewayMetadataResponse
+        {
+            WorkType = "movie", MediaType = "movie", Title = "另一电影",
+            ExternalIds = new GatewayExternalIdsDto { ImdbId = "tt0000200", TmdbId = 200 }
+        };
+        var otherMovie = await svc.BindAndSyncFromGatewayAsync(
+            null, "tt0000200", 200, null, "movie", null, null, true, "admin", "manual_bind", 1.0);
+
+        fakeGateway.NextMetadata = new GatewayMetadataResponse
+        {
+            WorkType = "movie", MediaType = "movie", Title = "冲突条目",
+            ExternalIds = new GatewayExternalIdsDto { ImdbId = "tt0000100", TmdbId = 200 }
+        };
+        var conflictBatch = await svc.ImportBatchAsync(new[]
+        {
+            new VideoWorkImportItem(Title: "冲突测试", ImdbId: "tt0000100", TmdbId: 200, MediaType: "movie")
+        }, dryRun: false, delayMs: 0);
+        Assert.Equal(1, conflictBatch.Conflicts);
+        Assert.Equal(0, conflictBatch.Succeeded);
+        Assert.Equal("conflict_needs_review", conflictBatch.Items[0].Status);
+        Assert.Equal("电影100", (await db.VideoWorks.AsNoTracking().FirstAsync(w => w.Id == movieWork.Id)).Title);
+        Assert.Equal("另一电影", (await db.VideoWorks.AsNoTracking().FirstAsync(w => w.Id == otherMovie.Id)).Title);
+
+        // 3) Manual-locked work protects existing IMDb/TMDB external IDs from automated overwrite
+        fakeGateway.NextMetadata = new GatewayMetadataResponse
+        {
+            WorkType = "movie", MediaType = "movie", Title = "篡改片名",
+            ExternalIds = new GatewayExternalIdsDto { ImdbId = "tt7777777", TmdbId = 777, DoubanId = "1291543" }
+        };
+        await svc.BindAndSyncFromGatewayAsync(
+            movieWork.Id, "tt0000100", 100, null, "movie", null, null, isManualLock: false, "system", "auto_refresh", 0.8);
+        var lockedIds = await db.VideoWorkExternalIds.AsNoTracking().Where(e => e.VideoWorkId == movieWork.Id).ToListAsync();
+        Assert.Equal("tt0000100", lockedIds.Single(e => e.Provider == "imdb").ExternalId);
+        Assert.Equal("100", lockedIds.Single(e => e.Provider == "tmdb").ExternalId);
+        Assert.Equal("1291543", lockedIds.Single(e => e.Provider == "douban").ExternalId); // missing provider CAN be filled
+
+        // 4) Idempotent re-import counts Updated=1, Created=0, AddedFileLinks=0
+        var src = new ScanSource { Id = 22, Name = "DSM918-Media", Path = "/mnt/media", UserId = 1 };
+        db.ScanSources.Add(src);
+        db.MediaFiles.Add(new MediaFile
+        {
+            Id = 9001, ScanSourceId = 22, FilePath = "sharedata/MOVIE/m100.mkv", FileHash = "h9001",
+            ParentPath = "sharedata/MOVIE", Title = "Movie 100", MediaType = "video"
+        });
+        await db.SaveChangesAsync();
+
+        fakeGateway.NextMetadata = new GatewayMetadataResponse
+        {
+            WorkType = "movie", MediaType = "movie", Title = "电影100",
+            ExternalIds = new GatewayExternalIdsDto { ImdbId = "tt0000100", TmdbId = 100 }
+        };
+        var firstLink = await svc.ImportBatchAsync(new[]
+        {
+            new VideoWorkImportItem(Title: "电影100", ImdbId: "tt0000100", TmdbId: 100, MediaType: "movie", MediaFileIds: new() { 9001 })
+        }, dryRun: false, delayMs: 0);
+        Assert.Equal(0, firstLink.Created);
+        Assert.Equal(1, firstLink.Updated);
+        Assert.Equal(1, firstLink.AddedFileLinks);
+
+        var secondLink = await svc.ImportBatchAsync(new[]
+        {
+            new VideoWorkImportItem(Title: "电影100", ImdbId: "tt0000100", TmdbId: 100, MediaType: "movie", MediaFileIds: new() { 9001 })
+        }, dryRun: false, delayMs: 0);
+        Assert.Equal(0, secondLink.Created);
+        Assert.Equal(1, secondLink.Updated);
+        Assert.Equal(0, secondLink.AddedFileLinks);
+        Assert.Equal(1, secondLink.TotalLinkedFiles);
     }
 
     private sealed class DummyHttpClientFactory : IHttpClientFactory
