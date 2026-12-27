@@ -1,7 +1,9 @@
 package com.maifeipin.webmusic.core.network
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VideoWorkFormatterTest {
@@ -158,5 +160,22 @@ class VideoWorkFormatterTest {
         )
         assertEquals(101, allDone.targetLink?.mediaFileId)
         assertEquals(true, allDone.allCompleted)
+    }
+
+    @Test
+    fun isSameTrustedOrigin_enforcesExactSchemeHostAndEffectivePort() {
+        val trusted = "https://music.maifeipin.com"
+        assertTrue(VideoWorkFormatter.isSameTrustedOrigin("https://music.maifeipin.com/api/video-works/artwork/proxy?url=x", trusted))
+        assertTrue(VideoWorkFormatter.isSameTrustedOrigin("HTTPS://MUSIC.MAIFEIPIN.COM:443/api/video-works/artwork/proxy?url=x", trusted))
+        assertTrue(VideoWorkFormatter.isSameTrustedOrigin("http://10.67.89.105:80/api/img", "http://10.67.89.105"))
+
+        // Prefix spoofing, userinfo trick, scheme downgrade, port mismatch, third-party domain MUST be rejected
+        assertFalse(VideoWorkFormatter.isSameTrustedOrigin("https://music.maifeipin.com.evil.com/api/x", trusted))
+        assertFalse(VideoWorkFormatter.isSameTrustedOrigin("https://music.maifeipin.com@evil.com/api/x", trusted))
+        assertFalse(VideoWorkFormatter.isSameTrustedOrigin("http://music.maifeipin.com/api/x", trusted))
+        assertFalse(VideoWorkFormatter.isSameTrustedOrigin("https://music.maifeipin.com:8443/api/x", trusted))
+        assertFalse(VideoWorkFormatter.isSameTrustedOrigin("https://image.tmdb.org/t/p/w780/poster.jpg", trusted))
+        assertFalse(VideoWorkFormatter.isSameTrustedOrigin("", trusted))
+        assertFalse(VideoWorkFormatter.isSameTrustedOrigin(null, trusted))
     }
 }

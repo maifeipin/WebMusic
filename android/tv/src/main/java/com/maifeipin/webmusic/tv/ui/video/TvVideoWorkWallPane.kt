@@ -59,6 +59,7 @@ import com.maifeipin.webmusic.core.network.VideoWorkSummaryDto
 import com.maifeipin.webmusic.core.network.VideoWorkWallFilter
 import com.maifeipin.webmusic.tv.ui.components.TvActionChip
 import com.maifeipin.webmusic.tv.ui.components.TvEmptyOrErrorCard
+import com.maifeipin.webmusic.tv.ui.components.applyTrustedBearerAuth
 import com.maifeipin.webmusic.tv.ui.components.TvLoadingPane
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusCard
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusMemory
@@ -544,11 +545,7 @@ internal fun TvWorkPosterCard(
                     AsyncImage(
                         model = ImageRequest.Builder(context)
                             .data(fullPosterUrl)
-                            .apply {
-                                if (!authToken.isNullOrBlank() && fullPosterUrl.startsWith(serverUrl.trimEnd('/'), ignoreCase = true)) {
-                                    addHeader("Authorization", "Bearer $authToken")
-                                }
-                            }
+                            .applyTrustedBearerAuth(fullPosterUrl, serverUrl, authToken)
                             .size(targetPx.widthPx, targetPx.heightPx)
                             .crossfade(false)
                             .build(),

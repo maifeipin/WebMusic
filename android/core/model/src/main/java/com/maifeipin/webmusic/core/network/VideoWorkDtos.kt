@@ -367,6 +367,32 @@ object VideoWorkFormatter {
         return "$base/$path"
     }
 
+    /**
+     * 严格按 URI Origin（协议 + 小写主机 + 有效端口）校验图片请求是否与当前受信任服务端同源，
+     * 防止前缀欺骗（如 `music.maifeipin.com.evil.com`）、协议降级、端口不同或 userinfo 伪装泄露 Bearer Token。
+     */
+    fun isSameTrustedOrigin(imageUrl: String?, serverUrl: String?): Boolean {
+        if (imageUrl.isNullOrBlank() || serverUrl.isNullOrBlank()) return false
+        return try {
+            val target = java.net.URI(imageUrl.trim())
+            val trusted = java.net.URI(serverUrl.trim())
+            val targetScheme = target.scheme?.lowercase(Locale.US) ?: return false
+            val trustedScheme = trusted.scheme?.lowercase(Locale.US) ?: return false
+            if (targetScheme != "http" && targetScheme != "https") return false
+            if (targetScheme != trustedScheme) return false
+            if (!target.userInfo.isNullOrEmpty() || !trusted.userInfo.isNullOrEmpty()) return false
+            val targetHost = target.host?.lowercase(Locale.US) ?: return false
+            val trustedHost = trusted.host?.lowercase(Locale.US) ?: return false
+            if (targetHost != trustedHost) return false
+            effectivePort(targetScheme, target.port) == effectivePort(trustedScheme, trusted.port)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun effectivePort(scheme: String, explicitPort: Int): Int =
+        if (explicitPort > 0) explicitPort else if (scheme == "https") 443 else 80
+
     /** Pick the best initial version/episode link (prefer primary version, otherwise first). */
     fun pickPrimaryLink(links: List<VideoWorkFileLinkDto>): VideoWorkFileLinkDto? =
         links.firstOrNull { it.isPrimaryVersion } ?: links.firstOrNull()

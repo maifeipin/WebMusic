@@ -67,6 +67,7 @@ import com.maifeipin.webmusic.tv.ui.components.TvFolderTileCard
 import com.maifeipin.webmusic.tv.ui.components.TvMenuActionItem
 import com.maifeipin.webmusic.tv.ui.components.TvVideoCardFormatter
 import com.maifeipin.webmusic.tv.ui.components.TvVideoPosterCard
+import com.maifeipin.webmusic.tv.ui.components.applyTrustedBearerAuth
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusButton
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusMemory
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusSnapshot
@@ -636,11 +637,7 @@ private fun TvHomeHeroBanner(
                     AsyncImage(
                         model = ImageRequest.Builder(context)
                             .data(url)
-                            .apply {
-                                if (!authToken.isNullOrBlank() && url.startsWith(serverUrl.trimEnd('/'), ignoreCase = true)) {
-                                    addHeader("Authorization", "Bearer $authToken")
-                                }
-                            }
+                            .applyTrustedBearerAuth(url, serverUrl, authToken)
                             .size(bgPx.widthPx, bgPx.heightPx)
                             .crossfade(false)
                             .build(),

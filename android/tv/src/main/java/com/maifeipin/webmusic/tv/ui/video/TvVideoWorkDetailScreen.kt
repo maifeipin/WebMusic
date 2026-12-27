@@ -70,6 +70,7 @@ import com.maifeipin.webmusic.tv.ui.components.TvActionChip
 import com.maifeipin.webmusic.tv.ui.components.TvEmptyOrErrorCard
 import com.maifeipin.webmusic.tv.ui.components.TvLoadingPane
 import com.maifeipin.webmusic.tv.ui.components.TvVideoCardFormatter
+import com.maifeipin.webmusic.tv.ui.components.applyTrustedBearerAuth
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusButton
 import com.maifeipin.webmusic.tv.ui.focus.TvFocusCard
 import com.maifeipin.webmusic.tv.ui.theme.TvColors
@@ -251,12 +252,7 @@ private fun TvVideoWorkDetailContent(
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(fullBackdropUrl)
-                    .apply {
-                        val tok = host.auth.tokenManager.token
-                        if (!tok.isNullOrBlank() && fullBackdropUrl.startsWith(host.auth.activeServerUrl.trimEnd('/'), ignoreCase = true)) {
-                            addHeader("Authorization", "Bearer $tok")
-                        }
-                    }
+                    .applyTrustedBearerAuth(fullBackdropUrl, host.auth.activeServerUrl, host.auth.tokenManager.token)
                     .size(bgPx.widthPx, bgPx.heightPx)
                     .crossfade(true)
                     .build(),
@@ -352,12 +348,7 @@ private fun TvVideoWorkDetailContent(
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
                                     .data(fullPosterUrl)
-                                    .apply {
-                                        val tok = host.auth.tokenManager.token
-                                        if (!tok.isNullOrBlank() && fullPosterUrl.startsWith(host.auth.activeServerUrl.trimEnd('/'), ignoreCase = true)) {
-                                            addHeader("Authorization", "Bearer $tok")
-                                        }
-                                    }
+                                    .applyTrustedBearerAuth(fullPosterUrl, host.auth.activeServerUrl, host.auth.tokenManager.token)
                                     .size(posterPx.widthPx, posterPx.heightPx)
                                     .crossfade(false)
                                     .build(),

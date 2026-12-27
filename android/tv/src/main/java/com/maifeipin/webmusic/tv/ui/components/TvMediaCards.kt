@@ -52,6 +52,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.network.VideoWorkFormatter
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.player.PersistedWatchStatus
 import com.maifeipin.webmusic.core.player.VideoWatchRecord
@@ -79,6 +80,21 @@ private val PosterPalettes = listOf(
  * - 预留真实缩略图槽位（display.thumbnailUrl），无缩略图时展示按剧集分色的 16:9 视觉海报与双字徽记；
  * - 支持遥控器确认键播放、菜单键呼出上下文操作面板。
  */
+/**
+ * 统一受信任服务端图片 Bearer 鉴权构建器：
+ * 严格校验协议、小写主机与有效端口完全一致，杜绝前缀域名欺骗或协议降级泄露 Token。
+ */
+internal fun ImageRequest.Builder.applyTrustedBearerAuth(
+    imageUrl: String?,
+    serverUrl: String?,
+    authToken: String?
+): ImageRequest.Builder {
+    if (!authToken.isNullOrBlank() && VideoWorkFormatter.isSameTrustedOrigin(imageUrl, serverUrl)) {
+        addHeader("Authorization", "Bearer $authToken")
+    }
+    return this
+}
+
 @Composable
 fun TvVideoPosterCard(
     display: TvVideoCardDisplay,
@@ -139,14 +155,7 @@ fun TvVideoPosterCard(
                     AsyncImage(
                         model = ImageRequest.Builder(context)
                             .data(display.thumbnailUrl)
-                            .apply {
-                                val trusted = serverUrl?.trimEnd('/')
-                                if (!authToken.isNullOrBlank() && !trusted.isNullOrBlank() &&
-                                    display.thumbnailUrl.startsWith(trusted, ignoreCase = true)
-                                ) {
-                                    addHeader("Authorization", "Bearer $authToken")
-                                }
-                            }
+                            .applyTrustedBearerAuth(display.thumbnailUrl, serverUrl, authToken)
                             .size(targetPx.widthPx, targetPx.heightPx)
                             .crossfade(false)
                             .build(),
@@ -363,14 +372,7 @@ fun TvVideoListRow(
                 AsyncImage(
                     model = ImageRequest.Builder(context)
                         .data(display.thumbnailUrl)
-                        .apply {
-                            val trusted = serverUrl?.trimEnd('/')
-                            if (!authToken.isNullOrBlank() && !trusted.isNullOrBlank() &&
-                                display.thumbnailUrl.startsWith(trusted, ignoreCase = true)
-                            ) {
-                                addHeader("Authorization", "Bearer $authToken")
-                            }
-                        }
+                        .applyTrustedBearerAuth(display.thumbnailUrl, serverUrl, authToken)
                         .size(px.widthPx, px.heightPx)
                         .crossfade(false)
                         .build(),

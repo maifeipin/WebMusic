@@ -121,10 +121,11 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
     var activePersonProfile by mutableStateOf<VideoWorkPersonDto?>(null)
         private set
 
-    // 媒体文件 ID -> 所属影视作品海报/剧照缓存（用于首页「继续观看」与「最近观看」展示真实剧照）
+    // 媒体文件 ID -> 所属影视作品海报/剧照缓存（命中会话保留，未命中 5 分钟 TTL，并发任务可真正取消）
     var workArtworkByMediaId by mutableStateOf<Map<Int, MediaArtworkLookupItemDto>>(emptyMap())
         private set
-    private val attemptedArtworkMediaIds = HashSet<Int>()
+    private val artworkCache = ArtworkLookupCache()
+    private val artworkInFlightJobs = HashSet<Job>()
     private var artworkLookupJob: Job? = null
 
     private var heroJob: Job? = null
@@ -149,9 +150,12 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun onSessionCleared() {
+        artworkCache.clearAndAdvanceSession()
         artworkLookupJob?.cancel()
+        artworkLookupJob = null
+        artworkInFlightJobs.toList().forEach { it.cancel() }
+        artworkInFlightJobs.clear()
         workArtworkByMediaId = emptyMap()
-        attemptedArtworkMediaIds.clear()
         heroJob?.cancel()
         shelvesJob?.cancel()
         facetsJob?.cancel()
@@ -193,38 +197,42 @@ class VideoWorkViewModel(application: Application) : AndroidViewModel(applicatio
         activePersonProfile = null
     }
 
-    fun loadArtworkForMediaIds(ids: Collection<Int>) {
+    fun loadArtworkForMediaIds(ids: Collection<Int>, forceRetryMisses: Boolean = false) {
         val tm = tokenManager ?: return
         if (tm.token.isNullOrBlank()) return
-        val missing = ids.asSequence()
-            .filter { it > 0 && it !in attemptedArtworkMediaIds }
-            .distinct()
-            .take(120)
-            .toList()
+        val (version, missing) = artworkCache.beginLookup(
+            ids = ids,
+            maxBatchSize = 120,
+            forceRetryMisses = forceRetryMisses
+        )
         if (missing.isEmpty()) return
-        attemptedArtworkMediaIds.addAll(missing)
         val expectedScope = boundScopeSignature
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 val api = WebMusicNetwork.createApi(tm)
                 val resp = withContext(Dispatchers.IO) {
                     api.lookupVideoWorkArtwork(MediaArtworkLookupRequest(missing))
                 }
-                if (boundScopeSignature == expectedScope && resp.items.isNotEmpty()) {
-                    val next = workArtworkByMediaId.toMutableMap()
-                    resp.items.forEach { item ->
-                        if (item.mediaFileId > 0) {
-                            next[item.mediaFileId] = item
-                        }
+                if (boundScopeSignature == expectedScope) {
+                    val updated = artworkCache.completeSuccess(version, missing, resp.items)
+                    if (updated != null) {
+                        workArtworkByMediaId = updated
                     }
-                    workArtworkByMediaId = next
                 }
             } catch (e: CancellationException) {
-                attemptedArtworkMediaIds.removeAll(missing.toSet())
+                artworkCache.completeFailureOrCancel(version, missing)
                 throw e
             } catch (_: Exception) {
-                // 允许后续进入首页时重试（例如网络临时断开）
-                attemptedArtworkMediaIds.removeAll(missing.toSet())
+                // 允许后续进入首页或重试时重新查询（例如网络临时断开）
+                artworkCache.completeFailureOrCancel(version, missing)
+            }
+        }
+        artworkLookupJob = job
+        artworkInFlightJobs.add(job)
+        job.invokeOnCompletion {
+            artworkInFlightJobs.remove(job)
+            if (artworkLookupJob === job) {
+                artworkLookupJob = null
             }
         }
     }
