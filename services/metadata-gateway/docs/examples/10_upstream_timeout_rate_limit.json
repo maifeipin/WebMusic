@@ -1,0 +1,71 @@
+{
+  "scenario": "上游超时与网关限流（1. 全部主上游超时且无有效旧缓存返回 504；2. 强制刷新或图片代理超限返回 429）",
+  "cases": [
+    {
+      "name": "upstream_timeout_no_cache",
+      "request": {
+        "method": "GET",
+        "path": "/v1/videos/metadata",
+        "query": {
+          "tmdbId": 157336,
+          "mediaType": "movie"
+        }
+      },
+      "response": {
+        "status": 504,
+        "body": {
+          "error": {
+            "code": "UPSTREAM_TIMEOUT",
+            "message": "Primary upstream providers timed out and no cached metadata is available.",
+            "details": {
+              "failedProviders": [
+                "tmdb"
+              ]
+            }
+          },
+          "meta": {
+            "fetchedAt": "2026-12-27T05:30:00Z",
+            "cacheHit": false,
+            "stale": false,
+            "degraded": true,
+            "providersUsed": [],
+            "failedProviders": [
+              "tmdb"
+            ],
+            "warnings": [
+              "tmdb_timeout"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "rate_limit_exceeded",
+      "request": {
+        "method": "GET",
+        "path": "/v1/videos/metadata",
+        "query": {
+          "imdbId": "tt0816692",
+          "refresh": true
+        }
+      },
+      "response": {
+        "status": 429,
+        "headers": {
+          "Retry-After": "12"
+        },
+        "body": {
+          "error": {
+            "code": "RATE_LIMITED",
+            "message": "Refresh rate limit exceeded. Please retry later.",
+            "details": {
+              "scope": "refresh",
+              "retryAfterSeconds": 12
+            }
+          },
+          "meta": null
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,152 @@
+{
+  "scenario": "批量评分刷新（混合电影与电视剧单季，IMDb 本地毫秒级查询 + 豆瓣/TMDB 缓存或受控刷新）",
+  "request": {
+    "method": "POST",
+    "path": "/v1/videos/ratings/batch",
+    "body": {
+      "items": [
+        {
+          "key": "work:101",
+          "imdbId": "tt0111161",
+          "tmdbId": 278,
+          "doubanId": "1292052",
+          "mediaType": "movie",
+          "seasonNumber": null
+        },
+        {
+          "key": "work:205:s1",
+          "imdbId": "tt5607976",
+          "tmdbId": 68507,
+          "doubanId": "26658644",
+          "mediaType": "tv",
+          "seasonNumber": 1
+        }
+      ],
+      "includeDouban": true,
+      "includeTmdb": true,
+      "refresh": false
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "items": [
+        {
+          "key": "work:101",
+          "imdbId": "tt0111161",
+          "tmdbId": 278,
+          "doubanId": "1292052",
+          "mediaType": "movie",
+          "seasonNumber": null,
+          "episodeNumber": null,
+          "ratings": [
+            {
+              "provider": "douban",
+              "score": 9.7,
+              "maxScore": 10.0,
+              "voteCount": 3100000,
+              "seasonNumber": null,
+              "episodeNumber": null,
+              "updatedAt": 1798349400,
+              "observedAt": "2026-12-27T05:30:00Z",
+              "status": "ok"
+            },
+            {
+              "provider": "imdb",
+              "score": 9.3,
+              "maxScore": 10.0,
+              "voteCount": 2980000,
+              "seasonNumber": null,
+              "episodeNumber": null,
+              "updatedAt": 1798349400,
+              "observedAt": "2026-12-27T05:30:00Z",
+              "status": "ok"
+            },
+            {
+              "provider": "tmdb",
+              "score": 8.7,
+              "maxScore": 10.0,
+              "voteCount": 27500,
+              "seasonNumber": null,
+              "episodeNumber": null,
+              "updatedAt": 1798349400,
+              "observedAt": "2026-12-27T05:30:00Z",
+              "status": "ok"
+            }
+          ],
+          "meta": {
+            "fetchedAt": "2026-12-27T05:30:00Z",
+            "cacheHit": true,
+            "stale": false,
+            "degraded": false,
+            "providersUsed": [
+              "imdb_local",
+              "douban_cache",
+              "tmdb_cache"
+            ],
+            "failedProviders": [],
+            "warnings": []
+          }
+        },
+        {
+          "key": "work:205:s1",
+          "imdbId": "tt5607976",
+          "tmdbId": 68507,
+          "doubanId": "26658644",
+          "mediaType": "tv",
+          "seasonNumber": 1,
+          "episodeNumber": null,
+          "ratings": [
+            {
+              "provider": "douban",
+              "score": 7.6,
+              "maxScore": 10.0,
+              "voteCount": 32000,
+              "seasonNumber": 1,
+              "episodeNumber": null,
+              "updatedAt": 1798349400,
+              "observedAt": "2026-12-27T05:30:00Z",
+              "status": "ok"
+            },
+            {
+              "provider": "imdb",
+              "score": 7.8,
+              "maxScore": 10.0,
+              "voteCount": 95000,
+              "seasonNumber": null,
+              "episodeNumber": null,
+              "updatedAt": 1798349400,
+              "observedAt": "2026-12-27T05:30:00Z",
+              "status": "ok"
+            }
+          ],
+          "meta": {
+            "fetchedAt": "2026-12-27T05:30:00Z",
+            "cacheHit": true,
+            "stale": false,
+            "degraded": false,
+            "providersUsed": [
+              "imdb_local",
+              "douban_cache"
+            ],
+            "failedProviders": [],
+            "warnings": []
+          }
+        }
+      ],
+      "meta": {
+        "fetchedAt": "2026-12-27T05:30:00Z",
+        "cacheHit": true,
+        "stale": false,
+        "degraded": false,
+        "providersUsed": [
+          "imdb_local",
+          "douban_cache",
+          "tmdb_cache"
+        ],
+        "failedProviders": [],
+        "warnings": []
+      }
+    }
+  }
+}

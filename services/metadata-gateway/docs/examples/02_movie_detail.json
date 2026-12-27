@@ -1,0 +1,130 @@
+{
+  "scenario": "电影详情（《星际穿越》，三源齐全：TMDB + IMDb 本地 + Wikidata + Douban）",
+  "request": {
+    "method": "GET",
+    "path": "/v1/videos/metadata",
+    "query": {
+      "imdbId": "tt0816692",
+      "lang": "zh-CN"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "workType": "movie",
+      "mediaType": "movie",
+      "seasonNumber": null,
+      "episodeNumber": null,
+      "title": "星际穿越",
+      "originalTitle": "Interstellar",
+      "releaseYear": 2014,
+      "releaseDate": "2014-11-05",
+      "runtimeMinutes": 169,
+      "seasonCount": null,
+      "episodeCount": null,
+      "genres": [
+        "冒险",
+        "剧情",
+        "科幻"
+      ],
+      "countries": [
+        "GB",
+        "US"
+      ],
+      "languages": [
+        "en"
+      ],
+      "summary": "近未来的地球黄沙遍野，前 NASA 宇航员库珀与布兰德等人穿越虫洞为人类寻找新家园。",
+      "directors": [
+        "克里斯托弗·诺兰"
+      ],
+      "actors": [
+        "马修·麦康纳",
+        "安妮·海瑟薇",
+        "杰西卡·查斯坦"
+      ],
+      "externalIds": {
+        "imdbId": "tt0816692",
+        "tmdbId": 157336,
+        "doubanId": "1889243",
+        "tvdbId": null
+      },
+      "canonicalUrls": {
+        "imdb": "https://www.imdb.com/title/tt0816692/",
+        "tmdb": "https://www.themoviedb.org/movie/157336",
+        "douban": "https://movie.douban.com/subject/1889243/"
+      },
+      "ratings": [
+        {
+          "provider": "douban",
+          "score": 9.4,
+          "maxScore": 10.0,
+          "voteCount": 2150000,
+          "seasonNumber": null,
+          "episodeNumber": null,
+          "updatedAt": 1798349400,
+          "observedAt": "2026-12-27T05:30:00Z",
+          "status": "ok"
+        },
+        {
+          "provider": "imdb",
+          "score": 8.7,
+          "maxScore": 10.0,
+          "voteCount": 2250000,
+          "seasonNumber": null,
+          "episodeNumber": null,
+          "updatedAt": 1798349400,
+          "observedAt": "2026-12-27T05:30:00Z",
+          "status": "ok"
+        },
+        {
+          "provider": "tmdb",
+          "score": 8.4,
+          "maxScore": 10.0,
+          "voteCount": 36200,
+          "seasonNumber": null,
+          "episodeNumber": null,
+          "updatedAt": 1798349400,
+          "observedAt": "2026-12-27T05:30:00Z",
+          "status": "ok"
+        }
+      ],
+      "artworks": [
+        {
+          "imageType": "poster",
+          "source": "tmdb",
+          "url": "https://image.tmdb.org/t/p/original/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg",
+          "proxyUrl": "/v1/images/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Foriginal%2FgEU2QniE6E77NI6lCU6MxlNBvIx.jpg",
+          "width": 2000,
+          "height": 3000,
+          "language": "en"
+        },
+        {
+          "imageType": "backdrop",
+          "source": "tmdb",
+          "url": "https://image.tmdb.org/t/p/original/xJHokMbljvjADYdit5fK5VQsXEG.jpg",
+          "proxyUrl": "/v1/images/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Foriginal%2FxJHokMbljvjADYdit5fK5VQsXEG.jpg",
+          "width": 3840,
+          "height": 2160,
+          "language": null
+        }
+      ],
+      "seasons": [],
+      "seasonDetail": null,
+      "meta": {
+        "fetchedAt": "2026-12-27T05:30:00Z",
+        "cacheHit": false,
+        "stale": false,
+        "degraded": false,
+        "providersUsed": [
+          "tmdb",
+          "imdb_local",
+          "wikidata_local",
+          "douban_direct"
+        ],
+        "failedProviders": [],
+        "warnings": []
+      }
+    }
+  }
+}

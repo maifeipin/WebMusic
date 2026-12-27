@@ -1,0 +1,143 @@
+{
+  "scenario": "电视剧单季详情（《黑暗物质》第一季，seasonNumber=1，隔离单季豆瓣 Subject ID 与单季评分）",
+  "request": {
+    "method": "GET",
+    "path": "/v1/videos/metadata",
+    "query": {
+      "tmdbId": 68507,
+      "mediaType": "tv",
+      "seasonNumber": 1,
+      "lang": "zh-CN"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "workType": "tv",
+      "mediaType": "tv",
+      "seasonNumber": 1,
+      "episodeNumber": null,
+      "title": "黑暗物质",
+      "originalTitle": "His Dark Materials",
+      "releaseYear": 2019,
+      "releaseDate": "2019-11-03",
+      "runtimeMinutes": 60,
+      "seasonCount": 3,
+      "episodeCount": 8,
+      "genres": [
+        "剧情",
+        "Sci-Fi & Fantasy"
+      ],
+      "countries": [
+        "GB",
+        "US"
+      ],
+      "languages": [
+        "en"
+      ],
+      "summary": "第一季讲述莱拉从牛津乔丹学院踏上北方探险之旅。",
+      "directors": [],
+      "actors": [
+        "达芙妮·基恩",
+        "露丝·威尔森",
+        "詹姆斯·麦卡沃伊"
+      ],
+      "externalIds": {
+        "imdbId": "tt5607976",
+        "tmdbId": 68507,
+        "doubanId": "26658644",
+        "tvdbId": "353615"
+      },
+      "canonicalUrls": {
+        "imdb": "https://www.imdb.com/title/tt5607976/",
+        "tmdb": "https://www.themoviedb.org/tv/68507/season/1",
+        "douban": "https://movie.douban.com/subject/26658644/"
+      },
+      "ratings": [
+        {
+          "provider": "douban",
+          "score": 7.6,
+          "maxScore": 10.0,
+          "voteCount": 32000,
+          "seasonNumber": 1,
+          "episodeNumber": null,
+          "updatedAt": 1798349400,
+          "observedAt": "2026-12-27T05:30:00Z",
+          "status": "ok"
+        },
+        {
+          "provider": "imdb",
+          "score": 7.8,
+          "maxScore": 10.0,
+          "voteCount": 95000,
+          "seasonNumber": null,
+          "episodeNumber": null,
+          "updatedAt": 1798349400,
+          "observedAt": "2026-12-27T05:30:00Z",
+          "status": "ok"
+        },
+        {
+          "provider": "tmdb",
+          "score": 8.1,
+          "maxScore": 10.0,
+          "voteCount": 190,
+          "seasonNumber": 1,
+          "episodeNumber": null,
+          "updatedAt": 1798349400,
+          "observedAt": "2026-12-27T05:30:00Z",
+          "status": "ok"
+        }
+      ],
+      "artworks": [
+        {
+          "imageType": "poster",
+          "source": "tmdb",
+          "url": "https://image.tmdb.org/t/p/original/season1.jpg",
+          "proxyUrl": "/v1/images/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Foriginal%2Fseason1.jpg",
+          "width": 2000,
+          "height": 3000,
+          "language": "en"
+        }
+      ],
+      "seasons": [],
+      "seasonDetail": {
+        "seasonNumber": 1,
+        "title": "第 1 季",
+        "releaseYear": 2019,
+        "airDate": "2019-11-03",
+        "episodeCount": 8,
+        "summary": "第一季讲述莱拉从牛津乔丹学院踏上北方探险之旅。",
+        "doubanId": "26658644",
+        "posterUrl": "https://image.tmdb.org/t/p/original/season1.jpg",
+        "posterProxyUrl": "/v1/images/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Foriginal%2Fseason1.jpg",
+        "ratings": [
+          {
+            "provider": "douban",
+            "score": 7.6,
+            "maxScore": 10.0,
+            "voteCount": 32000,
+            "seasonNumber": 1,
+            "episodeNumber": null,
+            "updatedAt": 1798349400,
+            "observedAt": "2026-12-27T05:30:00Z",
+            "status": "ok"
+          }
+        ]
+      },
+      "meta": {
+        "fetchedAt": "2026-12-27T05:30:00Z",
+        "cacheHit": false,
+        "stale": false,
+        "degraded": false,
+        "providersUsed": [
+          "tmdb",
+          "imdb_local",
+          "wikidata_local",
+          "douban_direct"
+        ],
+        "failedProviders": [],
+        "warnings": []
+      }
+    }
+  }
+}

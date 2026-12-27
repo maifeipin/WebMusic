@@ -1,0 +1,140 @@
+{
+  "scenario": "电视剧整剧详情（《黑暗物质》，seasonNumber=null 表示整部剧集，包含各季摘要含第0季特别篇区分）",
+  "request": {
+    "method": "GET",
+    "path": "/v1/videos/metadata",
+    "query": {
+      "tmdbId": 68507,
+      "mediaType": "tv",
+      "lang": "zh-CN"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "workType": "tv",
+      "mediaType": "tv",
+      "seasonNumber": null,
+      "episodeNumber": null,
+      "title": "黑暗物质",
+      "originalTitle": "His Dark Materials",
+      "releaseYear": 2019,
+      "releaseDate": "2019-11-03",
+      "runtimeMinutes": 60,
+      "seasonCount": 3,
+      "episodeCount": 23,
+      "genres": [
+        "剧情",
+        "Sci-Fi & Fantasy"
+      ],
+      "countries": [
+        "GB",
+        "US"
+      ],
+      "languages": [
+        "en"
+      ],
+      "summary": "改编自菲利普·普尔曼同名奇幻三部曲，讲述女孩莱拉寻找失踪好友并揭开尘埃秘密的冒险。",
+      "directors": [],
+      "actors": [
+        "达芙妮·基恩",
+        "露丝·威尔森",
+        "詹姆斯·麦卡沃伊"
+      ],
+      "externalIds": {
+        "imdbId": "tt5607976",
+        "tmdbId": 68507,
+        "doubanId": null,
+        "tvdbId": "353615"
+      },
+      "canonicalUrls": {
+        "imdb": "https://www.imdb.com/title/tt5607976/",
+        "tmdb": "https://www.themoviedb.org/tv/68507"
+      },
+      "ratings": [
+        {
+          "provider": "imdb",
+          "score": 7.8,
+          "maxScore": 10.0,
+          "voteCount": 95000,
+          "seasonNumber": null,
+          "episodeNumber": null,
+          "updatedAt": 1798349400,
+          "observedAt": "2026-12-27T05:30:00Z",
+          "status": "ok"
+        },
+        {
+          "provider": "tmdb",
+          "score": 8.0,
+          "maxScore": 10.0,
+          "voteCount": 1480,
+          "seasonNumber": null,
+          "episodeNumber": null,
+          "updatedAt": 1798349400,
+          "observedAt": "2026-12-27T05:30:00Z",
+          "status": "ok"
+        }
+      ],
+      "artworks": [
+        {
+          "imageType": "poster",
+          "source": "tmdb",
+          "url": "https://image.tmdb.org/t/p/original/g6tIKGc3f1H5QMz1dcgCwADKpZ7.jpg",
+          "proxyUrl": "/v1/images/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Foriginal%2Fg6tIKGc3f1H5QMz1dcgCwADKpZ7.jpg",
+          "width": 2000,
+          "height": 3000,
+          "language": "en"
+        }
+      ],
+      "seasons": [
+        {
+          "seasonNumber": 0,
+          "title": "特别篇",
+          "releaseYear": 2019,
+          "airDate": "2019-11-01",
+          "episodeCount": 2,
+          "summary": "幕后特辑与花絮。",
+          "doubanId": null,
+          "posterUrl": null,
+          "posterProxyUrl": null
+        },
+        {
+          "seasonNumber": 1,
+          "title": "第 1 季",
+          "releaseYear": 2019,
+          "airDate": "2019-11-03",
+          "episodeCount": 8,
+          "summary": "莱拉从牛津出发前往北方解救失踪儿童。",
+          "doubanId": "26658644",
+          "posterUrl": "https://image.tmdb.org/t/p/w500/season1.jpg",
+          "posterProxyUrl": "/v1/images/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw500%2Fseason1.jpg"
+        },
+        {
+          "seasonNumber": 2,
+          "title": "第 2 季",
+          "releaseYear": 2020,
+          "airDate": "2020-11-08",
+          "episodeCount": 7,
+          "summary": "莱拉与威尔在喜鹊城相遇并探索多重世界。",
+          "doubanId": "30329936",
+          "posterUrl": "https://image.tmdb.org/t/p/w500/season2.jpg",
+          "posterProxyUrl": "/v1/images/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw500%2Fseason2.jpg"
+        }
+      ],
+      "seasonDetail": null,
+      "meta": {
+        "fetchedAt": "2026-12-27T05:30:00Z",
+        "cacheHit": false,
+        "stale": false,
+        "degraded": false,
+        "providersUsed": [
+          "tmdb",
+          "imdb_local",
+          "wikidata_local"
+        ],
+        "failedProviders": [],
+        "warnings": []
+      }
+    }
+  }
+}

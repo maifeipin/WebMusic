@@ -1,0 +1,58 @@
+{
+  "scenario": "外部 ID 冲突拦截（P0 防污染：电影 A 的 IMDb ID 与电影 B 的 TMDB ID 同时传入，统一返回 409 EXTERNAL_ID_CONFLICT 且禁止写入映射库与缓存）",
+  "cases": [
+    {
+      "name": "resolve_conflict",
+      "request": {
+        "method": "GET",
+        "path": "/v1/videos/resolve",
+        "query": {
+          "imdbId": "tt1000001",
+          "tmdbId": 2,
+          "mediaType": "movie"
+        }
+      },
+      "response": {
+        "status": 409,
+        "body": {
+          "error": {
+            "code": "EXTERNAL_ID_CONFLICT",
+            "message": "Supplied external IDs refer to different works or seasons.",
+            "details": {
+              "conflicts": [
+                {
+                  "reason": "imdb_maps_to_different_tmdb",
+                  "imdbId": "tt1000001",
+                  "expectedTmdbId": 1,
+                  "expectedMediaType": "movie",
+                  "suppliedTmdbId": 2,
+                  "suppliedMediaType": "movie",
+                  "source": "wikidata_seed"
+                },
+                {
+                  "reason": "tmdb_maps_to_different_imdb",
+                  "tmdbId": 2,
+                  "mediaType": "movie",
+                  "expectedImdbId": "tt1000002",
+                  "suppliedImdbId": "tt1000001",
+                  "source": "wikidata_seed"
+                }
+              ]
+            }
+          },
+          "meta": {
+            "fetchedAt": "2026-12-27T06:00:00Z",
+            "cacheHit": false,
+            "stale": false,
+            "degraded": false,
+            "providersUsed": [],
+            "failedProviders": [],
+            "warnings": [
+              "external_id_conflict"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
