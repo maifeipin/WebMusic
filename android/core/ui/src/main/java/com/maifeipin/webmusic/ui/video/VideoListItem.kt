@@ -138,7 +138,7 @@ fun VideoListItem(
                         title = video.title,
                         seed = video.id,
                         badgeSize = 0.dp,
-                        watermarkSize = 40.dp
+                        watermarkSize = 36.dp
                     )
                     Text(
                         text = episodeBadge,
@@ -151,8 +151,10 @@ fun VideoListItem(
                     CinemaDefaultLandscapeCover(
                         title = video.title,
                         seed = video.id,
-                        badgeSize = 30.dp,
-                        watermarkSize = 40.dp
+                        badgeSize = 28.dp,
+                        badgeFontSize = 10.sp,
+                        badgeCornerRadius = 7.dp,
+                        watermarkSize = 34.dp
                     )
                 }
 

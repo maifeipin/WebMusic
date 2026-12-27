@@ -219,12 +219,13 @@ private fun MobileVideoWorkDetailBody(
         )
     }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .navigationBarsPadding(),
-        contentPadding = PaddingValues(bottom = 28.dp)
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(bottom = 28.dp)
+        ) {
         // 顶部 16:9 剧照 + 悬浮返回按钮 + 底部叠压海报与标题
         item(key = "md_header") {
             Box(
@@ -755,6 +756,22 @@ private fun MobileVideoWorkDetailBody(
                 )
             }
         }
+        }
+
+        // 固定顶部状态栏渐变遮罩：详情滚动时防止正文直接透到系统时间/图标后方
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .height(WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 18.dp)
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to DarkBackground.copy(alpha = 0.94f),
+                        0.65f to DarkBackground.copy(alpha = 0.72f),
+                        1.0f to Color.Transparent
+                    )
+                )
+        )
     }
 }
 

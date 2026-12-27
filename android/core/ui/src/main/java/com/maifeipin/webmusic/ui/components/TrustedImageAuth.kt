@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.request.ImageRequest
@@ -68,6 +69,8 @@ fun CinemaDefaultLandscapeCover(
     title: String?,
     seed: Int,
     badgeSize: Dp = 42.dp,
+    badgeFontSize: TextUnit = 14.sp,
+    badgeCornerRadius: Dp = 12.dp,
     watermarkSize: Dp = 52.dp,
     modifier: Modifier = Modifier
 ) {
@@ -99,21 +102,23 @@ fun CinemaDefaultLandscapeCover(
                 .padding(end = 6.dp, bottom = 4.dp)
                 .size(watermarkSize)
         )
-        Box(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .size(badgeSize)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color.Black.copy(alpha = 0.34f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = cinemaMonogramOf(title),
-                color = GreenPrimary.copy(alpha = 0.92f),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.ExtraBold,
-                maxLines = 1
-            )
+        if (badgeSize > 0.dp) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(badgeSize)
+                    .clip(RoundedCornerShape(badgeCornerRadius))
+                    .background(Color.Black.copy(alpha = 0.34f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = cinemaMonogramOf(title),
+                    color = GreenPrimary.copy(alpha = 0.92f),
+                    fontSize = badgeFontSize,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1
+                )
+            }
         }
     }
 }
