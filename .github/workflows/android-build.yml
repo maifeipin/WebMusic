@@ -88,15 +88,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/full/debug/app-full-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug
-          tag="android-debug-$APP_CODE"
-          gh release create "$tag" "build_apk/debug/webmusic-debug-$APP_CODE.apk" --title "Android debug $APP_CODE (Full)" --notes "Internal debug build (Mobile Full). Source: $GITHUB_SHA" --prerelease
+          RELEASE_TS="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m.%d-%H%M%S HEAD)"
+          tag="v${RELEASE_TS}-debug-mobile-full-${APP_CODE}"
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/full/debug/app-full-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug --tag "$tag"
+          gh release create "$tag" "build_apk/debug/webmusic-debug-$APP_CODE.apk" --title "Android Debug $APP_CODE (Mobile Full)" --notes "Internal debug build (Mobile Full). Source: $GITHUB_SHA" --prerelease
           gh release view android-debug-latest >/dev/null 2>&1 || gh release create android-debug-latest --title "Android debug update feed" --notes "Internal testing channel (Mobile Full)" --prerelease
           gh release upload android-debug-latest build_apk/debug/update.json --clobber
 
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/lite/debug/app-lite-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug-lite
-          tag_lite="android-debug-lite-$APP_CODE"
-          gh release create "$tag_lite" "build_apk/debug-lite/webmusic-debug-lite-$APP_CODE.apk" --title "Android debug-lite $APP_CODE (Lite)" --notes "Internal debug build (Mobile Lite, no LibVLC). Source: $GITHUB_SHA" --prerelease
+          tag_lite="v${RELEASE_TS}-debug-mobile-lite-${APP_CODE}"
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/lite/debug/app-lite-debug.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel debug-lite --tag "$tag_lite"
+          gh release create "$tag_lite" "build_apk/debug-lite/webmusic-debug-lite-$APP_CODE.apk" --title "Android Debug $APP_CODE (Mobile Lite)" --notes "Internal debug build (Mobile Lite, no LibVLC). Source: $GITHUB_SHA" --prerelease
           gh release view android-debug-lite-latest >/dev/null 2>&1 || gh release create android-debug-lite-latest --title "Android debug-lite update feed" --notes "Internal testing channel (Mobile Lite)" --prerelease
           gh release upload android-debug-lite-latest build_apk/debug-lite/update.json --clobber
 
@@ -175,14 +176,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/full/release/app-full-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release
-          tag="android-release-$APP_CODE"
-          gh release create "$tag" "build_apk/release/webmusic-release-$APP_CODE.apk" --title "Android release $APP_CODE (Full)" --notes "Signed release build (Mobile Full, with LibVLC). Source: $GITHUB_SHA"
+          RELEASE_TS="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m.%d-%H%M%S HEAD)"
+          tag="v${RELEASE_TS}-mobile-full-${APP_CODE}"
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/full/release/app-full-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release --tag "$tag"
+          gh release create "$tag" "build_apk/release/webmusic-release-$APP_CODE.apk" --title "Android Release $APP_CODE (Mobile Full)" --notes "Signed release build (Mobile Full, with LibVLC). Source: $GITHUB_SHA"
           gh release view android-release-latest >/dev/null 2>&1 || gh release create android-release-latest --title "Android release update feed" --notes "Signed release channel (Mobile Full)"
           gh release upload android-release-latest build_apk/release/update.json --clobber
 
-          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/lite/release/app-lite-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release-lite
-          tag_lite="android-release-lite-$APP_CODE"
-          gh release create "$tag_lite" "build_apk/release-lite/webmusic-release-lite-$APP_CODE.apk" --title "Android release-lite $APP_CODE (Lite)" --notes "Signed release build (Mobile Lite, Media3 + FFmpeg audio, no LibVLC). Source: $GITHUB_SHA"
+          tag_lite="v${RELEASE_TS}-mobile-lite-${APP_CODE}"
+          python3 scripts/create_android_update_manifest.py --apk android/app/build/outputs/apk/lite/release/app-lite-release.apk --code "$APP_CODE" --repo "$GITHUB_REPOSITORY" --channel release-lite --tag "$tag_lite"
+          gh release create "$tag_lite" "build_apk/release-lite/webmusic-release-lite-$APP_CODE.apk" --title "Android Release $APP_CODE (Mobile Lite)" --notes "Signed release build (Mobile Lite, Media3 + FFmpeg audio, no LibVLC). Source: $GITHUB_SHA"
           gh release view android-release-lite-latest >/dev/null 2>&1 || gh release create android-release-lite-latest --title "Android release-lite update feed" --notes "Signed release channel (Mobile Lite)"
           gh release upload android-release-lite-latest build_apk/release-lite/update.json --clobber

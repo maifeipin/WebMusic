@@ -18,7 +18,7 @@ VALID_CHANNELS = (
 )
 
 
-def build_channel_metadata(channel: str, code: int, repo: str) -> dict:
+def build_channel_metadata(channel: str, code: int, repo: str, tag_override: str | None = None) -> dict:
     if channel not in VALID_CHANNELS:
         raise ValueError(f'Unsupported channel: {channel}')
     is_release = channel.startswith('release')
@@ -28,7 +28,7 @@ def build_channel_metadata(channel: str, code: int, repo: str) -> dict:
     base_pkg = 'com.maifeipin.webmusic.tv' if is_tv else 'com.maifeipin.webmusic'
     package_name = base_pkg if is_release else f'{base_pkg}.debug'
     apk_name = f'webmusic-{channel}-{code}.apk'
-    tag = f'android-{channel}-{code}'
+    tag = (tag_override or '').strip() or f'android-{channel}-{code}'
     feed_tag = f'android-{channel}-latest'
 
     if is_tv and is_release and is_lite:
@@ -59,8 +59,15 @@ def build_channel_metadata(channel: str, code: int, repo: str) -> dict:
     }
 
 
-def create_manifest(apk: Path, code: int, repo: str, channel: str, out_dir: Path) -> tuple[Path, Path]:
-    meta = build_channel_metadata(channel, code, repo)
+def create_manifest(
+    apk: Path,
+    code: int,
+    repo: str,
+    channel: str,
+    out_dir: Path,
+    tag_override: str | None = None,
+) -> tuple[Path, Path]:
+    meta = build_channel_metadata(channel, code, repo, tag_override=tag_override)
     out_dir.mkdir(parents=True, exist_ok=True)
     apk_out = out_dir / meta['apk_name']
     shutil.copyfile(apk, apk_out)
@@ -88,10 +95,11 @@ def main() -> None:
     parser.add_argument('--code', type=int, required=True)
     parser.add_argument('--repo', required=True)
     parser.add_argument('--channel', choices=VALID_CHANNELS, default='debug')
+    parser.add_argument('--tag', default=None, help='Optional custom release tag (e.g. timestamp-prefixed tag so Mobile & TV interleave chronologically on GitHub Releases)')
     parser.add_argument('--out-dir', type=Path, default=None)
     args = parser.parse_args()
     out_dir = args.out_dir or (Path('build_apk') / args.channel)
-    apk_out, manifest_out = create_manifest(args.apk, args.code, args.repo, args.channel, out_dir)
+    apk_out, manifest_out = create_manifest(args.apk, args.code, args.repo, args.channel, out_dir, tag_override=args.tag)
     print(f'Generated {apk_out} and {manifest_out} for channel={args.channel}')
 
 

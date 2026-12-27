@@ -54,6 +54,30 @@ class TestCreateAndroidUpdateManifest(unittest.TestCase):
                     if (repo_name := 'maifeipin/WebMusic') else '',
                 )
 
+    def test_custom_timestamp_tag_overrides_download_url_without_breaking_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_apk = tmp_path / 'sample.apk'
+            fake_apk.write_bytes(b'PK\x03\x04custom-tag')
+
+            custom_tag = 'v2026.12.27-063500-mobile-full-100105'
+            apk_out, manifest_out = create_manifest(
+                apk=fake_apk,
+                code=100105,
+                repo='maifeipin/WebMusic',
+                channel='release',
+                out_dir=tmp_path / 'out',
+                tag_override=custom_tag,
+            )
+            self.assertEqual(apk_out.name, 'webmusic-release-100105.apk')
+            manifest = json.loads(manifest_out.read_text(encoding='utf-8'))
+            self.assertEqual(manifest['channel'], 'release')
+            self.assertEqual(manifest['packageName'], 'com.maifeipin.webmusic')
+            self.assertEqual(
+                manifest['downloadUrl'],
+                f'https://github.com/maifeipin/WebMusic/releases/download/{custom_tag}/webmusic-release-100105.apk',
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
