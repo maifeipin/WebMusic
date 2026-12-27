@@ -110,6 +110,7 @@ fun TvHomePreviewScreen(
     val heroWorks = workVm.heroWorks
     val continueCards = videoVm.continueWatchingCards
     val nextUpMap = videoVm.continueWatchingNextUp
+    val artworkByMediaId = workVm.workArtworkByMediaId
     val pinnedDirs = videoVm.pinnedDirectories
     val rootSources = videoVm.rootSources
     val recentMusic = host.library.historyState.items.filter { it.mediaFile != null }
@@ -127,6 +128,12 @@ fun TvHomePreviewScreen(
         }
     }
 
+    LaunchedEffect(host.auth.isAuthenticated, continueCards) {
+        if (host.auth.isAuthenticated && continueCards.isNotEmpty()) {
+            workVm.loadArtworkForMediaIds(continueCards.map { it.mediaId })
+        }
+    }
+
     val homeColumnState = rememberLazyListState()
     val continueRowState = rememberLazyListState()
     val dirRowState = rememberLazyListState()
@@ -138,14 +145,25 @@ fun TvHomePreviewScreen(
     val hasPinned = pinnedDirs.isNotEmpty()
     val hasRootFallback = !hasPinned && rootSources.isNotEmpty()
     val continueKeys = remember(continueCards) { continueCards.map { "cw_${it.mediaId}" } }
-    val hasContinueRestoreSnapshot = focusMemory.get("home_continue") != null && focusRestoreToken > 0L
+    val continueSnapshot = remember(focusMemory, continueKeys, focusRestoreToken) {
+        TvFocusMemory.resolveContinueWatchingSnapshot(focusMemory.get("home_continue"), continueKeys)
+    }
+    val hasContinueRestoreSnapshot = continueSnapshot != null && focusRestoreToken > 0L
+
+    // 若最新观看影片插入头部导致旧焦点快照失效，自动滚动回最左侧确保新剧（如《黑镜》）首屏可见
+    val latestContinueMediaId = continueCards.firstOrNull()?.mediaId
+    LaunchedEffect(latestContinueMediaId, continueSnapshot == null) {
+        if (latestContinueMediaId != null && continueSnapshot == null) {
+            continueRowState.scrollToItem(0)
+        }
+    }
 
     // 仅在退出播放器/明确需要恢复继续观看焦点时聚焦继续观看；首次打开首页优先让 Hero 完整展示在首屏
     TvRestoreListFocusEffect(
         restoreToken = focusRestoreToken,
         listState = continueRowState,
         itemKeys = continueKeys,
-        snapshot = focusMemory.get("home_continue"),
+        snapshot = continueSnapshot,
         registry = continueRegistry,
         fallbackRequester = firstFocusRequester,
         enabled = hasContinue && host.video.activeSong == null && (hasContinueRestoreSnapshot || !hasHero)
@@ -248,11 +266,14 @@ fun TvHomePreviewScreen(
                             val nextUp = nextUpMap[record.mediaId]
                             val isNextUp = record.status == PersistedWatchStatus.COMPLETED && nextUp != null
                             val targetSong = if (isNextUp) nextUp!! else record.toMediaFileDto()
-                            val display = remember(record.mediaId, record.title, nextUp?.id, host.auth.activeServerUrl) {
+                            val artwork = artworkByMediaId[targetSong.id] ?: artworkByMediaId[record.mediaId]
+                            val artworkPath = artwork?.preferredLandscapeArtwork()
+                            val display = remember(record.mediaId, record.title, nextUp?.id, host.auth.activeServerUrl, artworkPath) {
                                 TvVideoCardFormatter.formatWatchRecord(
                                     record = record,
                                     nextUpSong = if (isNextUp) nextUp else null,
-                                    serverUrl = host.auth.activeServerUrl
+                                    serverUrl = host.auth.activeServerUrl,
+                                    preferredArtworkPath = artworkPath
                                 )
                             }
                             val statusBadge = when {
@@ -269,6 +290,8 @@ fun TvHomePreviewScreen(
                                 progressFraction = if (isNextUp) 0f else record.progressFraction,
                                 posterWidthDp = layout.continueCardWidthDp,
                                 posterHeightDp = layout.continueCardHeightDp,
+                                authToken = host.auth.tokenManager.token,
+                                serverUrl = host.auth.activeServerUrl,
                                 modifier = Modifier
                                     .tvFocusItem(continueRegistry, itemKey)
                                     .then(if (!hasHero && index == 0) Modifier.focusRequester(firstFocusRequester) else Modifier)

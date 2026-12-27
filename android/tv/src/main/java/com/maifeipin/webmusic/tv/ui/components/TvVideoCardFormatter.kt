@@ -1,6 +1,7 @@
 package com.maifeipin.webmusic.tv.ui.components
 
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.network.VideoWorkFormatter
 import com.maifeipin.webmusic.core.network.WebMusicNetwork
 import com.maifeipin.webmusic.core.player.VideoEpisodeSorter
 import com.maifeipin.webmusic.core.player.VideoWatchRecord
@@ -72,7 +73,8 @@ object TvVideoCardFormatter {
     fun formatWatchRecord(
         record: VideoWatchRecord,
         nextUpSong: MediaFileDto?,
-        serverUrl: String
+        serverUrl: String,
+        preferredArtworkPath: String? = null
     ): TvVideoCardDisplay {
         val effectiveTitle = nextUpSong?.title?.takeIf { it.isNotBlank() } ?: record.title
         val effectivePath = nextUpSong?.filePath ?: record.filePath
@@ -83,7 +85,8 @@ object TvVideoCardFormatter {
         val durationMs = nextUpSong?.resolvedDurationMs()?.takeIf { it > 0L } ?: record.durationMs
         val formatBadge = nextUpSong?.extensionLower()?.takeIf { it.isNotEmpty() }?.uppercase()
             ?: effectivePath?.substringAfterLast('.', "")?.lowercase()?.takeIf { it.length in 2..5 }?.uppercase()
-        val thumbUrl = WebMusicNetwork.buildCoverUrl(serverUrl, nextUpSong?.coverArt ?: record.coverArt)
+        val thumbUrl = VideoWorkFormatter.resolveFullArtworkUrl(serverUrl, preferredArtworkPath)
+            ?: WebMusicNetwork.buildCoverUrl(serverUrl, nextUpSong?.coverArt ?: record.coverArt)
 
         return buildDisplay(
             rawTitle = effectiveTitle,

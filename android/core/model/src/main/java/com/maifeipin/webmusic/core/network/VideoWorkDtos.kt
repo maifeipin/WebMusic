@@ -34,6 +34,26 @@ data class VideoWorkArtworkDto(
     val versionTag: String? = null
 )
 
+data class MediaArtworkLookupRequest(
+    val mediaFileIds: List<Int>
+)
+
+data class MediaArtworkLookupItemDto(
+    val mediaFileId: Int = 0,
+    val workId: Int = 0,
+    val workTitle: String? = null,
+    val posterUrl: String? = null,
+    val backdropUrl: String? = null
+) {
+    /** 16:9 横卡优先使用 backdrop，无剧照时退回 poster。 */
+    fun preferredLandscapeArtwork(): String? =
+        backdropUrl?.takeIf { it.isNotBlank() } ?: posterUrl?.takeIf { it.isNotBlank() }
+}
+
+data class MediaArtworkLookupResponse(
+    val items: List<MediaArtworkLookupItemDto> = emptyList()
+)
+
 data class VideoWorkFileLinkDto(
     val id: Int = 0,
     val mediaFileId: Int = 0,

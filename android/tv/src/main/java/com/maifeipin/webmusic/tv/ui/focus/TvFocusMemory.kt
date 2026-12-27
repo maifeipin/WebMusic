@@ -51,6 +51,23 @@ class TvFocusMemory(private val maxEntries: Int = 64) {
 
     companion object {
         /**
+         * 首页「继续观看」专用快照校验：
+         * 当用户从其他页面（如影视详情页）观看了更新的影片后，新记录会按时间倒序插到列表头部，
+         * 旧快照的 itemKey 索引会后移（keyMatchIndex > snapshot.itemIndex）。
+         * 此时若继续按旧 key 恢复滚动位置，会把最新观看的影片挤到左侧画外；
+         * 因此检测到「头部有更新影片插入」时丢弃旧快照并重置回 index 0，保证最新观看永远在最左侧可见。
+         */
+        fun resolveContinueWatchingSnapshot(
+            snapshot: TvFocusSnapshot?,
+            currentKeys: List<String>
+        ): TvFocusSnapshot? {
+            if (snapshot == null || currentKeys.isEmpty()) return null
+            val key = snapshot.itemKey ?: return snapshot
+            val matchIdx = currentKeys.indexOf(key)
+            return if (matchIdx > snapshot.itemIndex) null else snapshot
+        }
+
+        /**
          * 给定快照与当前已加载的稳定键列表，解析出滚动与焦点恢复目标：
          * 1. 若列表为空，返回 null（由调用方回落至顶栏或左侧导航，绝不产生焦点击空异常）；
          * 2. 若 itemKey 仍存在，精确落回其当前最新索引（兼容排序或增删造成的位移）；

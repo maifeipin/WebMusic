@@ -692,11 +692,19 @@ private fun TvVideoRecentPane(
 ) {
     val layout = TvTheme.layout
     val records = videoVm.watchRecords
+    val workVm = host.library.videoWorkViewModel
+    val artworkByMediaId = workVm.workArtworkByMediaId
     val routeKey = "video_home_recent"
     val gridState = rememberLazyGridState()
     val listState = rememberLazyListState()
     val registry = rememberTvItemFocusRegistry()
     val itemKeys = remember(records) { records.map { "rec_${it.mediaId}" } }
+
+    LaunchedEffect(host.auth.isAuthenticated, records) {
+        if (host.auth.isAuthenticated && records.isNotEmpty()) {
+            workVm.loadArtworkForMediaIds(records.map { it.mediaId })
+        }
+    }
 
     if (records.isEmpty()) {
         TvEmptyOrErrorCard(
@@ -729,8 +737,9 @@ private fun TvVideoRecentPane(
         ) {
             itemsIndexed(records, key = { _, r -> "rec_${r.mediaId}" }) { idx, rec ->
                 val itemKey = "rec_${rec.mediaId}"
-                val display = remember(rec.mediaId, rec.title, host.auth.activeServerUrl) {
-                    TvVideoCardFormatter.formatWatchRecord(rec, null, host.auth.activeServerUrl)
+                val artworkPath = artworkByMediaId[rec.mediaId]?.preferredLandscapeArtwork()
+                val display = remember(rec.mediaId, rec.title, host.auth.activeServerUrl, artworkPath) {
+                    TvVideoCardFormatter.formatWatchRecord(rec, null, host.auth.activeServerUrl, artworkPath)
                 }
                 val badge = if (rec.status == PersistedWatchStatus.COMPLETED) {
                     "✓ 已看完"
@@ -742,6 +751,8 @@ private fun TvVideoRecentPane(
                     watchStatusBadge = badge,
                     isCompleted = rec.status == PersistedWatchStatus.COMPLETED,
                     progressFraction = rec.progressFraction,
+                    authToken = host.auth.tokenManager.token,
+                    serverUrl = host.auth.activeServerUrl,
                     modifier = Modifier
                         .focusRequester(registry.requesterFor(itemKey))
                         .focusProperties { if (idx % cols == 0) left = leftRailFocusRequester },
@@ -786,12 +797,15 @@ private fun TvVideoRecentPane(
         ) {
             itemsIndexed(records, key = { _, r -> "rec_${r.mediaId}" }) { idx, rec ->
                 val itemKey = "rec_${rec.mediaId}"
-                val display = remember(rec.mediaId, rec.title, host.auth.activeServerUrl) {
-                    TvVideoCardFormatter.formatWatchRecord(rec, null, host.auth.activeServerUrl)
+                val artworkPath = artworkByMediaId[rec.mediaId]?.preferredLandscapeArtwork()
+                val display = remember(rec.mediaId, rec.title, host.auth.activeServerUrl, artworkPath) {
+                    TvVideoCardFormatter.formatWatchRecord(rec, null, host.auth.activeServerUrl, artworkPath)
                 }
                 TvVideoListRow(
                     display = display,
                     watchRecord = rec,
+                    authToken = host.auth.tokenManager.token,
+                    serverUrl = host.auth.activeServerUrl,
                     modifier = Modifier
                         .focusRequester(registry.requesterFor(itemKey))
                         .focusProperties { left = leftRailFocusRequester },

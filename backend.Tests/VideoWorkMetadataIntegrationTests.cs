@@ -544,6 +544,63 @@ public class VideoWorkMetadataIntegrationTests
     }
 
     [Fact]
+    public async Task LookupArtworkMap_ReturnsProxiedPosterAndBackdrop_AndRespectsPermissions()
+    {
+        var (conn, db) = await CreateDbAsync();
+        await using var _ = conn;
+        await using var __ = db;
+
+        db.Users.Add(new User { Id = 99, Username = "other", PasswordHash = "x", Role = "User", IsAdmin = false });
+        var adminSource = new ScanSource { Id = 1, Name = "AdminSrc", Path = "p1", UserId = 1 };
+        var otherSource = new ScanSource { Id = 2, Name = "OtherSrc", Path = "p2", UserId = 99 };
+        db.ScanSources.AddRange(adminSource, otherSource);
+        var mf1 = new MediaFile { Id = 101, Title = "Black Mirror S07E03", FilePath = "bm/s07e03.mkv", FileHash = "h101", ScanSourceId = 1, MediaType = "video" };
+        var mf2 = new MediaFile { Id = 102, Title = "Private Video", FilePath = "priv/v.mkv", FileHash = "h102", ScanSourceId = 2, MediaType = "video" };
+        var mfUnlinked = new MediaFile { Id = 103, Title = "No Work", FilePath = "x/y.mkv", FileHash = "h103", ScanSourceId = 1, MediaType = "video" };
+        db.MediaFiles.AddRange(mf1, mf2, mfUnlinked);
+
+        var work = new VideoWork { Id = 33, WorkType = "tv", Title = "黑镜", SortTitle = "黑镜" };
+        db.VideoWorks.Add(work);
+        db.VideoWorkFileLinks.AddRange(
+            new VideoWorkFileLink { VideoWorkId = 33, MediaFileId = 101, IsPrimaryVersion = true },
+            new VideoWorkFileLink { VideoWorkId = 33, MediaFileId = 102, IsPrimaryVersion = true }
+        );
+        db.MediaArtworkAssets.AddRange(
+            new MediaArtworkAsset { OwnerType = "work", OwnerKey = "work:33", ImageType = "POSTER", SourceKind = "tmdb", SourceUrl = "https://image.tmdb.org/t/p/w780/poster.jpg", VersionTag = "v1" },
+            new MediaArtworkAsset { OwnerType = "work", OwnerKey = "work:33", ImageType = "BACKDROP", SourceKind = "tmdb", SourceUrl = "https://image.tmdb.org/t/p/w1280/backdrop.jpg", VersionTag = "v1" }
+        );
+        await db.SaveChangesAsync();
+
+        var fakeGateway = new FakeGatewayClient();
+        var svc = new VideoWorkMetadataService(db, fakeGateway, NullLogger<VideoWorkMetadataService>.Instance);
+        var controller = new WebMusic.Backend.Controllers.VideoWorksController(db, fakeGateway, svc, new DummyHttpClientFactory(), NullLogger<WebMusic.Backend.Controllers.VideoWorksController>.Instance);
+        controller.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+        {
+            HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext
+            {
+                User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity(new[]
+                {
+                    new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.NameIdentifier, "1"),
+                    new System.Security.Claims.Claim(System.Security.Claims.ClaimTypes.Role, "User")
+                }, "test"))
+            }
+        };
+
+        var result = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(
+            await controller.LookupArtworkMap(new WebMusic.Backend.Controllers.VideoWorksController.ArtworkLookupRequest(new List<int> { 101, 102, 103 }), CancellationToken.None));
+        var json = System.Text.Json.JsonSerializer.Serialize(result.Value, new System.Text.Json.JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        });
+        Assert.Contains("\"MediaFileId\":101", json);
+        Assert.Contains("\"WorkTitle\":\"黑镜\"", json);
+        Assert.Contains("poster.jpg", json);
+        Assert.Contains("backdrop.jpg", json);
+        Assert.DoesNotContain("\"MediaFileId\":102", json); // non-admin must NOT see other user's source
+        Assert.DoesNotContain("\"MediaFileId\":103", json); // unlinked file omitted cleanly
+    }
+
+    [Fact]
     public void ComputeBayesianCompositeScore_DemotesLowVoteTmdb10_PreservesClassics()
     {
         // 熊出没之怪兽计划: TMDB 10.0 with only 1 vote

@@ -88,4 +88,32 @@ class TvFocusMemoryTest {
         assertNull(memory.get("r2"))
         assertNotNull(memory.get("r3"))
     }
+
+    @Test
+    fun resolveContinueWatchingSnapshot_invalidatesWhenNewerShowsPrepended() {
+        val oldSnapshot = TvFocusSnapshot(
+            routeKey = "home_continue",
+            itemKey = "cw_280372",
+            itemIndex = 0,
+            firstVisibleIndex = 0,
+            scrollOffset = 0
+        )
+        // 黑镜与七个世界插入头部，阳光下的罪恶从 index 0 后移到 index 3
+        val updatedKeys = listOf("cw_280056", "cw_280054", "cw_260001", "cw_280372", "cw_267784")
+        assertNull(TvFocusMemory.resolveContinueWatchingSnapshot(oldSnapshot, updatedKeys))
+
+        // 无新增影片插入（用户只是切去音乐再回首页浏览原位置），保留原快照
+        val unchangedSnapshot = TvFocusSnapshot(
+            routeKey = "home_continue",
+            itemKey = "cw_280372",
+            itemIndex = 3,
+            firstVisibleIndex = 1,
+            scrollOffset = 0
+        )
+        assertEquals(unchangedSnapshot, TvFocusMemory.resolveContinueWatchingSnapshot(unchangedSnapshot, updatedKeys))
+
+        // 用户直接从首页点击第 3 项观看，该项升至 index 0（0 < 3），允许恢复到头部 index 0
+        val promotedKeys = listOf("cw_280372", "cw_280056", "cw_280054")
+        assertEquals(unchangedSnapshot, TvFocusMemory.resolveContinueWatchingSnapshot(unchangedSnapshot, promotedKeys))
+    }
 }

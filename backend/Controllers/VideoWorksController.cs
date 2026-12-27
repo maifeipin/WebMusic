@@ -951,6 +951,79 @@ public class VideoWorksController : ControllerBase
         return Ok(result);
     }
 
+    public record ArtworkLookupRequest(List<int> MediaFileIds);
+
+    /// <summary>
+    /// Batch lookup of linked VideoWork artwork (poster/backdrop) for given MediaFile IDs
+    /// so Continue Watching and Recent Videos cards display real artwork instead of generic placeholders.
+    /// </summary>
+    [HttpPost("artwork-map")]
+    public async Task<IActionResult> LookupArtworkMap([FromBody] ArtworkLookupRequest req, CancellationToken ct)
+    {
+        if (req == null || req.MediaFileIds == null || req.MediaFileIds.Count == 0)
+        {
+            return Ok(new { items = Array.Empty<object>() });
+        }
+
+        var ids = req.MediaFileIds.Where(id => id > 0).Distinct().Take(200).ToList();
+        if (ids.Count == 0)
+        {
+            return Ok(new { items = Array.Empty<object>() });
+        }
+
+        var uid = GetUserId();
+        var admin = IsAdmin();
+
+        var links = await _db.VideoWorkFileLinks
+            .AsNoTracking()
+            .Where(l => ids.Contains(l.MediaFileId) &&
+                l.MediaFile != null && !l.MediaFile.IsDeleted &&
+                (admin || l.MediaFile.ScanSource == null || l.MediaFile.ScanSource.UserId == null || l.MediaFile.ScanSource.UserId == uid))
+            .Select(l => new
+            {
+                l.MediaFileId,
+                l.VideoWorkId,
+                WorkTitle = l.VideoWork != null ? l.VideoWork.Title : null,
+                l.IsPrimaryVersion
+            })
+            .ToListAsync(ct);
+
+        if (links.Count == 0)
+        {
+            return Ok(new { items = Array.Empty<object>() });
+        }
+
+        var selectedLinks = links
+            .GroupBy(l => l.MediaFileId)
+            .Select(g => g.OrderByDescending(x => x.IsPrimaryVersion).First())
+            .ToList();
+
+        var ownerKeys = selectedLinks.Select(l => $"work:{l.VideoWorkId}").Distinct().ToList();
+        var artworks = await _db.MediaArtworkAssets
+            .AsNoTracking()
+            .Where(a => a.OwnerType == "work" && ownerKeys.Contains(a.OwnerKey) &&
+                (a.ImageType == "POSTER" || a.ImageType == "BACKDROP"))
+            .ToListAsync(ct);
+        var artByKey = artworks.GroupBy(a => a.OwnerKey).ToDictionary(g => g.Key, g => g.ToList());
+
+        var items = selectedLinks.Select(l =>
+        {
+            artByKey.TryGetValue($"work:{l.VideoWorkId}", out var arts);
+            var poster = arts?.FirstOrDefault(a => a.ImageType == "POSTER");
+            var backdrop = arts?.FirstOrDefault(a => a.ImageType == "BACKDROP");
+            return new
+            {
+                l.MediaFileId,
+                WorkId = l.VideoWorkId,
+                l.WorkTitle,
+                PosterUrl = BuildProxiedArtworkUrl(poster?.SourceUrl),
+                BackdropUrl = BuildProxiedArtworkUrl(backdrop?.SourceUrl)
+            };
+        }).ToList();
+
+        return Ok(new { items });
+    }
+
     private static string? BuildProxiedArtworkUrl(string? sourceUrl) =>
         string.IsNullOrWhiteSpace(sourceUrl) ? null : $"/api/video-works/artwork/proxy?url={Uri.EscapeDataString(sourceUrl)}";
 

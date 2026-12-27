@@ -140,6 +140,11 @@ interface WebMusicApi {
         @Path("id") id: Int
     ): VideoWorkDetailDto
 
+    @POST("api/video-works/artwork-map")
+    suspend fun lookupVideoWorkArtwork(
+        @Body request: MediaArtworkLookupRequest
+    ): MediaArtworkLookupResponse
+
     @PUT("api/media/{id}")
     suspend fun updateMedia(
         @Path("id") id: Int,

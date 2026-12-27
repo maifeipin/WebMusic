@@ -88,6 +88,8 @@ fun TvVideoPosterCard(
     selected: Boolean = false,
     posterWidthDp: Float? = null,
     posterHeightDp: Float? = null,
+    authToken: String? = null,
+    serverUrl: String? = null,
     modifier: Modifier = Modifier,
     onFocused: (() -> Unit)? = null,
     onMenuAction: (() -> Unit)? = null,
@@ -137,6 +139,14 @@ fun TvVideoPosterCard(
                     AsyncImage(
                         model = ImageRequest.Builder(context)
                             .data(display.thumbnailUrl)
+                            .apply {
+                                val trusted = serverUrl?.trimEnd('/')
+                                if (!authToken.isNullOrBlank() && !trusted.isNullOrBlank() &&
+                                    display.thumbnailUrl.startsWith(trusted, ignoreCase = true)
+                                ) {
+                                    addHeader("Authorization", "Bearer $authToken")
+                                }
+                            }
                             .size(targetPx.widthPx, targetPx.heightPx)
                             .crossfade(false)
                             .build(),
@@ -155,15 +165,36 @@ fun TvVideoPosterCard(
                             )
                     )
                 } else {
-                    // 无真实缩略图时的分色大字徽记 + 聚焦播放图标，远距极易区分不同剧集（64dp 圆标确保超大字号两字不裁切）
+                    // 默认影院风格占位封面（层次渐变 + 胶片水印 + 中央徽记/聚焦播放图标），避免空白圆圈感
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.radialGradient(
+                                    colors = listOf(
+                                        Color.White.copy(alpha = if (isFocused) 0.16f else 0.08f),
+                                        Color.Transparent
+                                    )
+                                )
+                            )
+                    )
+                    Icon(
+                        imageVector = Icons.Default.Movie,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = if (isFocused) 0.16f else 0.10f),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 8.dp, bottom = 6.dp)
+                            .size(72.dp)
+                    )
                     Box(
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .size(if (isFocused) 68.dp else 64.dp)
-                            .clip(CircleShape)
+                            .size(if (isFocused) 64.dp else 58.dp)
+                            .clip(RoundedCornerShape(16.dp))
                             .background(
                                 if (isFocused) TvColors.AccentGreen
-                                else Color.White.copy(alpha = 0.14f)
+                                else Color.Black.copy(alpha = 0.34f)
                             ),
                         contentAlignment = Alignment.Center
                     ) {
@@ -172,13 +203,13 @@ fun TvVideoPosterCard(
                                 imageVector = Icons.Default.PlayArrow,
                                 contentDescription = null,
                                 tint = Color.Black,
-                                modifier = Modifier.size(38.dp)
+                                modifier = Modifier.size(36.dp)
                             )
                         } else {
                             Text(
                                 text = display.monogram,
                                 style = typography.sectionTitle.copy(
-                                    color = TvColors.TextPrimary.copy(alpha = 0.92f),
+                                    color = TvColors.TextPrimary.copy(alpha = 0.94f),
                                     fontWeight = FontWeight.ExtraBold
                                 ),
                                 maxLines = 1,
@@ -186,6 +217,15 @@ fun TvVideoPosterCard(
                             )
                         }
                     }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.42f))
+                                )
+                            )
+                    )
                 }
 
                 // 左上角：集号或格式徽标
@@ -283,6 +323,8 @@ fun TvVideoListRow(
     watchRecord: VideoWatchRecord? = null,
     selected: Boolean = false,
     extraBadge: String? = null,
+    authToken: String? = null,
+    serverUrl: String? = null,
     modifier: Modifier = Modifier,
     onFocused: (() -> Unit)? = null,
     onMenuAction: (() -> Unit)? = null,
@@ -321,6 +363,14 @@ fun TvVideoListRow(
                 AsyncImage(
                     model = ImageRequest.Builder(context)
                         .data(display.thumbnailUrl)
+                        .apply {
+                            val trusted = serverUrl?.trimEnd('/')
+                            if (!authToken.isNullOrBlank() && !trusted.isNullOrBlank() &&
+                                display.thumbnailUrl.startsWith(trusted, ignoreCase = true)
+                            ) {
+                                addHeader("Authorization", "Bearer $authToken")
+                            }
+                        }
                         .size(px.widthPx, px.heightPx)
                         .crossfade(false)
                         .build(),
@@ -336,9 +386,18 @@ fun TvVideoListRow(
                     modifier = Modifier.size(34.dp)
                 )
             } else {
+                Icon(
+                    imageVector = Icons.Default.Movie,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.14f),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 2.dp, bottom = 2.dp)
+                        .size(34.dp)
+                )
                 Text(
                     text = display.monogram,
-                    style = typography.navLabel.copy(color = TvColors.TextPrimary),
+                    style = typography.navLabel.copy(color = TvColors.TextPrimary, fontWeight = FontWeight.Bold),
                     maxLines = 1
                 )
             }

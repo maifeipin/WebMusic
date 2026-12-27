@@ -1,6 +1,8 @@
 package com.maifeipin.webmusic.tv.ui.components
 
 import com.maifeipin.webmusic.core.network.MediaFileDto
+import com.maifeipin.webmusic.core.player.PersistedWatchStatus
+import com.maifeipin.webmusic.core.player.VideoWatchRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -145,5 +147,45 @@ class TvVideoCardFormatterTest {
             display.secondarySubtitle.contains("BluRay", ignoreCase = true)
         )
         assertTrue(display.secondarySubtitle.contains("1:37:00"))
+    }
+
+    @Test
+    fun formatWatchRecord_prefersProxiedWorkArtworkAndFallsBackToNullForDefaultCover() {
+        val record = VideoWatchRecord(
+            mediaId = 280056,
+            title = "Black.Mirror.S07E03",
+            filePath = "chd/Black.Mirror.S07/Black.Mirror.S07E03.mkv",
+            parentPath = "chd/Black.Mirror.S07",
+            scanSourceId = 24,
+            artist = null,
+            album = null,
+            genre = null,
+            coverArt = null,
+            sizeBytes = 4_046_639_464L,
+            positionMs = 1_750_000L,
+            durationMs = 4_659_000L,
+            status = PersistedWatchStatus.IN_PROGRESS,
+            watchedAtMs = 1_000L,
+            contextDisplayName = "黑镜"
+        )
+        val withWorkArt = TvVideoCardFormatter.formatWatchRecord(
+            record = record,
+            nextUpSong = null,
+            serverUrl = "https://music.maifeipin.com",
+            preferredArtworkPath = "/api/video-works/artwork/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw1280%2Fbm.jpg"
+        )
+        assertEquals(
+            "https://music.maifeipin.com/api/video-works/artwork/proxy?url=https%3A%2F%2Fimage.tmdb.org%2Ft%2Fp%2Fw1280%2Fbm.jpg",
+            withWorkArt.thumbnailUrl
+        )
+
+        val unmatched = TvVideoCardFormatter.formatWatchRecord(
+            record = record,
+            nextUpSong = null,
+            serverUrl = "https://music.maifeipin.com",
+            preferredArtworkPath = null
+        )
+        assertNull(unmatched.thumbnailUrl)
+        assertEquals("黑镜", unmatched.monogram)
     }
 }
