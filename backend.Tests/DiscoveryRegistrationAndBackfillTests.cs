@@ -12,6 +12,7 @@ using WebMusic.Backend.Controllers;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Models;
 using WebMusic.Backend.Services;
+using WebMusic.Backend.Services.StorageRead;
 using Xunit;
 
 namespace WebMusic.Backend.Tests;
@@ -326,6 +327,152 @@ public class DiscoveryRegistrationAndBackfillTests
         Assert.StartsWith("sha256:", completed.ContentHash);
         Assert.False(MediaFileFilter.IsDiscoveryPendingHash(completed.FileHash));
         Assert.Equal(payload.Length, completed.SizeBytes);
+    }
+
+    [Fact]
+    public async Task PreparePlay_SyncDirectory_AndBackfill_WorkForSubdirScanSource_WithStorageReadRouterLocalAndSmb()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), "wm_subdir_prep_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var mediaDir = Path.Combine(tempRoot, "media");
+            var inboxDir = Path.Combine(mediaDir, "inbox");
+            var nestedMediaDir = Path.Combine(mediaDir, "media");
+            Directory.CreateDirectory(inboxDir);
+            Directory.CreateDirectory(nestedMediaDir);
+
+            var inboxFileName = "超經典好聽的佛歌《大悲咒》[SYUYu-2TOwM].mp4";
+            var inboxPayload = new byte[8192];
+            new Random(7).NextBytes(inboxPayload);
+            var inboxFull = Path.Combine(inboxDir, inboxFileName);
+            await File.WriteAllBytesAsync(inboxFull, inboxPayload);
+            File.SetLastWriteTimeUtc(inboxFull, DateTime.UtcNow); // fresh mtime to test backfill stability check
+
+            var rootFull = Path.Combine(mediaDir, "root_clip.mp4");
+            await File.WriteAllBytesAsync(rootFull, new byte[4096]);
+
+            var nestedFull = Path.Combine(nestedMediaDir, "nested_same_name.mp4");
+            await File.WriteAllBytesAsync(nestedFull, new byte[6144]);
+
+            var (conn, db) = await CreateSqliteDbAsync();
+            await using var _ = conn;
+            await using var __ = db;
+
+            var cred = new StorageCredential { Id = 1, Name = "HomeNAS", Host = "10.67.89.18", AuthData = "{}" };
+            var source = new ScanSource
+            {
+                Id = 22,
+                Name = "DSM918-Media",
+                Path = "DataSync/media",
+                StorageCredentialId = 1,
+                StorageCredential = cred,
+                UserId = 1
+            };
+            db.StorageCredentials.Add(cred);
+            db.ScanSources.Add(source);
+            await db.SaveChangesAsync();
+
+            var localOptions = new StorageReadOptions
+            {
+                Mode = StorageReadMode.Auto,
+                LocalMounts = new List<LocalMountMapping>
+                {
+                    new()
+                    {
+                        ScanSourceId = 22,
+                        ExpectedHost = "10.67.89.18",
+                        ExpectedShare = "DataSync",
+                        MountRoot = tempRoot,
+                        SourceBaseDir = "media"
+                    }
+                }
+            };
+            var localRouter = new StorageReadRouter(localOptions, new AlwaysHealthyProbe(), NullLogger<StorageReadRouter>.Instance);
+            var smb = new MemorySmbService();
+            var scanner = new ScannerService(db, smb, NullLogger<ScannerService>.Instance, scopeFactory: null!, new ScanStateService(), readRouter: localRouter);
+            var controller = new FilesController(db, smb, scanner, NullLogger<FilesController>.Instance, new EphemeralDataProtectionProvider(), readRouter: localRouter)
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = MakeUser(1, "Admin") } }
+            };
+
+            // 1) File inside inbox/ under DataSync/media MUST succeed (no duplicate DataSync/media/media/inbox!)
+            var inboxRes = Assert.IsType<OkObjectResult>(await controller.PreparePlay(
+                new FilesController.PreparePlayRequest(22, $"inbox/{inboxFileName}", null),
+                CancellationToken.None));
+            using var inboxDoc = JsonDocument.Parse(JsonSerializer.Serialize(inboxRes.Value));
+            var inboxMediaId = inboxDoc.RootElement.GetProperty("media").GetProperty("Id").GetInt32();
+            Assert.Equal($"media/inbox/{inboxFileName}", inboxDoc.RootElement.GetProperty("media").GetProperty("FilePath").GetString());
+            Assert.Equal("media/inbox", inboxDoc.RootElement.GetProperty("media").GetProperty("ParentPath").GetString());
+            Assert.Equal((long)inboxPayload.Length, inboxDoc.RootElement.GetProperty("media").GetProperty("SizeBytes").GetInt64());
+
+            // Streaming OpenFile via StorageReadRouter MUST open the newly registered media cleanly on local mount
+            var savedInbox = await db.MediaFiles.Include(m => m.StorageEndpoint).FirstAsync(m => m.Id == inboxMediaId);
+            var openRes = localRouter.OpenFile(source, savedInbox, smb);
+            Assert.NotNull(openRes);
+            Assert.Equal(StorageReadBackend.Local, openRes!.Backend);
+            using (openRes.Stream)
+            {
+                Assert.Equal(inboxPayload.Length, openRes.Stream.Length);
+            }
+
+            // 2) File directly at source root (DataSync/media/root_clip.mp4) MUST succeed
+            var rootRes = Assert.IsType<OkObjectResult>(await controller.PreparePlay(
+                new FilesController.PreparePlayRequest(22, "root_clip.mp4", null),
+                CancellationToken.None));
+            using var rootDoc = JsonDocument.Parse(JsonSerializer.Serialize(rootRes.Value));
+            Assert.Equal("media/root_clip.mp4", rootDoc.RootElement.GetProperty("media").GetProperty("FilePath").GetString());
+            Assert.Equal(4096L, rootDoc.RootElement.GetProperty("media").GetProperty("SizeBytes").GetInt64());
+
+            // 3) Legitimate subfolder sharing baseDir name (DataSync/media/media/nested_same_name.mp4) MUST NOT be over-stripped!
+            var nestedRes = Assert.IsType<OkObjectResult>(await controller.PreparePlay(
+                new FilesController.PreparePlayRequest(22, "media/nested_same_name.mp4", null),
+                CancellationToken.None));
+            using var nestedDoc = JsonDocument.Parse(JsonSerializer.Serialize(nestedRes.Value));
+            Assert.Equal("media/media/nested_same_name.mp4", nestedDoc.RootElement.GetProperty("media").GetProperty("FilePath").GetString());
+            Assert.Equal(6144L, nestedDoc.RootElement.GetProperty("media").GetProperty("SizeBytes").GetInt64());
+
+            // 4) CompletePendingDiscoveryBackfillAsync (calls TryLookupLiveDirectoryEntry with share-relative FilePath only)
+            //    MUST find the live file and honor quiet window -> DeferredUnstableFile (instead of missing it!)
+            var outcomeFresh = await scanner.CompletePendingDiscoveryBackfillAsync(inboxMediaId, downloadQuietWindow: TimeSpan.FromMinutes(5));
+            Assert.Equal(DiscoveryBackfillOutcome.DeferredUnstableFile, outcomeFresh);
+
+            // 5) SyncDirectory on DataSync/media + "inbox" MUST register/recognize without 404/skipping
+            var syncRes = Assert.IsType<OkObjectResult>(await controller.SyncDirectory(
+                new FilesController.SyncDirectoryRequest(22, "inbox"),
+                CancellationToken.None));
+            using var syncDoc = JsonDocument.Parse(JsonSerializer.Serialize(syncRes.Value));
+            Assert.Equal(1, syncDoc.RootElement.GetProperty("alreadyIndexedCount").GetInt32());
+            Assert.Equal(0, syncDoc.RootElement.GetProperty("skippedCount").GetInt32());
+
+            // 6) SMB-only mode via StorageReadRouter MUST query exact "DataSync/media/inbox" (NEVER "DataSync/media/media/inbox")
+            var smbOnlyRouter = new StorageReadRouter(new StorageReadOptions { Mode = StorageReadMode.Smb }, new AlwaysHealthyProbe(), NullLogger<StorageReadRouter>.Instance);
+            smb.DirectoryEntries["DataSync/media/inbox"] = new List<BrowsableItem>
+            {
+                new() { Name = "smb_only.mp4", Type = "File", Path = "DataSync/media/inbox/smb_only.mp4", SizeBytes = 12_345, LastModifiedUtc = DateTime.UtcNow.AddMinutes(-10) }
+            };
+            var smbScanner = new ScannerService(db, smb, NullLogger<ScannerService>.Instance, scopeFactory: null!, new ScanStateService(), readRouter: smbOnlyRouter);
+            var smbController = new FilesController(db, smb, smbScanner, NullLogger<FilesController>.Instance, new EphemeralDataProtectionProvider(), readRouter: smbOnlyRouter)
+            {
+                ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = MakeUser(1, "Admin") } }
+            };
+            var smbOk = Assert.IsType<OkObjectResult>(await smbController.PreparePlay(
+                new FilesController.PreparePlayRequest(22, "inbox/smb_only.mp4", null),
+                CancellationToken.None));
+            using var smbDoc = JsonDocument.Parse(JsonSerializer.Serialize(smbOk.Value));
+            Assert.Equal("media/inbox/smb_only.mp4", smbDoc.RootElement.GetProperty("media").GetProperty("FilePath").GetString());
+            Assert.Equal(12_345L, smbDoc.RootElement.GetProperty("media").GetProperty("SizeBytes").GetInt64());
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    private sealed class AlwaysHealthyProbe : IMountProbe
+    {
+        public MountProbeResult CheckMount(string mountRoot, string expectedHost, string expectedShare)
+            => new(true, null, mountRoot);
+        public void InvalidateMount(string mountRoot, string reason) { }
     }
 
     private sealed class MemorySmbService : ISmbService

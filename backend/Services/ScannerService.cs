@@ -569,7 +569,8 @@ public class ScannerService
         long? sizeBytesHint,
         int callerUserId,
         bool callerIsAdmin,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? sourceRelativeFilePath = null)
     {
         var normalizedPath = (shareRelativeFilePath ?? string.Empty).Replace('\\', '/').Trim('/');
         if (string.IsNullOrWhiteSpace(normalizedPath))
@@ -587,7 +588,7 @@ public class ScannerService
 
         // P0 (3.2A.1): Always verify file existence, type, and real size server-side from storage.
         // Never trust client-supplied sizeBytes to create or mutate MediaFile records.
-        var probeItem = TryLookupLiveDirectoryEntry(source, normalizedPath);
+        var probeItem = TryLookupLiveDirectoryEntry(source, normalizedPath, sourceRelativeFilePath);
         if (probeItem == null)
         {
             return new DiscoveryRegisterResult(null, false, false, "file_not_found", "存储中未找到该文件或无法访问，请刷新目录后重试");
@@ -777,13 +778,30 @@ public class ScannerService
         return found;
     }
 
-    private BrowsableItem? TryLookupLiveDirectoryEntry(ScanSource source, string shareRelativeFilePath)
+    private BrowsableItem? TryLookupLiveDirectoryEntry(
+        ScanSource source,
+        string shareRelativeFilePath,
+        string? sourceRelativeFilePath = null)
     {
         try
         {
-            var fileName = Path.GetFileName(shareRelativeFilePath);
-            var shareRelDir = Path.GetDirectoryName(shareRelativeFilePath)?.Replace('\\', '/') ?? string.Empty;
-            var relFromSource = ComputeRelativePath(shareRelDir, source.Path) ?? string.Empty;
+            var normShareFile = (shareRelativeFilePath ?? string.Empty).Replace('\\', '/').Trim('/');
+            var fileName = Path.GetFileName(normShareFile);
+            var shareRelDir = Path.GetDirectoryName(normShareFile)?.Replace('\\', '/').Trim('/') ?? string.Empty;
+
+            // When the caller already knows the source-relative browse path (e.g. PreparePlay / SyncDirectory),
+            // use its parent directly so legitimate subfolders matching baseDir (e.g. DataSync/media/media/...)
+            // are never over-stripped or double-prefixed.
+            string relFromSource;
+            if (!string.IsNullOrWhiteSpace(sourceRelativeFilePath))
+            {
+                var normSrcRel = sourceRelativeFilePath.Replace('\\', '/').Trim('/');
+                relFromSource = Path.GetDirectoryName(normSrcRel)?.Replace('\\', '/').Trim('/') ?? string.Empty;
+            }
+            else
+            {
+                relFromSource = DeriveSourceRelativeDirectory(source, shareRelDir);
+            }
 
             List<BrowsableItem> entries;
             if (_readRouter != null)
@@ -805,10 +823,38 @@ public class ScannerService
                 string.Equals(e.Type, "File", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(e.Name, fileName, StringComparison.OrdinalIgnoreCase));
         }
-        catch
+        catch (Exception ex)
         {
+            _logger.LogWarning(
+                ex,
+                "[Discovery] TryLookupLiveDirectoryEntry failed: sourceId={SourceId} shareRelPath={ShareRelPath} srcRelPath={SrcRelPath}",
+                source.Id,
+                shareRelativeFilePath,
+                sourceRelativeFilePath);
             return null;
         }
+    }
+
+    internal static string DeriveSourceRelativeDirectory(ScanSource source, string shareRelativeDir)
+    {
+        var normDir = (shareRelativeDir ?? string.Empty).Replace('\\', '/').Trim('/');
+        if (string.IsNullOrEmpty(normDir)) return string.Empty;
+
+        WebMusic.Backend.Services.SmbService.ParseSourcePath(source, out _, out _, out var baseDir);
+        var normBase = (baseDir ?? string.Empty).Replace('\\', '/').Trim('/');
+        if (!string.IsNullOrEmpty(normBase))
+        {
+            if (normDir.Equals(normBase, StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Empty;
+            }
+            if (normDir.StartsWith(normBase + "/", StringComparison.OrdinalIgnoreCase))
+            {
+                return normDir[(normBase.Length + 1)..];
+            }
+        }
+
+        return ComputeRelativePath(normDir, source.Path) ?? string.Empty;
     }
 
     /// <summary>

@@ -246,7 +246,8 @@ public class FilesController : ControllerBase
         if (source == null) return NotFound(new { error = "source_not_found", message = "扫描源不存在" });
         if (!CanAccess(source)) return Forbid();
 
-        var shareRelPath = GetRelativePathToShare(source, request.Path);
+        var sourceRelPath = request.Path.Replace('\\', '/').Trim('/');
+        var shareRelPath = GetRelativePathToShare(source, sourceRelPath);
         // P0 (3.2A.1): Ignore client-supplied sizeBytes; ScannerService verifies real file & size on storage.
         var result = await _scannerService.EnsureDiscoveredFileRegisteredAsync(
             source,
@@ -254,7 +255,8 @@ public class FilesController : ControllerBase
             null,
             GetUserId(),
             User.IsInRole("Admin"),
-            ct);
+            ct,
+            sourceRelativeFilePath: sourceRelPath);
 
         if (result.Media == null)
         {
@@ -372,7 +374,7 @@ public class FilesController : ControllerBase
             var itemBrowseRel = string.IsNullOrEmpty(normPath) ? entry.Name : $"{normPath}/{entry.Name}";
             var shareRel = GetRelativePathToShare(source, itemBrowseRel);
             var reg = await _scannerService.EnsureDiscoveredFileRegisteredAsync(
-                source, shareRel, null, callerId, isAdmin, ct);
+                source, shareRel, null, callerId, isAdmin, ct, sourceRelativeFilePath: itemBrowseRel);
 
             if (reg.Media == null)
             {
