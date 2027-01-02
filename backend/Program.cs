@@ -961,7 +961,11 @@ if (args.Contains("import-video-works", StringComparer.OrdinalIgnoreCase))
 
     using var importScope = app.Services.CreateScope();
     var db = importScope.ServiceProvider.GetRequiredService<AppDbContext>();
-    if (db.Database.IsSqlite()) db.Database.EnsureCreated();
+    if (db.Database.IsSqlite())
+    {
+        db.Database.EnsureCreated();
+        SqliteSchemaUpgrader.EnsureIncrementalTables(db);
+    }
     else db.Database.Migrate();
 
     var importer = importScope.ServiceProvider.GetRequiredService<WebMusic.Backend.Services.VideoWorkMetadataService>();
@@ -981,7 +985,11 @@ if (args.Contains("recompute-video-scores", StringComparer.OrdinalIgnoreCase))
 {
     using var scoreScope = app.Services.CreateScope();
     var db = scoreScope.ServiceProvider.GetRequiredService<AppDbContext>();
-    if (db.Database.IsSqlite()) db.Database.EnsureCreated();
+    if (db.Database.IsSqlite())
+    {
+        db.Database.EnsureCreated();
+        SqliteSchemaUpgrader.EnsureIncrementalTables(db);
+    }
     else db.Database.Migrate();
     var svc = scoreScope.ServiceProvider.GetRequiredService<WebMusic.Backend.Services.VideoWorkMetadataService>();
     var updated = await svc.RecomputeAllCompositeScoresAsync();
@@ -996,6 +1004,7 @@ using (var scope = app.Services.CreateScope())
     if (db.Database.IsSqlite())
     {
         db.Database.EnsureCreated();
+        SqliteSchemaUpgrader.EnsureIncrementalTables(db);
     }
     else
     {

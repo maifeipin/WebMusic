@@ -134,17 +134,26 @@ server {
         proxy_pass http://music_api;
     }
 
-    # 8. Audio/Video & Shared File streaming: direct to media:5080, zero buffering, 1h timeout, disable access_log
-    #    (avoids disk I/O on range requests and prevents stream_ticket / shareToken query params from hitting logs)
-    location ~* ^/api/(?:media/stream/|files/shared/[^/]+/(?:stream|download)$|files/download$) {
+    # 8. Audio/Video & Shared File streaming/meta: direct to media:5080, zero buffering, 1h timeout, disable access_log
+    #    (avoids disk I/O on range requests and prevents stream_ticket / shareToken / shortCode from hitting logs)
+    location ~* ^/api/(?:media/stream/|files/shared/[^/]+/(?:stream|download|meta)$|files/download$) {
         access_log off;
         include /etc/nginx/snippets/sso-strip-headers.conf;
         include /etc/nginx/snippets/sso-proxy-params.conf;
-        include /etc/nginx/snippets/sso-security-headers.conf;
+        include /etc/nginx/snippets/sso-security-headers-no-referrer.conf;
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_read_timeout 3600s;
         proxy_pass http://music_api;
+    }
+
+    # 8b. Public short-code share page (/f/{code}): disable access_log and strip Referer
+    location ~* ^/f/[^/]+/?$ {
+        access_log off;
+        include /etc/nginx/snippets/sso-strip-headers.conf;
+        include /etc/nginx/snippets/sso-proxy-params.conf;
+        include /etc/nginx/snippets/sso-security-headers-no-referrer.conf;
+        proxy_pass http://music_frontend;
     }
 
     # 9. Preserved legacy /api/v1/ upstream on media:5380: strip WebMusic credentials and block upstream Set-Cookie

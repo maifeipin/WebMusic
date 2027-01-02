@@ -90,7 +90,9 @@ export default function SharedFilePage() {
     const [playbackFailed, setPlaybackFailed] = useState(false);
     const [playbackErrorDetail, setPlaybackErrorDetail] = useState<string | null>(null);
     const [copiedKind, setCopiedKind] = useState<'stream' | 'share' | null>(null);
+    const [copyFallback, setCopyFallback] = useState<{ label: string; url: string } | null>(null);
     const videoRef = useRef<HTMLVideoElement | null>(null);
+    const audioRef = useRef<HTMLAudioElement | null>(null);
 
     const loadMeta = useCallback(async (signal?: AbortSignal) => {
         if (!code) {
@@ -107,6 +109,7 @@ export default function SharedFilePage() {
         setCanRetry(false);
         setPlaybackFailed(false);
         setPlaybackErrorDetail(null);
+        setCopyFallback(null);
 
         try {
             const res = await getSharedFileMeta(code, signal);
@@ -169,19 +172,56 @@ export default function SharedFilePage() {
         return `${window.location.origin}/f/${meta.shortCode}`;
     }, [meta]);
 
+    const recheckShareAvailability = useCallback(async (): Promise<boolean> => {
+        if (!code) return false;
+        try {
+            const res = await getSharedFileMeta(code);
+            if (res.ok) return false;
+            if (res.status === 410) {
+                setMeta(null);
+                if (res.errorCode === 'revoked') {
+                    setErrorTitle('分享链接已被撤销');
+                    setErrorDetail('文件所有者已主动取消此次分享。');
+                } else {
+                    setErrorTitle('分享链接已过期');
+                    setErrorDetail('该临时分享链接已超过有效期，请联系分享者重新生成。');
+                }
+                setCanRetry(false);
+                return true;
+            }
+            if (res.status === 404) {
+                setMeta(null);
+                setErrorTitle('分享内容不可用');
+                setErrorDetail(res.errorMessage || '链接已失效，或原始文件已被移动或删除。');
+                setCanRetry(false);
+                return true;
+            }
+        } catch {
+            // Keep existing media error fallback when re-check itself hits network error
+        }
+        return false;
+    }, [code]);
+
     const handleCopy = async (kind: 'stream' | 'share') => {
         const target = kind === 'stream' ? absoluteStreamUrl : absoluteShareUrl;
+        const label = kind === 'stream' ? '播放直链' : '分享链接';
         const ok = await copyTextSafe(target);
         if (ok) {
+            setCopyFallback(null);
             setCopiedKind(kind);
             window.setTimeout(() => {
                 setCopiedKind((prev) => (prev === kind ? null : prev));
             }, 2200);
+        } else {
+            setCopiedKind(null);
+            setCopyFallback({ label, url: target });
         }
     };
 
-    const handleVideoError = () => {
+    const handleVideoError = async () => {
         const err = videoRef.current?.error;
+        if (await recheckShareAvailability()) return;
+
         setPlaybackFailed(true);
         if (err?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED || err?.code === MediaError.MEDIA_ERR_DECODE) {
             setPlaybackErrorDetail(
@@ -192,6 +232,25 @@ export default function SharedFilePage() {
         } else {
             setPlaybackErrorDetail('浏览器暂时无法播放该视频，建议下载原文件或使用外部播放器（VLC / Infuse / PotPlayer）打开播放直链。');
         }
+    };
+
+    const handleAudioError = async () => {
+        const err = audioRef.current?.error;
+        if (await recheckShareAvailability()) return;
+
+        setPlaybackFailed(true);
+        if (err?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED || err?.code === MediaError.MEDIA_ERR_DECODE) {
+            setPlaybackErrorDetail('当前浏览器不支持直接解码该音频格式，建议点击下方「下载原文件」或复制播放直链用本地播放器打开。');
+        } else {
+            setPlaybackErrorDetail('音频加载失败，可能是网络波动或链接已失效，请重试或直接下载原文件。');
+        }
+    };
+
+    const handleImageError = async () => {
+        if (await recheckShareAvailability()) return;
+
+        setPlaybackFailed(true);
+        setPlaybackErrorDetail('图片预览加载失败，请检查网络连接或直接点击下方「下载原文件」。');
     };
 
     const mediaBadge = useMemo(() => {
@@ -318,36 +377,67 @@ export default function SharedFilePage() {
                         )}
 
                         {meta.mediaKind === 'audio' && (
-                            <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-6 sm:p-8 shadow-2xl space-y-5">
-                                <div className="flex items-center gap-4">
-                                    <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-emerald-500/25 to-teal-700/30 border border-emerald-500/30 flex items-center justify-center shrink-0">
-                                        <Music className="w-8 h-8 text-emerald-300" />
-                                    </div>
-                                    <div className="min-w-0">
-                                        <div className="text-base sm:text-lg font-semibold text-white truncate">
-                                            {meta.fileName}
+                            <div className="space-y-3">
+                                <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-6 sm:p-8 shadow-2xl space-y-5">
+                                    <div className="flex items-center gap-4">
+                                        <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-emerald-500/25 to-teal-700/30 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                                            <Music className="w-8 h-8 text-emerald-300" />
                                         </div>
-                                        <div className="text-xs text-zinc-400 mt-1">
-                                            {formatBytes(meta.sizeBytes)} · {meta.contentType}
+                                        <div className="min-w-0">
+                                            <div className="text-base sm:text-lg font-semibold text-white truncate">
+                                                {meta.fileName}
+                                            </div>
+                                            <div className="text-xs text-zinc-400 mt-1">
+                                                {formatBytes(meta.sizeBytes)} · {meta.contentType}
+                                            </div>
                                         </div>
                                     </div>
+                                    <audio
+                                        ref={audioRef}
+                                        src={meta.streamUrl}
+                                        controls
+                                        preload="metadata"
+                                        onError={handleAudioError}
+                                        className="w-full"
+                                    />
                                 </div>
-                                <audio
-                                    src={meta.streamUrl}
-                                    controls
-                                    preload="metadata"
-                                    className="w-full"
-                                />
+
+                                {playbackFailed && (
+                                    <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 flex items-start gap-3">
+                                        <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                                        <div className="space-y-1 text-sm">
+                                            <div className="font-medium text-amber-200">音频在线播放受限</div>
+                                            <p className="text-amber-100/80 leading-relaxed text-xs sm:text-sm">
+                                                {playbackErrorDetail}
+                                            </p>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         )}
 
                         {meta.mediaKind === 'image' && (
-                            <div className="rounded-2xl bg-black/70 border border-white/10 p-3 sm:p-5 flex items-center justify-center shadow-2xl">
-                                <img
-                                    src={meta.streamUrl}
-                                    alt={meta.fileName}
-                                    className="max-h-[72vh] max-w-full rounded-xl object-contain"
-                                />
+                            <div className="space-y-3">
+                                <div className="rounded-2xl bg-black/70 border border-white/10 p-3 sm:p-5 flex items-center justify-center shadow-2xl">
+                                    <img
+                                        src={meta.streamUrl}
+                                        alt={meta.fileName}
+                                        onError={handleImageError}
+                                        className="max-h-[72vh] max-w-full rounded-xl object-contain"
+                                    />
+                                </div>
+
+                                {playbackFailed && (
+                                    <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 flex items-start gap-3">
+                                        <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                                        <div className="space-y-1 text-sm">
+                                            <div className="font-medium text-amber-200">图片预览加载失败</div>
+                                            <p className="text-amber-100/80 leading-relaxed text-xs sm:text-sm">
+                                                {playbackErrorDetail}
+                                            </p>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         )}
 
@@ -421,6 +511,21 @@ export default function SharedFilePage() {
                                 </p>
                             )}
                         </div>
+
+                        {copyFallback && (
+                            <div className="rounded-xl bg-white/[0.04] border border-amber-500/30 p-3.5 space-y-2">
+                                <div className="text-xs text-amber-300">
+                                    当前浏览器限制自动写入剪贴板，请手动全选复制以下{copyFallback.label}：
+                                </div>
+                                <input
+                                    type="text"
+                                    readOnly
+                                    value={copyFallback.url}
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    className="w-full bg-black/60 border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-200 font-mono focus:outline-none focus:border-emerald-500"
+                                />
+                            </div>
+                        )}
                     </div>
                 ) : null}
             </main>

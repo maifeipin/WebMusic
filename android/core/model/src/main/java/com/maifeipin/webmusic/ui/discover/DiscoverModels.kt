@@ -3,6 +3,10 @@ package com.maifeipin.webmusic.ui.discover
 import com.maifeipin.webmusic.core.network.DiscoverFileItemDto
 import com.maifeipin.webmusic.core.network.MediaFileDto
 import com.maifeipin.webmusic.ui.directory.DirectoryRef
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.URI
 import java.net.URLEncoder
 import java.time.Instant
 import java.time.ZoneId
@@ -232,30 +236,134 @@ object DiscoverShareLinkBuilder {
         else -> "${hours} 小时"
     }
 
+    private val safeShortCodeRegex = Regex("^[A-Za-z0-9_-]{6,32}$")
+    private val ipv4LiteralRegex = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
+
     fun isPrivateLanHost(baseUrl: String): Boolean {
-        val cleaned = baseUrl.trim().lowercase(Locale.ROOT)
-        val hostPort = cleaned.substringAfter("://", cleaned).substringBefore('/')
-        val host = hostPort.substringBefore(':').trim('[', ']')
-        if (host == "localhost" || host == "127.0.0.1" || host == "::1") return true
-        if (host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("100.")) return true
-        if (host.startsWith("172.")) {
-            val second = host.removePrefix("172.").substringBefore('.').toIntOrNull() ?: return false
-            return second in 16..31
+        val raw = baseUrl.trim()
+        if (raw.isEmpty()) return true
+        val uri = runCatching {
+            val withScheme = if (raw.contains("://")) raw else "https://$raw"
+            URI(withScheme)
+        }.getOrNull() ?: return true
+
+        val rawHost = uri.host?.trim()?.trim('[', ']')?.substringBefore('%')?.lowercase(Locale.ROOT)
+        if (rawHost.isNullOrBlank()) return true
+
+        if (rawHost == "localhost" ||
+            rawHost.endsWith(".localhost") ||
+            rawHost.endsWith(".local") ||
+            rawHost.endsWith(".lan") ||
+            rawHost.endsWith(".internal") ||
+            rawHost.endsWith(".home.arpa")
+        ) {
+            return true
+        }
+
+        // Pure IPv4 literal check (no DNS lookup)
+        val ipv4Match = ipv4LiteralRegex.matchEntire(rawHost)
+        if (ipv4Match != null) {
+            val octets = (1..4).map { ipv4Match.groupValues[it].toIntOrNull() ?: return true }
+            if (octets.any { it !in 0..255 }) return true
+            return isNonPublicIpv4(octets[0], octets[1], octets[2], octets[3])
+        }
+
+        // Numeric IPv6 literal check (InetAddress.getByName on numeric IPv6 performs zero DNS lookup)
+        if (rawHost.contains(':')) {
+            val addr = runCatching { InetAddress.getByName(rawHost) }.getOrNull() ?: return true
+            return isNonPublicInetAddress(addr)
+        }
+
+        return false
+    }
+
+    private fun isNonPublicIpv4(a: Int, b: Int, c: Int, @Suppress("UNUSED_PARAMETER") d: Int): Boolean {
+        if (a == 0) return true                             // 0.0.0.0/8 unspecified
+        if (a == 10) return true                            // 10.0.0.0/8 RFC 1918
+        if (a == 100 && b in 64..127) return true           // 100.64.0.0/10 CGNAT / Tailscale
+        if (a == 127) return true                           // 127.0.0.0/8 loopback
+        if (a == 169 && b == 254) return true               // 169.254.0.0/16 link-local
+        if (a == 172 && b in 16..31) return true            // 172.16.0.0/12 RFC 1918
+        if (a == 192 && b == 0 && c == 0) return true       // 192.0.0.0/24 IETF protocol assignments
+        if (a == 192 && b == 0 && c == 2) return true       // 192.0.2.0/24 TEST-NET-1
+        if (a == 192 && b == 168) return true               // 192.168.0.0/16 RFC 1918
+        if (a == 198 && b in 18..19) return true            // 198.18.0.0/15 benchmarking
+        if (a == 198 && b == 51 && c == 100) return true    // 198.51.100.0/24 TEST-NET-2
+        if (a == 203 && b == 0 && c == 113) return true     // 203.0.113.0/24 TEST-NET-3
+        if (a >= 224) return true                           // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+        return false
+    }
+
+    private fun isNonPublicInetAddress(addr: InetAddress): Boolean {
+        if (addr is Inet4Address) {
+            val bytes = addr.address
+            return isNonPublicIpv4(
+                bytes[0].toInt() and 0xFF,
+                bytes[1].toInt() and 0xFF,
+                bytes[2].toInt() and 0xFF,
+                bytes[3].toInt() and 0xFF
+            )
+        }
+        if (addr is Inet6Address) {
+            if (addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return true
+            }
+            val bytes = addr.address
+            // Unique Local Address (ULA): fc00::/7
+            if ((bytes[0].toInt() and 0xFE) == 0xFC) return true
+            // Documentation prefix 2001:db8::/32
+            if ((bytes[0].toInt() and 0xFF) == 0x20 &&
+                (bytes[1].toInt() and 0xFF) == 0x01 &&
+                (bytes[2].toInt() and 0xFF) == 0x0D &&
+                (bytes[3].toInt() and 0xFF) == 0xB8
+            ) {
+                return true
+            }
+            // IPv4-mapped IPv6 ::ffff:a.b.c.d (RFC 4291)
+            val isIpv4Mapped = (0..9).all { bytes[it].toInt() == 0 } &&
+                (bytes[10].toInt() and 0xFF) == 0xFF &&
+                (bytes[11].toInt() and 0xFF) == 0xFF
+            if (isIpv4Mapped) {
+                return isNonPublicIpv4(
+                    bytes[12].toInt() and 0xFF,
+                    bytes[13].toInt() and 0xFF,
+                    bytes[14].toInt() and 0xFF,
+                    bytes[15].toInt() and 0xFF
+                )
+            }
         }
         return false
     }
 
-    private val safeShortCodeRegex = Regex("^[A-Za-z0-9_-]{6,32}$")
-
-    private fun validatePublicBaseUrl(configuredPublicServerUrl: String): Result<String> {
-        val base = configuredPublicServerUrl.trim().trimEnd('/')
-        if (base.isBlank() || (!base.startsWith("https://", ignoreCase = true) && !base.startsWith("http://", ignoreCase = true))) {
+    fun validatePublicBaseUrl(configuredPublicServerUrl: String): Result<String> {
+        val trimmed = configuredPublicServerUrl.trim().trimEnd('/')
+        if (trimmed.isBlank()) {
             return Result.failure(IllegalStateException("未配置有效的公网服务器地址，无法生成外部分享链接"))
         }
-        if (isPrivateLanHost(base)) {
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+            ?: return Result.failure(IllegalStateException("公网服务器地址格式无效，请在设置中配置合法的公网 HTTPS 地址"))
+        if (!uri.scheme.equals("https", ignoreCase = true)) {
+            return Result.failure(IllegalStateException("外部分享链接仅支持公网 HTTPS 地址，请在设置中配置 https:// 域名"))
+        }
+        if (uri.userInfo != null || uri.query != null || uri.fragment != null) {
+            return Result.failure(IllegalStateException("公网服务器地址包含非法凭据或查询参数，请检查服务器设置"))
+        }
+        val host = uri.host
+        if (host.isNullOrBlank()) {
+            return Result.failure(IllegalStateException("公网服务器地址缺少有效主机名，请检查服务器设置"))
+        }
+        if (uri.port != -1 && uri.port !in 1..65535) {
+            return Result.failure(IllegalStateException("公网服务器地址端口无效，请检查服务器设置"))
+        }
+        if (isPrivateLanHost(trimmed)) {
             return Result.failure(IllegalStateException("当前配置的服务器地址为内网/局域网地址，外部设备无法访问，请在设置中配置公网 HTTPS 地址"))
         }
-        return Result.success(base)
+        return Result.success(trimmed)
     }
 
     /**

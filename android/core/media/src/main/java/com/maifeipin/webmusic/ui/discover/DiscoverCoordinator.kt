@@ -520,9 +520,8 @@ class DiscoverCoordinator(
     ): Result<Pair<String, CreateFileShareResponse>> {
         val sid = item.sourceId.takeIf { it > 0 } ?: readState().location.sourceId
             ?: return Result.failure(IllegalStateException("缺少扫描源编号"))
-        if (DiscoverShareLinkBuilder.isPrivateLanHost(configuredPublicServerUrl)) {
-            return Result.failure(IllegalStateException("当前配置的服务器地址为内网/局域网地址，外部设备无法访问，请在设置中配置公网 HTTPS 地址"))
-        }
+        val validatedBase = DiscoverShareLinkBuilder.validatePublicBaseUrl(configuredPublicServerUrl)
+            .getOrElse { return Result.failure(it) }
         return runCatching {
             val resp = withContext(ioDispatcher) {
                 dataSource.createFileShare(
@@ -530,7 +529,7 @@ class DiscoverCoordinator(
                 )
             }
             val url = DiscoverShareLinkBuilder.buildPublicShareUrl(
-                configuredPublicServerUrl = configuredPublicServerUrl,
+                configuredPublicServerUrl = validatedBase,
                 sourceId = sid,
                 browsePath = item.path,
                 response = resp

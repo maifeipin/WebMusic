@@ -447,12 +447,15 @@ public class FilesController : ControllerBase
     private static readonly Regex ShortCodePattern = new("^[A-Za-z0-9_-]{6,32}$", RegexOptions.Compiled);
 
     public record CreateFileShareRequest(int SourceId, string Path, int? ExpiresInHours = 24);
-    private record FileSharePayload(int SourceId, string Path, long ExpiresAt);
+    private record FileSharePayload(int SourceId, string Path, long ExpiresAt, string? ShortCode = null);
 
     [HttpPost("share")]
     public async Task<IActionResult> CreateShareLink([FromBody] CreateFileShareRequest request)
     {
         if (User.IsInRole("Worker")) return Forbid();
+        var callerId = GetUserId();
+        if (callerId <= 0) return Unauthorized();
+
         if (request == null || string.IsNullOrWhiteSpace(request.Path) || !IsSafeRelativePath(request.Path))
             return BadRequest("Invalid path.");
 
@@ -477,11 +480,6 @@ public class FilesController : ControllerBase
         var expiresAtUtc = nowUtc.AddHours(hours);
         var expiresAt = new DateTimeOffset(expiresAtUtc).ToUnixTimeSeconds();
 
-        // Keep legacy signed shareToken for 100% backward compatibility with older clients/links
-        var payload = JsonSerializer.Serialize(new FileSharePayload(request.SourceId, request.Path, expiresAt));
-        var shareToken = _shareProtector.Protect(payload);
-
-        var callerId = GetUserId();
         string? shortCode = null;
         for (int attempt = 0; attempt < 5; attempt++)
         {
@@ -498,12 +496,17 @@ public class FilesController : ControllerBase
             return StatusCode(500, "Failed to allocate share code.");
         }
 
+        // Bind legacy signed shareToken to the same shortCode so revoking the share revokes both credentials.
+        // Historical shareTokens generated prior to this change (ShortCode == null) remain backward-compatible.
+        var payload = JsonSerializer.Serialize(new FileSharePayload(request.SourceId, request.Path, expiresAt, shortCode));
+        var shareToken = _shareProtector.Protect(payload);
+
         _context.FileShareLinks.Add(new FileShareLink
         {
             ShortCode = shortCode,
             ScanSourceId = source.Id,
             RelativePath = normalizedPath,
-            CreatedByUserId = callerId > 0 ? callerId : null,
+            CreatedByUserId = callerId,
             CreatedAt = nowUtc,
             ExpiresAt = expiresAtUtc,
             IsRevoked = false
@@ -529,15 +532,13 @@ public class FilesController : ControllerBase
             return NotFound(new { error = "not_found", message = "分享链接不存在" });
 
         var link = await _context.FileShareLinks
-            .Include(l => l.ScanSource)
             .FirstOrDefaultAsync(l => l.ShortCode == code);
         if (link == null)
             return NotFound(new { error = "not_found", message = "分享链接不存在" });
 
         var userId = GetUserId();
         var canRevoke = User.IsInRole("Admin")
-            || (link.CreatedByUserId.HasValue && link.CreatedByUserId.Value == userId)
-            || (!link.CreatedByUserId.HasValue && link.ScanSource != null && CanAccess(link.ScanSource));
+            || (userId > 0 && link.CreatedByUserId.HasValue && link.CreatedByUserId.Value == userId);
         if (!canRevoke) return Forbid();
 
         if (!link.IsRevoked)
@@ -589,7 +590,7 @@ public class FilesController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Shared file meta lookup failed for {ShortCode}", code);
+            _logger.LogError(ex, "Shared file meta lookup failed for {MaskedCode}", MaskShortCodeForLog(code));
             return StatusCode(500, SafeErrorMessage(ex, "Failed to load shared file metadata."));
         }
     }
@@ -640,7 +641,7 @@ public class FilesController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Shared file transfer failed for {ShortCode}", code);
+            _logger.LogError(ex, "Shared file transfer failed for {MaskedCode}", MaskShortCodeForLog(code));
             return StatusCode(500, SafeErrorMessage(ex, "File transfer failed."));
         }
     }
@@ -652,13 +653,15 @@ public class FilesController : ControllerBase
         [FromQuery] int sourceId,
         [FromQuery] string path,
         [FromQuery] string? shareToken = null,
-        [FromQuery] bool inline = false)
+        [FromQuery(Name = "inline")] string? inline = null)
     {
         if (!IsSafeRelativePath(path)) return BadRequest("Invalid path.");
+        if (!TryParseInlineFlag(inline, out var isInline))
+            return BadRequest("Invalid inline parameter.");
 
         if (!string.IsNullOrEmpty(shareToken))
         {
-            if (!TryValidateShareToken(shareToken, sourceId, path))
+            if (!await TryValidateShareTokenAsync(shareToken, sourceId, path))
             {
                 return Unauthorized("Invalid or expired share link.");
             }
@@ -676,19 +679,23 @@ public class FilesController : ControllerBase
 
         try
         {
-            _logger.LogInformation("Download Request - Source: {SourceName}, Path: {Path}, Inline: {Inline}", source.Name, path, inline);
+            _logger.LogInformation("Download Request - Source: {SourceName}, Path: {Path}, Inline: {Inline}", source.Name, path, isInline);
 
             var (stream, backend) = OpenSourceFileStream(source, path);
             if (stream == null) return NotFound("File not found or access denied");
 
             Response.Headers["X-WebMusic-Storage-Backend"] = backend;
             Response.Headers["X-Content-Type-Options"] = "nosniff";
+            if (!string.IsNullOrEmpty(shareToken))
+            {
+                Response.Headers["Cache-Control"] = "private, no-cache";
+            }
 
             string fileName = Path.GetFileName(path);
             string contentType = ResolveFileContentType(fileName);
             string mediaKind = ResolveShareMediaKind(contentType);
 
-            if (inline && IsSafeInlineMediaKind(mediaKind))
+            if (isInline && IsSafeInlineMediaKind(mediaKind))
             {
                 Response.Headers[HeaderNames.ContentDisposition] = BuildInlineContentDisposition(fileName);
                 return File(stream, contentType, enableRangeProcessing: true);
@@ -828,16 +835,62 @@ public class FilesController : ControllerBase
         }
     }
 
-    private bool TryValidateShareToken(string shareToken, int sourceId, string path)
+    private static bool TryParseInlineFlag(string? raw, out bool isInline)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            isInline = false;
+            return true;
+        }
+        var trimmed = raw.Trim();
+        if (string.Equals(trimmed, "true", StringComparison.OrdinalIgnoreCase) || trimmed == "1")
+        {
+            isInline = true;
+            return true;
+        }
+        if (string.Equals(trimmed, "false", StringComparison.OrdinalIgnoreCase) || trimmed == "0")
+        {
+            isInline = false;
+            return true;
+        }
+        isInline = false;
+        return false;
+    }
+
+    private static string MaskShortCodeForLog(string? code)
+    {
+        if (string.IsNullOrEmpty(code)) return "<empty>";
+        return code.Length <= 6 ? "***" : $"{code[..3]}***{code[^2..]}";
+    }
+
+    private async Task<bool> TryValidateShareTokenAsync(string shareToken, int sourceId, string path)
     {
         try
         {
             var raw = _shareProtector.Unprotect(shareToken);
             var payload = JsonSerializer.Deserialize<FileSharePayload>(raw);
             if (payload == null) return false;
-            return payload.SourceId == sourceId &&
-                   string.Equals(payload.Path, path, StringComparison.Ordinal) &&
-                   DateTimeOffset.UtcNow.ToUnixTimeSeconds() <= payload.ExpiresAt;
+            if (payload.SourceId != sourceId ||
+                !string.Equals(payload.Path, path, StringComparison.Ordinal) ||
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds() > payload.ExpiresAt)
+            {
+                return false;
+            }
+
+            // If this shareToken was issued alongside a FileShareLink shortCode, honor revocation/expiry in DB.
+            // Historical tokens issued before ShortCode existed (payload.ShortCode == null) remain valid until expiry.
+            if (!string.IsNullOrWhiteSpace(payload.ShortCode))
+            {
+                var link = await _context.FileShareLinks
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(l => l.ShortCode == payload.ShortCode);
+                if (link == null || link.IsRevoked || DateTime.UtcNow > link.ExpiresAt)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
         catch (Exception ex) when (ex is CryptographicException or JsonException)
         {

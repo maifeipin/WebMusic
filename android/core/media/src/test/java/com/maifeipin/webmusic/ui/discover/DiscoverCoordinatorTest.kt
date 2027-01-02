@@ -240,10 +240,34 @@ class DiscoverCoordinatorTest {
         )
         val item = DiscoverFileItemDto(name = "中文 电影.mkv", type = "File", path = "hdsky/中文 电影.mkv", sourceId = 24, sizeBytes = 1000, mediaType = "video")
 
-        // 拒绝局域网直连 IP
-        val lanErr = coordinator.createPublicShareLink(item, 24, "https://10.67.89.105:5443")
-        assertTrue(lanErr.isFailure)
+        // 拒绝局域网/非公网及非 HTTPS 地址，且不发出后端请求
+        val rejectedUrls = listOf(
+            "",
+            "http://music.maifeipin.com",
+            "https://user:pass@music.maifeipin.com",
+            "https://music.maifeipin.com?foo=bar",
+            "https://localhost:8443",
+            "https://nas.local",
+            "https://10.67.89.105:5443",
+            "https://192.168.1.10",
+            "https://172.16.0.5",
+            "https://127.0.0.1",
+            "https://169.254.1.20",
+            "https://100.115.42.126", // Tailscale / CGNAT 100.64.0.0/10
+            "https://[::1]",
+            "https://[fe80::1]",
+            "https://[fd12:3456:789a::1]",
+            "https://[::ffff:192.168.1.5]"
+        )
+        for (badUrl in rejectedUrls) {
+            val res = coordinator.createPublicShareLink(item, 24, badUrl)
+            assertTrue("Expected failure for $badUrl", res.isFailure)
+        }
         assertEquals(0, ds.shareCalls.size)
+
+        // 公网 IPv4（100.64.0.0/10 之外）与公网 IPv6 正常放行，不误伤
+        assertTrue(DiscoverShareLinkBuilder.validatePublicBaseUrl("https://100.1.2.3/").isSuccess)
+        assertTrue(DiscoverShareLinkBuilder.validatePublicBaseUrl("https://[2606:4700:4700::1111]/").isSuccess)
 
         // 允许公网 HTTPS 并优先生成短链播放/下载页 /f/{shortCode}
         val ok = coordinator.createPublicShareLink(item, 24, "https://music.maifeipin.com/")

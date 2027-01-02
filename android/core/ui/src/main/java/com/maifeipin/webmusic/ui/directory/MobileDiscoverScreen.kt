@@ -801,7 +801,7 @@ private fun MobileShareFileDialog(
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     val isLanOnlyConfig = remember(configuredPublicServerUrl) {
-        configuredPublicServerUrl.isBlank() || DiscoverShareLinkBuilder.isPrivateLanHost(configuredPublicServerUrl)
+        DiscoverShareLinkBuilder.validatePublicBaseUrl(configuredPublicServerUrl).isFailure
     }
     val sizeText = remember(item.sizeBytes) { DiscoverFormatting.formatSize(item.sizeBytes) }
 
