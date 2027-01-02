@@ -14,6 +14,7 @@ import PlaylistDetailPage from './pages/PlaylistDetailPage';
 import BackupPage from './pages/BackupPage';
 import TagManagerPage from './pages/TagManagerPage';
 import SharedPlaylistPage from './pages/SharedPlaylistPage';
+import SharedFilePage from './pages/SharedFilePage';
 import AdminPage from './pages/AdminPage';
 import PluginsPage from './pages/PluginsPage';
 import PluginViewPage from './pages/PluginViewPage';
@@ -80,6 +81,7 @@ function App() {
               <Route path="/login" element={<Login />} />
               <Route path="/tv-login" element={<TvLoginPage />} />
               <Route path="/share/:token" element={<SharedPlaylistPage />} />
+              <Route path="/f/:code" element={<SharedFilePage />} />
 
               {/* Protected routes */}
               <Route element={<ProtectedRoute><Layout /></ProtectedRoute>}>

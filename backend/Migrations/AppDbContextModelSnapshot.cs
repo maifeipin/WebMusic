@@ -324,6 +324,60 @@ namespace WebMusic.Backend.Migrations
                     b.ToTable("Favorites");
                 });
 
+            modelBuilder.Entity("WebMusic.Backend.Models.FileShareLink", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<int>("AccessCount")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("CreatedByUserId")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("IsRevoked")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime?>("LastAccessedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RelativePath")
+                        .IsRequired()
+                        .HasMaxLength(2048)
+                        .HasColumnType("character varying(2048)");
+
+                    b.Property<DateTime?>("RevokedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("ScanSourceId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ShortCode")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ShortCode")
+                        .IsUnique();
+
+                    b.HasIndex("CreatedByUserId", "CreatedAt");
+
+                    b.HasIndex("ScanSourceId", "ExpiresAt");
+
+                    b.ToTable("FileShareLinks");
+                });
+
             modelBuilder.Entity("WebMusic.Backend.Models.IdentityImportBatch", b =>
                 {
                     b.Property<int>("Id")
@@ -2368,6 +2422,17 @@ namespace WebMusic.Backend.Migrations
                     b.Navigation("MediaItem");
 
                     b.Navigation("User");
+                });
+
+            modelBuilder.Entity("WebMusic.Backend.Models.FileShareLink", b =>
+                {
+                    b.HasOne("WebMusic.Backend.Models.ScanSource", "ScanSource")
+                        .WithMany()
+                        .HasForeignKey("ScanSourceId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("ScanSource");
                 });
 
             modelBuilder.Entity("WebMusic.Backend.Models.IdentityImportItem", b =>

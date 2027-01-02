@@ -451,7 +451,11 @@ data class CreateFileShareRequest(
 
 data class CreateFileShareResponse(
     val shareToken: String = "",
-    val expiresAt: Long = 0L
+    val expiresAt: Long = 0L,
+    val shortCode: String? = null,
+    val sharePath: String? = null,
+    val streamPath: String? = null,
+    val downloadPath: String? = null
 )
 
 

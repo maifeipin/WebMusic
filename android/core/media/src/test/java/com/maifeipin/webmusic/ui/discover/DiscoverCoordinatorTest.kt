@@ -71,9 +71,18 @@ class DiscoverCoordinatorTest {
             synchronized(priorityCalls) { priorityCalls.add(request) }
         }
 
+        var nextShareResponse: CreateFileShareResponse = CreateFileShareResponse(
+            shareToken = "tok_ABC+123/xyz",
+            expiresAt = 1_800_000_000L,
+            shortCode = "AbCd1234EfGh",
+            sharePath = "/f/AbCd1234EfGh",
+            streamPath = "/api/files/shared/AbCd1234EfGh/stream",
+            downloadPath = "/api/files/shared/AbCd1234EfGh/download"
+        )
+
         override suspend fun createFileShare(request: CreateFileShareRequest): CreateFileShareResponse {
             synchronized(shareCalls) { shareCalls.add(request) }
-            return CreateFileShareResponse(shareToken = "tok_ABC+123/xyz", expiresAt = 1_800_000_000L)
+            return nextShareResponse
         }
     }
 
@@ -236,14 +245,21 @@ class DiscoverCoordinatorTest {
         assertTrue(lanErr.isFailure)
         assertEquals(0, ds.shareCalls.size)
 
-        // 允许公网 HTTPS 并正确 URL 编码
+        // 允许公网 HTTPS 并优先生成短链播放/下载页 /f/{shortCode}
         val ok = coordinator.createPublicShareLink(item, 24, "https://music.maifeipin.com/")
         assertTrue(ok.isSuccess)
         val (url, resp) = ok.getOrThrow()
-        assertTrue(url.startsWith("https://music.maifeipin.com/api/files/download?sourceId=24&path="))
-        assertTrue(url.contains("%E4%B8%AD%E6%96%87%20"))
-        assertTrue(url.contains("shareToken=tok_ABC%2B123%2Fxyz"))
+        assertEquals("https://music.maifeipin.com/f/AbCd1234EfGh", url)
         assertFalse(DiscoverShareLinkBuilder.maskTokenForLog(resp.shareToken).contains(resp.shareToken))
+
+        // 兼容旧版服务端（未返回 shortCode / sharePath）时自动回退到旧版带编码参数的下载外链
+        ds.nextShareResponse = CreateFileShareResponse(shareToken = "tok_ABC+123/xyz", expiresAt = 1_800_000_000L)
+        val legacyOk = coordinator.createPublicShareLink(item, 24, "https://music.maifeipin.com/")
+        assertTrue(legacyOk.isSuccess)
+        val (legacyUrl, _) = legacyOk.getOrThrow()
+        assertTrue(legacyUrl.startsWith("https://music.maifeipin.com/api/files/download?sourceId=24&path="))
+        assertTrue(legacyUrl.contains("%E4%B8%AD%E6%96%87%20"))
+        assertTrue(legacyUrl.contains("shareToken=tok_ABC%2B123%2Fxyz"))
 
         scope.cancel()
     }

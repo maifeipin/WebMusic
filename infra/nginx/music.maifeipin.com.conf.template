@@ -134,9 +134,9 @@ server {
         proxy_pass http://music_api;
     }
 
-    # 8. Audio/Video streaming: direct to media:5080, zero buffering, 1h timeout, disable access_log
-    #    (avoids disk I/O on range requests and prevents single-media stream_ticket query params from hitting logs)
-    location ~* ^/api/media/stream/ {
+    # 8. Audio/Video & Shared File streaming: direct to media:5080, zero buffering, 1h timeout, disable access_log
+    #    (avoids disk I/O on range requests and prevents stream_ticket / shareToken query params from hitting logs)
+    location ~* ^/api/(?:media/stream/|files/shared/[^/]+/(?:stream|download)$|files/download$) {
         access_log off;
         include /etc/nginx/snippets/sso-strip-headers.conf;
         include /etc/nginx/snippets/sso-proxy-params.conf;

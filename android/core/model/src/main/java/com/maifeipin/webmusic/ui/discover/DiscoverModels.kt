@@ -245,12 +245,9 @@ object DiscoverShareLinkBuilder {
         return false
     }
 
-    fun buildDownloadShareUrl(
-        configuredPublicServerUrl: String,
-        sourceId: Int,
-        browsePath: String,
-        shareToken: String
-    ): Result<String> {
+    private val safeShortCodeRegex = Regex("^[A-Za-z0-9_-]{6,32}$")
+
+    private fun validatePublicBaseUrl(configuredPublicServerUrl: String): Result<String> {
         val base = configuredPublicServerUrl.trim().trimEnd('/')
         if (base.isBlank() || (!base.startsWith("https://", ignoreCase = true) && !base.startsWith("http://", ignoreCase = true))) {
             return Result.failure(IllegalStateException("未配置有效的公网服务器地址，无法生成外部分享链接"))
@@ -258,6 +255,44 @@ object DiscoverShareLinkBuilder {
         if (isPrivateLanHost(base)) {
             return Result.failure(IllegalStateException("当前配置的服务器地址为内网/局域网地址，外部设备无法访问，请在设置中配置公网 HTTPS 地址"))
         }
+        return Result.success(base)
+    }
+
+    /**
+     * 优先构造短链落地页地址（https://<public>/f/{shortCode}，支持微信/浏览器直接在线播放与下载）；
+     * 若后端为旧版本未返回 shortCode/sharePath，则自动兼容回退为旧版下载外链。
+     */
+    fun buildPublicShareUrl(
+        configuredPublicServerUrl: String,
+        sourceId: Int,
+        browsePath: String,
+        response: com.maifeipin.webmusic.core.network.CreateFileShareResponse
+    ): Result<String> {
+        val base = validatePublicBaseUrl(configuredPublicServerUrl).getOrElse { return Result.failure(it) }
+        val candidateCode = response.shortCode?.trim()
+            ?.takeIf { safeShortCodeRegex.matches(it) }
+            ?: response.sharePath?.trim()
+                ?.takeIf { it.startsWith("/f/") }
+                ?.removePrefix("/f/")
+                ?.takeIf { safeShortCodeRegex.matches(it) }
+        if (!candidateCode.isNullOrBlank()) {
+            return Result.success("$base/f/$candidateCode")
+        }
+        return buildDownloadShareUrl(
+            configuredPublicServerUrl = base,
+            sourceId = sourceId,
+            browsePath = browsePath,
+            shareToken = response.shareToken
+        )
+    }
+
+    fun buildDownloadShareUrl(
+        configuredPublicServerUrl: String,
+        sourceId: Int,
+        browsePath: String,
+        shareToken: String
+    ): Result<String> {
+        val base = validatePublicBaseUrl(configuredPublicServerUrl).getOrElse { return Result.failure(it) }
         if (shareToken.isBlank()) {
             return Result.failure(IllegalStateException("服务端未返回有效分享令牌"))
         }

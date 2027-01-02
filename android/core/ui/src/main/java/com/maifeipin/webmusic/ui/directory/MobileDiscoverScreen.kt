@@ -810,7 +810,7 @@ private fun MobileShareFileDialog(
         containerColor = DarkSurface,
         title = {
             Text(
-                text = "分享公网下载链接",
+                text = "分享公网播放 / 下载链接",
                 color = Color.White,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold

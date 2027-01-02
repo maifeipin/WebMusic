@@ -58,6 +58,9 @@ public class AppDbContext : DbContext
     public DbSet<OidcRevokedJti> OidcRevokedJtis { get; set; }
     public DbSet<OidcRevocation> OidcRevocations { get; set; }
 
+    // Public short-code file share links (/f/{code})
+    public DbSet<FileShareLink> FileShareLinks { get; set; }
+
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
         base.ConfigureConventions(configurationBuilder);
@@ -512,5 +515,22 @@ public class AppDbContext : DbContext
 
         modelBuilder.Entity<OidcRevocation>()
             .HasIndex(r => r.ExpiresAtUtc);
+
+        // Public short-code file share links
+        modelBuilder.Entity<FileShareLink>()
+            .HasIndex(l => l.ShortCode)
+            .IsUnique();
+
+        modelBuilder.Entity<FileShareLink>()
+            .HasIndex(l => new { l.ScanSourceId, l.ExpiresAt });
+
+        modelBuilder.Entity<FileShareLink>()
+            .HasIndex(l => new { l.CreatedByUserId, l.CreatedAt });
+
+        modelBuilder.Entity<FileShareLink>()
+            .HasOne(l => l.ScanSource)
+            .WithMany()
+            .HasForeignKey(l => l.ScanSourceId)
+            .OnDelete(DeleteBehavior.Cascade);
     }
 }

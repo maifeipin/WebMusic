@@ -529,11 +529,11 @@ class DiscoverCoordinator(
                     CreateFileShareRequest(sourceId = sid, path = item.path, expiresInHours = expiresInHours)
                 )
             }
-            val url = DiscoverShareLinkBuilder.buildDownloadShareUrl(
+            val url = DiscoverShareLinkBuilder.buildPublicShareUrl(
                 configuredPublicServerUrl = configuredPublicServerUrl,
                 sourceId = sid,
                 browsePath = item.path,
-                shareToken = resp.shareToken
+                response = resp
             ).getOrThrow()
             url to resp
         }

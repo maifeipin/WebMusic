@@ -274,18 +274,23 @@ export const FileManager: React.FC<FileManagerProps> = ({ onClose }) => {
         try {
             const res = await createFileShareLink(currentSourceId, item.path);
 
-            const params = new URLSearchParams();
-            params.append('sourceId', currentSourceId.toString());
-            params.append('path', item.path);
-            if (res?.shareToken) {
-                params.append('shareToken', res.shareToken);
+            let relativeUrl: string;
+            if (res?.sharePath) {
+                relativeUrl = res.sharePath;
+            } else {
+                const params = new URLSearchParams();
+                params.append('sourceId', currentSourceId.toString());
+                params.append('path', item.path);
+                if (res?.shareToken) {
+                    params.append('shareToken', res.shareToken);
+                }
+                relativeUrl = `/api/files/download?${params.toString()}`;
             }
 
-            const relativeUrl = `/api/files/download?${params.toString()}`;
             const absoluteUrl = `${window.location.origin}${relativeUrl}`;
 
             await navigator.clipboard.writeText(absoluteUrl);
-            alert("Download link copied to clipboard (valid for 24 hours)!");
+            alert(`分享链接已复制（24小时内有效，支持在线播放与下载）：\n${absoluteUrl}`);
         } catch (err) {
             console.error('Failed to create or copy share link', err);
             alert("Failed to create share link");

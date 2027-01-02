@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Net.Http.Headers;
 using WebMusic.Backend.Data;
 using WebMusic.Backend.Services;
 using WebMusic.Backend.Services.StorageRead;
@@ -9,6 +10,7 @@ using WebMusic.Backend.Models;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Security.Claims;
 
@@ -440,30 +442,217 @@ public class FilesController : ControllerBase
         return Ok(new { queued, highPriority = high, alreadyCompleted = false });
     }
 
+    private const string ShortCodeAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    private const int ShortCodeLength = 12;
+    private static readonly Regex ShortCodePattern = new("^[A-Za-z0-9_-]{6,32}$", RegexOptions.Compiled);
+
     public record CreateFileShareRequest(int SourceId, string Path, int? ExpiresInHours = 24);
     private record FileSharePayload(int SourceId, string Path, long ExpiresAt);
 
     [HttpPost("share")]
     public async Task<IActionResult> CreateShareLink([FromBody] CreateFileShareRequest request)
     {
-        if (string.IsNullOrWhiteSpace(request.Path) || !IsSafeRelativePath(request.Path))
+        if (User.IsInRole("Worker")) return Forbid();
+        if (request == null || string.IsNullOrWhiteSpace(request.Path) || !IsSafeRelativePath(request.Path))
             return BadRequest("Invalid path.");
 
-        var source = await _context.ScanSources.FirstOrDefaultAsync(s => s.Id == request.SourceId);
+        var normalizedPath = request.Path.Replace('\\', '/').Trim('/');
+        if (string.IsNullOrWhiteSpace(normalizedPath) || !IsSafeRelativePath(normalizedPath))
+            return BadRequest("Invalid path.");
+
+        var source = await _context.ScanSources
+            .Include(s => s.StorageCredential)
+            .FirstOrDefaultAsync(s => s.Id == request.SourceId);
         if (source == null) return NotFound("Source not found");
         if (!CanAccess(source)) return Forbid();
 
+        // Verify the target file actually exists and is readable (rejects directories / missing paths)
+        var (probeStream, _) = OpenSourceFileStream(source, normalizedPath);
+        if (probeStream == null)
+            return NotFound("File not found or access denied");
+        probeStream.Dispose();
+
         var hours = Math.Clamp(request.ExpiresInHours ?? 24, 1, 24 * 30);
-        var expiresAt = DateTimeOffset.UtcNow.AddHours(hours).ToUnixTimeSeconds();
+        var nowUtc = DateTime.UtcNow;
+        var expiresAtUtc = nowUtc.AddHours(hours);
+        var expiresAt = new DateTimeOffset(expiresAtUtc).ToUnixTimeSeconds();
+
+        // Keep legacy signed shareToken for 100% backward compatibility with older clients/links
         var payload = JsonSerializer.Serialize(new FileSharePayload(request.SourceId, request.Path, expiresAt));
         var shareToken = _shareProtector.Protect(payload);
 
-        return Ok(new { shareToken, expiresAt });
+        var callerId = GetUserId();
+        string? shortCode = null;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            var candidate = GenerateShortCode();
+            var exists = await _context.FileShareLinks.AsNoTracking().AnyAsync(l => l.ShortCode == candidate);
+            if (!exists)
+            {
+                shortCode = candidate;
+                break;
+            }
+        }
+        if (string.IsNullOrEmpty(shortCode))
+        {
+            return StatusCode(500, "Failed to allocate share code.");
+        }
+
+        _context.FileShareLinks.Add(new FileShareLink
+        {
+            ShortCode = shortCode,
+            ScanSourceId = source.Id,
+            RelativePath = normalizedPath,
+            CreatedByUserId = callerId > 0 ? callerId : null,
+            CreatedAt = nowUtc,
+            ExpiresAt = expiresAtUtc,
+            IsRevoked = false
+        });
+        await _context.SaveChangesAsync();
+
+        return Ok(new
+        {
+            shareToken,
+            expiresAt,
+            shortCode,
+            sharePath = $"/f/{shortCode}",
+            streamPath = $"/api/files/shared/{shortCode}/stream",
+            downloadPath = $"/api/files/shared/{shortCode}/download"
+        });
+    }
+
+    [HttpDelete("share/{code}")]
+    public async Task<IActionResult> RevokeShareLink(string code)
+    {
+        if (User.IsInRole("Worker")) return Forbid();
+        if (string.IsNullOrWhiteSpace(code) || !ShortCodePattern.IsMatch(code))
+            return NotFound(new { error = "not_found", message = "分享链接不存在" });
+
+        var link = await _context.FileShareLinks
+            .Include(l => l.ScanSource)
+            .FirstOrDefaultAsync(l => l.ShortCode == code);
+        if (link == null)
+            return NotFound(new { error = "not_found", message = "分享链接不存在" });
+
+        var userId = GetUserId();
+        var canRevoke = User.IsInRole("Admin")
+            || (link.CreatedByUserId.HasValue && link.CreatedByUserId.Value == userId)
+            || (!link.CreatedByUserId.HasValue && link.ScanSource != null && CanAccess(link.ScanSource));
+        if (!canRevoke) return Forbid();
+
+        if (!link.IsRevoked)
+        {
+            link.IsRevoked = true;
+            link.RevokedAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
+        }
+
+        return Ok(new { revoked = true, shortCode = link.ShortCode });
+    }
+
+    [AllowAnonymous]
+    [HttpGet("shared/{code}/meta")]
+    public async Task<IActionResult> GetSharedFileMeta(string code)
+    {
+        var (link, errorResult) = await ResolveActiveShareLinkAsync(code, includeCredential: true);
+        if (errorResult != null) return errorResult;
+
+        try
+        {
+            var (stream, _) = OpenSourceFileStream(link!.ScanSource!, link.RelativePath);
+            if (stream == null)
+                return NotFound(new { error = "file_not_found", message = "原文件不存在或暂不可访问" });
+
+            long? sizeBytes;
+            using (stream)
+            {
+                sizeBytes = stream.CanSeek ? stream.Length : null;
+            }
+
+            var fileName = Path.GetFileName(link.RelativePath);
+            var contentType = ResolveFileContentType(fileName);
+            var mediaKind = ResolveShareMediaKind(contentType);
+
+            Response.Headers["Cache-Control"] = "no-store";
+            return Ok(new
+            {
+                shortCode = link.ShortCode,
+                fileName,
+                sizeBytes,
+                contentType,
+                mediaKind,
+                expiresAt = new DateTimeOffset(link.ExpiresAt).ToUnixTimeSeconds(),
+                expiresAtUtc = link.ExpiresAt,
+                streamUrl = $"/api/files/shared/{link.ShortCode}/stream",
+                downloadUrl = $"/api/files/shared/{link.ShortCode}/download"
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Shared file meta lookup failed for {ShortCode}", code);
+            return StatusCode(500, SafeErrorMessage(ex, "Failed to load shared file metadata."));
+        }
+    }
+
+    [AllowAnonymous]
+    [HttpGet("shared/{code}/stream")]
+    [HttpHead("shared/{code}/stream")]
+    public Task<IActionResult> StreamSharedFile(string code) =>
+        ServeSharedFileAsync(code, preferInline: true);
+
+    [AllowAnonymous]
+    [HttpGet("shared/{code}/download")]
+    [HttpHead("shared/{code}/download")]
+    public Task<IActionResult> DownloadSharedFile(string code) =>
+        ServeSharedFileAsync(code, preferInline: false);
+
+    private async Task<IActionResult> ServeSharedFileAsync(string code, bool preferInline)
+    {
+        var (link, errorResult) = await ResolveActiveShareLinkAsync(code, includeCredential: true);
+        if (errorResult != null) return errorResult;
+
+        try
+        {
+            var (stream, backend) = OpenSourceFileStream(link!.ScanSource!, link.RelativePath);
+            if (stream == null)
+                return NotFound(new { error = "file_not_found", message = "原文件不存在或暂不可访问" });
+
+            if (ShouldRecordShareAccess())
+            {
+                await RecordShareAccessBestEffortAsync(link.Id);
+            }
+
+            Response.Headers["X-WebMusic-Storage-Backend"] = backend;
+            Response.Headers["X-Content-Type-Options"] = "nosniff";
+            Response.Headers["Cache-Control"] = "private, no-cache";
+
+            var fileName = Path.GetFileName(link.RelativePath);
+            var contentType = ResolveFileContentType(fileName);
+            var mediaKind = ResolveShareMediaKind(contentType);
+
+            if (preferInline && IsSafeInlineMediaKind(mediaKind))
+            {
+                Response.Headers[HeaderNames.ContentDisposition] = BuildInlineContentDisposition(fileName);
+                return File(stream, contentType, enableRangeProcessing: true);
+            }
+
+            return File(stream, contentType, fileName, enableRangeProcessing: true);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Shared file transfer failed for {ShortCode}", code);
+            return StatusCode(500, SafeErrorMessage(ex, "File transfer failed."));
+        }
     }
 
     [AllowAnonymous]
     [HttpGet("download")]
-    public async Task<IActionResult> Download([FromQuery] int sourceId, [FromQuery] string path, [FromQuery] string? shareToken = null)
+    [HttpHead("download")]
+    public async Task<IActionResult> Download(
+        [FromQuery] int sourceId,
+        [FromQuery] string path,
+        [FromQuery] string? shareToken = null,
+        [FromQuery] bool inline = false)
     {
         if (!IsSafeRelativePath(path)) return BadRequest("Invalid path.");
 
@@ -487,42 +676,155 @@ public class FilesController : ControllerBase
 
         try
         {
-            _logger.LogInformation($"Download Request - Source: {source.Name}, Path: {path}");
-            
-            string properPath = GetRelativePathToShare(source, path);
-            Stream? stream;
-            string backend = StorageReadBackend.Smb;
-            if (_readRouter != null)
-            {
-                var opened = _readRouter.OpenFile(source, properPath, _smbService);
-                stream = opened?.Stream;
-                if (opened != null) backend = opened.Backend;
-            }
-            else
-            {
-                stream = _smbService.OpenFile(source, properPath);
-            }
-            
+            _logger.LogInformation("Download Request - Source: {SourceName}, Path: {Path}, Inline: {Inline}", source.Name, path, inline);
+
+            var (stream, backend) = OpenSourceFileStream(source, path);
             if (stream == null) return NotFound("File not found or access denied");
+
             Response.Headers["X-WebMusic-Storage-Backend"] = backend;
+            Response.Headers["X-Content-Type-Options"] = "nosniff";
 
             string fileName = Path.GetFileName(path);
-            string contentType = MediaFileFilter.GetMimeType(fileName);
-            if (contentType == "application/octet-stream")
+            string contentType = ResolveFileContentType(fileName);
+            string mediaKind = ResolveShareMediaKind(contentType);
+
+            if (inline && IsSafeInlineMediaKind(mediaKind))
             {
-                string ext = Path.GetExtension(fileName).ToLower();
-                if (ext == ".jpg" || ext == ".jpeg") contentType = "image/jpeg";
-                else if (ext == ".png") contentType = "image/png";
-                else if (ext == ".webp") contentType = "image/webp";
-                else if (ext == ".txt" || ext == ".lrc") contentType = "text/plain";
+                Response.Headers[HeaderNames.ContentDisposition] = BuildInlineContentDisposition(fileName);
+                return File(stream, contentType, enableRangeProcessing: true);
             }
 
-            return File(stream, contentType, fileName);
+            return File(stream, contentType, fileName, enableRangeProcessing: true);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Download Failed");
             return StatusCode(500, SafeErrorMessage(ex, "Download failed."));
+        }
+    }
+
+    private async Task<(FileShareLink? Link, IActionResult? ErrorResult)> ResolveActiveShareLinkAsync(
+        string code,
+        bool includeCredential)
+    {
+        if (string.IsNullOrWhiteSpace(code) || !ShortCodePattern.IsMatch(code))
+        {
+            return (null, NotFound(new { error = "not_found", message = "分享链接不存在" }));
+        }
+
+        IQueryable<FileShareLink> query = _context.FileShareLinks.AsNoTracking();
+        query = includeCredential
+            ? query.Include(l => l.ScanSource).ThenInclude(s => s!.StorageCredential)
+            : query.Include(l => l.ScanSource);
+
+        var link = await query.FirstOrDefaultAsync(l => l.ShortCode == code);
+        if (link == null || link.ScanSource == null)
+        {
+            return (null, NotFound(new { error = "not_found", message = "分享链接不存在" }));
+        }
+        if (link.IsRevoked)
+        {
+            return (null, StatusCode(StatusCodes.Status410Gone, new { error = "revoked", message = "该分享链接已被撤销" }));
+        }
+        if (DateTime.UtcNow > link.ExpiresAt)
+        {
+            return (null, StatusCode(StatusCodes.Status410Gone, new { error = "expired", message = "该分享链接已过期" }));
+        }
+        if (!IsSafeRelativePath(link.RelativePath))
+        {
+            return (null, NotFound(new { error = "not_found", message = "分享链接无效" }));
+        }
+        return (link, null);
+    }
+
+    private (Stream? Stream, string Backend) OpenSourceFileStream(ScanSource source, string browseRelativePath)
+    {
+        string properPath = GetRelativePathToShare(source, browseRelativePath);
+        Stream? stream;
+        string backend = StorageReadBackend.Smb;
+        if (_readRouter != null)
+        {
+            var opened = _readRouter.OpenFile(source, properPath, _smbService);
+            stream = opened?.Stream;
+            if (opened != null) backend = opened.Backend;
+        }
+        else
+        {
+            stream = _smbService.OpenFile(source, properPath);
+        }
+        return (stream, backend);
+    }
+
+    private static string GenerateShortCode()
+    {
+        Span<char> chars = stackalloc char[ShortCodeLength];
+        for (int i = 0; i < ShortCodeLength; i++)
+        {
+            chars[i] = ShortCodeAlphabet[RandomNumberGenerator.GetInt32(ShortCodeAlphabet.Length)];
+        }
+        return new string(chars);
+    }
+
+    private static string ResolveFileContentType(string fileName)
+    {
+        var contentType = MediaFileFilter.GetMimeType(fileName);
+        if (contentType != "application/octet-stream") return contentType;
+
+        var ext = Path.GetExtension(fileName).ToLowerInvariant();
+        return ext switch
+        {
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".png" => "image/png",
+            ".webp" => "image/webp",
+            ".gif" => "image/gif",
+            ".bmp" => "image/bmp",
+            ".txt" or ".lrc" or ".srt" or ".ass" or ".vtt" => "text/plain; charset=utf-8",
+            ".pdf" => "application/pdf",
+            // Intentionally keep .svg, .html, .js, etc. as application/octet-stream to avoid same-origin XSS.
+            _ => "application/octet-stream"
+        };
+    }
+
+    private static string ResolveShareMediaKind(string contentType)
+    {
+        if (contentType.StartsWith("video/", StringComparison.OrdinalIgnoreCase)) return "video";
+        if (contentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)) return "audio";
+        if (contentType is "image/jpeg" or "image/png" or "image/webp" or "image/gif" or "image/bmp") return "image";
+        return "other";
+    }
+
+    private static bool IsSafeInlineMediaKind(string mediaKind) =>
+        mediaKind is "video" or "audio" or "image";
+
+    private static string BuildInlineContentDisposition(string fileName)
+    {
+        var cd = new ContentDispositionHeaderValue("inline");
+        cd.SetHttpFileName(fileName);
+        return cd.ToString();
+    }
+
+    private bool ShouldRecordShareAccess()
+    {
+        if (!HttpMethods.IsGet(Request.Method)) return false;
+        if (!Request.Headers.TryGetValue(HeaderNames.Range, out var rangeValues)) return true;
+        var raw = rangeValues.ToString().Trim();
+        return string.IsNullOrEmpty(raw) || raw.StartsWith("bytes=0-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task RecordShareAccessBestEffortAsync(int shareLinkId)
+    {
+        try
+        {
+            var now = DateTime.UtcNow;
+            await _context.FileShareLinks
+                .Where(l => l.Id == shareLinkId)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(l => l.AccessCount, l => l.AccessCount + 1)
+                    .SetProperty(l => l.LastAccessedAt, now));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Non-fatal failure updating FileShareLink access stats for {ShareId}", shareLinkId);
         }
     }
 
